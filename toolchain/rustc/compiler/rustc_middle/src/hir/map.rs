@@ -128,12 +128,20 @@ impl<'tcx> TyCtxt<'tcx> {
         unsafe {
             <_ as QueryCache>::jr_overwrite(&qv.lower_to_hir.cache, def_id, erase_val(new_owner), dep);
             <_ as QueryCache>::jr_overwrite(&qv.hir_owner.cache, def_id, erase_val(projected), dep);
+            let owner_id = OwnerId { def_id };
             <_ as QueryCache>::jr_overwrite(
                 &qv.hir_attr_map.cache,
-                OwnerId { def_id },
+                owner_id,
                 erase_val(attrs),
                 dep,
             );
+            <_ as QueryCache>::jr_clear(&qv.resolve_bound_vars.cache, &owner_id);
+            <_ as QueryCache>::jr_clear(&qv.late_bound_vars_map.cache, &owner_id);
+            <_ as QueryCache>::jr_clear(&qv.is_late_bound_map.cache, &owner_id);
+            <_ as QueryCache>::jr_clear(&qv.named_variable_map.cache, &owner_id);
+            <_ as QueryCache>::jr_clear(&qv.region_scope_tree.cache, &def_id);
+            <_ as QueryCache>::jr_clear(&qv.nested_bodies_within.cache, &def_id);
+            <_ as QueryCache>::jr_clear(&qv.upvars_mentioned.cache, &def_id.to_def_id());
             <_ as QueryCache>::jr_clear(&qv.typeck_root.cache, &def_id);
             <_ as QueryCache>::jr_clear(&qv.used_trait_imports.cache, &def_id);
             <_ as QueryCache>::jr_clear(&qv.thir_body.cache, &def_id);

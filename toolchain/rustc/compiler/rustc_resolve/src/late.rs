@@ -5876,9 +5876,14 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
                     return;
                 }
                 match &e.kind {
-                    ExprKind::Closure(_) => {
-                        self.reject = Some("closure");
-                        return;
+                    ExprKind::Closure(c) => {
+                        if c.coroutine_marker.is_some()
+                            || !matches!(c.constness, Const::No)
+                            || !matches!(c.binder, ClosureBinder::NotPresent)
+                        {
+                            self.reject = Some("special-closure");
+                            return;
+                        }
                     }
                     ExprKind::Gen(..) => {
                         self.reject = Some("gen-block");
@@ -5960,22 +5965,32 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
         };
         let module = local_mod.into();
 
-        // Assign fresh NodeIds to every AST node in this re-parsed function.
+        // Assign fresh NodeIds to every AST node in this re-parsed function,
+        // and collect any plain closures so we can allocate fresh `DefKind::Closure`
+        // `LocalDefId`s for them.
         struct AssignIds<'a, 'ra, 'tcx> {
             resolver: &'a mut Resolver<'ra, 'tcx>,
+            closures: Vec<(NodeId, Span)>,
         }
         impl<'a, 'ra, 'tcx> MutVisitor for AssignIds<'a, 'ra, 'tcx> {
             fn visit_id(&mut self, id: &mut NodeId) {
                 *id = self.resolver.next_node_id();
             }
+            fn visit_expr(&mut self, e: &mut Expr) {
+                rustc_ast::mut_visit::walk_expr(self, e);
+                if matches!(e.kind, ExprKind::Closure(_)) {
+                    self.closures.push((e.id, e.span));
+                }
+            }
         }
+        let mut assigner = AssignIds { resolver: self, closures: Vec::new() };
         let owner_node_id = match owner {
             AstOwner::Item(item) => {
-                AssignIds { resolver: self }.visit_item(item);
+                assigner.visit_item(item);
                 item.id
             }
             AstOwner::ImplItem(item) => {
-                AssignIds { resolver: self }.visit_assoc_item(
+                assigner.visit_assoc_item(
                     item,
                     visit::AssocCtxt::Impl { of_trait: false },
                 );
@@ -5983,10 +5998,35 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
             }
             _ => unreachable!(),
         };
+        let closures = assigner.closures;
 
         self.partial_res_map.clear();
         self.owners.clear();
-        self.owners.insert(owner_node_id, PerOwnerResolverData::new(owner_node_id, def_id));
+        let mut owner_data = PerOwnerResolverData::new(owner_node_id, def_id);
+        if !closures.is_empty() {
+            static JR_CLOSURE_DISAMBIG_BASE: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(100_000);
+            let base =
+                JR_CLOSURE_DISAMBIG_BASE.fetch_add(128, std::sync::atomic::Ordering::Relaxed);
+            let mut disambiguator = rustc_hir::definitions::PerParentDisambiguatorState::new(def_id);
+            disambiguator.jr_seed(rustc_hir::definitions::DefPathData::Closure, base);
+            // SAFETY: Single-threaded exclusive access to parked `TyCtxt` during resident recheck.
+            rustc_middle::dep_graph::jr_with_dep_graph_suppressed(|| {
+                unsafe {
+                    self.tcx.untracked().definitions.jr_unfreeze();
+                }
+                for (closure_node_id, closure_span) in closures {
+                    let closure_def_id = self
+                        .tcx
+                        .at(closure_span)
+                        .create_def(def_id, None, DefKind::Closure, None, &mut disambiguator)
+                        .def_id();
+                    owner_data.node_id_to_def_id.insert(closure_node_id, closure_def_id);
+                }
+                self.tcx.untracked().definitions.freeze();
+            });
+        }
+        self.owners.insert(owner_node_id, owner_data);
 
         let parent_scope = ParentScope::module(module, self.arenas);
         let start_rib_kind = RibKind::Module(module);
