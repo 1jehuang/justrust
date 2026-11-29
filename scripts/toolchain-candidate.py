@@ -58,7 +58,7 @@ def validate_snapshot_source(root, revision):
         raise ValueError("source revision is no longer an ancestor of stable HEAD")
 
 
-def compiler_commands(snapshot, optimize):
+def compiler_commands(snapshot, optimize, pgo_profile=None):
     rustc = {"cwd": str(snapshot), "env": {"JR_STAGE": "1", "JR_TOOLS": "1"}}
     if optimize == "none":
         return [dict(rustc, argv=["bash", "toolchain/rustc/build-jr.sh", "release"])]
@@ -66,13 +66,20 @@ def compiler_commands(snapshot, optimize):
     # same pipeline as the shipped jr-ac20de5e7921. bolt.sh needs llvm-bolt
     # in LLVM_BOLT_DIR (inherited from the caller's environment).
     tc = str(snapshot / "toolchain/rustc")
+    if pgo_profile:
+        pgo_env = dict(rustc["env"], JR_PGO_PROFILE=str(Path(pgo_profile).resolve()))
+        return [
+            {"cwd": rustc["cwd"], "env": pgo_env,
+             "argv": ["bash", "toolchain/rustc/build-jr.sh", "pgo-bolt-base"]},
+            {"argv": ["bash", "./bolt.sh"], "cwd": tc, "env": {"JR_STAGE": "1"}},
+        ]
     return [dict(rustc, argv=["bash", "toolchain/rustc/build-jr.sh", "pgo-gen"]),
             {"argv": ["bash", "./pgo-train.sh"], "cwd": tc, "env": {"JR_STAGE": "1"}},
             dict(rustc, argv=["bash", "toolchain/rustc/build-jr.sh", "pgo-bolt-base"]),
             {"argv": ["bash", "./bolt.sh"], "cwd": tc, "env": {"JR_STAGE": "1"}}]
 
 
-def make_plan(root, revision, output, optimize="none"):
+def make_plan(root, revision, output, optimize="none", pgo_profile=None):
     root = Path(root).resolve()
     validate_source(root, revision)
     version_data = git(root, "show", f"{revision}:toolchain/version.toml")
@@ -103,7 +110,7 @@ def make_plan(root, revision, output, optimize="none"):
         "source_metadata": git(root, "show", "-s", "--format=%H%n%h%n%cs", "--abbrev=9", revision),
         "compiler_identity": "Archive metadata identifies integrated repository source; verify actual rustc -vV before packaging",
         "optimize": optimize,
-        "commands": compiler_commands(snapshot, optimize) + [
+        "commands": compiler_commands(snapshot, optimize, pgo_profile=pgo_profile) + [
             {"argv": ["bash", "toolchain/cargo/build-jr.sh", "nightly-2026-10-08"],
              "cwd": str(cargo_root), "env": {"CARGO_TARGET_DIR": str(target),
                                          "JR_CARGO_FEATURES": "all-static"},
@@ -210,10 +217,12 @@ def main(argv=None):
     parser.add_argument("--output-dir", type=Path, default=ROOT / "target/toolchain-candidates")
     parser.add_argument("--optimize", choices=["none", "pgo-bolt"], default="none",
                         help="pgo-bolt: train PGO and BOLT the compiler (the production pipeline)")
+    parser.add_argument("--pgo-profile", type=Path, default=None,
+                        help="reuse a pre-trained rustc.profdata and skip pgo-gen/pgo-train")
     parser.add_argument("--execute", action="store_true", help="run the real compiler and Cargo build helpers")
     args = parser.parse_args(argv)
     try:
-        plan = make_plan(ROOT, args.source_commit, args.output_dir, args.optimize)
+        plan = make_plan(ROOT, args.source_commit, args.output_dir, args.optimize, pgo_profile=args.pgo_profile)
         print(json.dumps(execute(plan) if args.execute else plan, indent=2))
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         print(f"toolchain-candidate: {error}", file=sys.stderr)
