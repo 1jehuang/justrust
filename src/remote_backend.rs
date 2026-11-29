@@ -183,6 +183,41 @@ impl Target {
         c
     }
 
+    /// Like [`Self::command`], but bypasses any shared SSH ControlMaster so a
+    /// reattach after a transport drop opens a fresh TCP connection instead of
+    /// hanging on a wedged master or forking a ControlPersist daemon.
+    pub fn fresh_command(&self) -> Command {
+        if self.native.is_some() {
+            return self.command();
+        }
+        let mut c = Command::new("ssh");
+        let mut i = 0;
+        while i < self.opts.len() {
+            if self.opts[i] == "-o"
+                && self.opts.get(i + 1).is_some_and(|v| {
+                    v.starts_with("ControlMaster=")
+                        || v.starts_with("ControlPath=")
+                        || v.starts_with("ControlPersist=")
+                })
+            {
+                i += 2;
+                continue;
+            }
+            c.arg(&self.opts[i]);
+            i += 1;
+        }
+        c.args([
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ControlPersist=no",
+        ])
+        .arg(&self.dest);
+        c
+    }
+
     /// `ssh <opts>` for `rsync -e`.
     pub fn rsync_shell(&self) -> String {
         if let Some(endpoint) = &self.native {
@@ -442,5 +477,34 @@ mod tests {
                 opts: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn fresh_command_bypasses_control_master() {
+        let target = Target {
+            dest: "ubuntu@203.0.113.7".into(),
+            opts: vec![
+                "-i".into(),
+                "/h/id_ed25519".into(),
+                "-o".into(),
+                "ControlMaster=auto".into(),
+                "-o".into(),
+                "ControlPath=/h/cm-%C".into(),
+                "-o".into(),
+                "ControlPersist=600".into(),
+                "-p".into(),
+                "2222".into(),
+            ],
+            native: None,
+        };
+        let cmd = target.fresh_command();
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert!(!args.contains(&"ControlMaster=auto"), "{args:?}");
+        assert!(!args.contains(&"ControlPath=/h/cm-%C"), "{args:?}");
+        assert!(!args.contains(&"ControlPersist=600"), "{args:?}");
+        assert!(args.contains(&"ControlMaster=no"), "{args:?}");
+        assert!(args.contains(&"ControlPath=none"), "{args:?}");
+        assert!(args.contains(&"ControlPersist=no"), "{args:?}");
+        assert_eq!(args.last().copied(), Some("ubuntu@203.0.113.7"));
     }
 }

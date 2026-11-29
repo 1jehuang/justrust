@@ -2218,7 +2218,8 @@ pub fn target_via(d: &Path, user: &str, address: &str, port: u16, proxy: Option<
         "BatchMode=yes".into(),
         "ConnectTimeout=10".into(),
         "LogLevel=ERROR".into(),
-        "ServerAliveInterval=15".into(),
+        "ServerAliveInterval=5".into(),
+        "ServerAliveCountMax=2".into(),
     ] {
         opts.extend(o(s));
     }
@@ -2680,7 +2681,8 @@ fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target>
                     "native hosted transport was required, but this worker does not advertise it"
                 );
             }
-            let mut tunnel = crate::remote_windows::selected_platform().unwrap_or("linux") == "macos"
+            let mut tunnel = crate::remote_windows::selected_platform().unwrap_or("linux")
+                == "macos"
                 || (native.is_none()
                     && use_tunnel(setting("JUSTRUST_HOSTED_TUNNEL").as_deref(), || {
                         direct_reachable(&r.address, r.port)
@@ -4351,7 +4353,8 @@ mod tests {
             format!("UserKnownHostsFile={}", h.join("known_hosts").display()),
             format!("GlobalKnownHostsFile={}", crate::sys::DEV_NULL),
             "BatchMode=yes".into(),
-            "ServerAliveInterval=15".into(),
+            "ServerAliveInterval=5".into(),
+            "ServerAliveCountMax=2".into(),
             "-p 2222".into(),
         ];
         if cfg!(unix) {

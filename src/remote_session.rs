@@ -1017,10 +1017,15 @@ fn bridge(target: Target, prefix: String, executable: PinnedSessionExecutable) -
         let mode = if create { "create" } else { "attach" };
         // Creation is one-shot even when its response is lost. All later
         // attempts MUST attach, never attach-or-start.
+        let is_reattach = !create;
         create = false;
         let script = session_script(mode, &session, &prefix, &executable);
-        let mut child = target
-            .command()
+        let mut cmd = if is_reattach {
+            target.fresh_command()
+        } else {
+            target.command()
+        };
+        let mut child = cmd
             .arg(script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
