@@ -73,8 +73,27 @@ mod linux {
         }
     }
 
+    fn resident_dir(cmd: &ProcessBuilder) -> Option<PathBuf> {
+        if let Some(dir) = cmd.get_env("JUSTRUST_CARGO_RESIDENT_DIR") {
+            return Some(PathBuf::from(dir));
+        }
+        if !flag_enabled(cmd, "JUSTRUST_CARGO_RESIDENT", true) {
+            return None;
+        }
+        let base = cmd
+            .get_env("XDG_RUNTIME_DIR")
+            .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))
+            .map(PathBuf::from)?;
+        let dir = base.join("justrust-cargo-resident");
+        if !dir.exists() {
+            let _ = fs::create_dir(&dir);
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        Some(dir)
+    }
+
     pub(super) fn candidate(cmd: &ProcessBuilder) -> bool {
-        cmd.get_env("JUSTRUST_CARGO_RESIDENT_DIR").is_some()
+        resident_dir(cmd).is_some()
             && Path::new(cmd.get_program()).is_absolute()
             && cmd.is_jr_native_compiler()
             && cmd.is_unwrapped()
@@ -209,7 +228,7 @@ mod linux {
     }
 
     fn prepare(cmd: &ProcessBuilder) -> CargoResult<Prepared> {
-        let directory = PathBuf::from(cmd.get_env("JUSTRUST_CARGO_RESIDENT_DIR").unwrap());
+        let directory = resident_dir(cmd).context("resident directory unavailable")?;
         private_dir(&directory)?;
         let compiler = fs::canonicalize(cmd.get_program())?;
         let cwd = fs::canonicalize(
@@ -242,8 +261,8 @@ mod linux {
                 .collect::<Vec<_>>();
             if flag_enabled(cmd, "JUSTRUST_CARGO_RESIDENT_MACROS", true) {
                 ensure!(
-                    flag_enabled(cmd, "JUSTRUST_CARGO_RESIDENT_OWNED", true)
-                        || flag_enabled(cmd, "JUSTRUST_CARGO_RESIDENT_MACRO_INPROC", false),
+                    flag_enabled(cmd, "JUSTRUST_CARGO_RESIDENT_OWNED", false)
+                        || flag_enabled(cmd, "JUSTRUST_CARGO_RESIDENT_MACRO_INPROC", true),
                     "macro helpers require the owned compiler batch"
                 );
                 jr_resident_inputs::capture_with_macros(&args, &cwd, &env)

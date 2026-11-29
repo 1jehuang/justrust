@@ -35,7 +35,12 @@ static FRONTEND_REQUESTED: OnceLock<bool> = OnceLock::new();
 pub fn frontend_enabled() -> bool {
     is_process()
         && *FRONTEND_REQUESTED.get_or_init(|| {
-            std::env::var_os("JUSTRUST_RUSTC_RESIDENT_FRONTEND").is_some_and(|value| value == "1")
+            !matches!(
+                std::env::var_os("JUSTRUST_RUSTC_RESIDENT_FRONTEND")
+                    .as_deref()
+                    .and_then(|value| value.to_str()),
+                Some("0" | "off" | "false" | "no")
+            )
         })
 }
 

@@ -160,7 +160,13 @@ struct Request {
 /// An external manifest must describe the actual invocation, not just a
 /// caller-selected subset of dependency files. Recapture before admission.
 fn capture_external(args: &[String], cwd: &std::path::Path) -> Result<Option<Manifest>, String> {
-    if owned_selection(std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACROS").as_deref()) {
+    let macros_enabled = !matches!(
+        std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACROS")
+            .as_deref()
+            .and_then(|v| v.to_str()),
+        Some("0" | "off" | "false" | "no")
+    );
+    if macros_enabled {
         jr_resident_inputs::capture_with_macros(args, cwd, &std::env::vars_os().collect())
     } else {
         jr_resident_inputs::capture(args, cwd)
@@ -667,11 +673,19 @@ fn serve_requests(
         rss_limit(std::env::var_os("JUSTRUST_CARGO_RESIDENT_RSS_LIMIT_MB").as_deref())?;
     let max_revisions_limit =
         max_revisions(std::env::var_os("JUSTRUST_CARGO_RESIDENT_MAX_REVISIONS").as_deref())?;
-    let inproc_requested = std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACRO_INPROC").as_deref()
-        == Some(std::ffi::OsStr::new("1"));
-    let macro_helpers = if inproc_requested
-        && owned_selection(std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACROS").as_deref())
-    {
+    let inproc_requested = !matches!(
+        std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACRO_INPROC")
+            .as_deref()
+            .and_then(|v| v.to_str()),
+        Some("0" | "off" | "false" | "no")
+    );
+    let macros_not_disabled = !matches!(
+        std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACROS")
+            .as_deref()
+            .and_then(|v| v.to_str()),
+        Some("0" | "off" | "false" | "no")
+    );
+    let macro_helpers = if inproc_requested && macros_not_disabled {
         true
     } else {
         macro_selection(
@@ -933,7 +947,6 @@ fn serve_requests(
         outputs.finish()?;
         lease.finish().map_err(|e| format!("request scheduler ownership did not retire: {e:?}"))?;
         drop(cancel);
-        rustc_middle::dep_graph::resident_graph_prune_stale();
         let (hits, misses, entries) = rustc_query_impl::resident_stats();
         let graph = rustc_middle::dep_graph::resident_graph_stats();
         let archive = rustc_middle::query::on_disk_cache::OnDiskCache::resident_stats();
@@ -1027,6 +1040,9 @@ fn serve_requests(
         }
         serde_json::to_writer(&mut peer, &reply).map_err(|e| e.to_string())?;
         peer.write_all(b"\n").map_err(|e| e.to_string())?;
+        // Free superseded same-namespace graph snapshots after replying to Cargo
+        // so deallocation stays off the build critical path.
+        rustc_middle::dep_graph::resident_graph_prune_stale();
         if retire {
             return Ok(());
         }
@@ -1118,7 +1134,13 @@ mod tests {
         std::fs::write(&dependency, b"first").unwrap();
         let mut args = args();
         args.push(format!("--extern=dep={}", dependency.display()));
-        let manifest = jr_resident_inputs::capture(&args, &root).unwrap().unwrap();
+        let manifest = jr_resident_inputs::capture_with_macros(
+            &args,
+            &root,
+            &std::env::vars_os().collect(),
+        )
+        .unwrap()
+        .unwrap();
         let request = serde_json::json!({"id":1,"args":args,"external":manifest});
         let bytes = serde_json::to_vec(&request).unwrap();
         assert!(decode_request(&bytes, true, &root).is_ok());
