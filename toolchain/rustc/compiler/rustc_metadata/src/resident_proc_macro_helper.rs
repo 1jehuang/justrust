@@ -10,6 +10,7 @@
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::resident_macro_transport::{self as transport, Outcome};
 use rustc_proc_macro::bridge::client::Client;
 
@@ -18,6 +19,54 @@ pub const MAX_MACROS: usize = 65_536;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const LOAD: u8 = 1;
 const EXPAND: u8 = 2;
+
+const CALLBACK_CACHE_MAX_ENTRIES: usize = 1024;
+const CALLBACK_CACHE_MAX_BYTES: usize = 256;
+
+/// Bounded per-expansion cache for pure, idempotent proc-macro bridge queries
+/// (`literal_from_str`, read-only `span_*` queries, and
+/// `symbol_normalize_and_validate_ident`). Never caches `DROP_BATCH_TAG` (255),
+/// side-effectful calls, `TokenStream` handle operations, or error/panic replies.
+struct CallbackCache {
+    entries: FxHashMap<Vec<u8>, Vec<u8>>,
+}
+
+impl CallbackCache {
+    fn new() -> Self {
+        Self { entries: FxHashMap::default() }
+    }
+
+    fn is_cacheable_request(request: &[u8]) -> bool {
+        if request.is_empty() || request.len() > CALLBACK_CACHE_MAX_BYTES {
+            return false;
+        }
+        // Matches `proc_macro::bridge::ApiTags` discriminants for pure,
+        // handle-free queries within a single expansion:
+        // 2: literal_from_str
+        // 14..=27: span_debug..=span_source_text (excludes span_save_span/recover)
+        // 30: symbol_normalize_and_validate_ident
+        matches!(request[0], 2 | 14..=27 | 30)
+    }
+
+    fn get(&self, request: &[u8]) -> Option<&[u8]> {
+        if !Self::is_cacheable_request(request) {
+            return None;
+        }
+        self.entries.get(request).map(Vec::as_slice)
+    }
+
+    fn insert(&mut self, request: Vec<u8>, reply: &[u8]) {
+        if !Self::is_cacheable_request(&request)
+            || reply.is_empty()
+            || reply.len() > CALLBACK_CACHE_MAX_BYTES
+            || reply[0] != 0
+            || self.entries.len() >= CALLBACK_CACHE_MAX_ENTRIES
+        {
+            return;
+        }
+        self.entries.insert(request, reply.to_vec());
+    }
+}
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -188,14 +237,25 @@ pub fn run(stream: impl Read + Write) -> io::Result<()> {
                         .get(library)
                         .and_then(|library| library.clients.get(client))
                         .ok_or_else(|| invalid("unknown proc-macro library or client index"))?;
+                    let mut callback_cache = CallbackCache::new();
                     let output = client.run_external_bytes(
                         input.to_vec(),
                         |request| {
                             if callback_error.is_some() {
                                 return Vec::new();
                             }
+                            if let Some(cached) = callback_cache.get(&request) {
+                                return cached.to_vec();
+                            }
+                            let cacheable = CallbackCache::is_cacheable_request(&request);
+                            let key = if cacheable { Some(request.clone()) } else { None };
                             match callback(request) {
-                                Ok(reply) => reply,
+                                Ok(reply) => {
+                                    if let Some(key) = key {
+                                        callback_cache.insert(key, &reply);
+                                    }
+                                    reply
+                                }
                                 Err(error) => {
                                     callback_error = Some(error);
                                     Vec::new()
@@ -222,5 +282,49 @@ pub fn run(stream: impl Read + Write) -> io::Result<()> {
                 return Err(io::Error::other(String::from_utf8_lossy(&message).into_owned()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_cache_caches_only_pure_ok_queries_within_bounds() {
+        let mut cache = CallbackCache::new();
+        // symbol_normalize_and_validate_ident (tag 30) with Ok reply (leading 0).
+        let ident_req = vec![30, 3, b'f', b'o', b'o'];
+        let ident_reply = vec![0, 1, 2, 3, 4];
+        assert!(cache.get(&ident_req).is_none());
+        cache.insert(ident_req.clone(), &ident_reply);
+        assert_eq!(cache.get(&ident_req), Some(ident_reply.as_slice()));
+
+        // span_line (tag 20) with Ok reply.
+        let span_req = vec![20, 7, 0, 0, 0];
+        let span_reply = vec![0, 42, 0, 0, 0];
+        cache.insert(span_req.clone(), &span_reply);
+        assert_eq!(cache.get(&span_req), Some(span_reply.as_slice()));
+
+        // Non-Ok (Err/Panic) reply must never be cached.
+        let err_req = vec![30, 1, b'x'];
+        cache.insert(err_req.clone(), &[1, 9, 9]);
+        assert!(cache.get(&err_req).is_none());
+
+        // Side-effectful, TokenStream handle, span_save_span, and DROP_BATCH_TAG must never be cached.
+        for tag in [0u8, 1, 3, 4, 5, 6, 11, 12, 13, 28, 29, 255] {
+            let req = vec![tag, 1, 2, 3];
+            cache.insert(req.clone(), &[0, 1]);
+            assert!(cache.get(&req).is_none(), "tag {tag} must not be cached");
+        }
+
+        // Oversized request or reply must not be cached.
+        let big_req = vec![30; CALLBACK_CACHE_MAX_BYTES + 1];
+        cache.insert(big_req.clone(), &[0, 1]);
+        assert!(cache.get(&big_req).is_none());
+
+        let ok_req = vec![30, 2, b'o', b'k'];
+        let big_reply = vec![0; CALLBACK_CACHE_MAX_BYTES + 1];
+        cache.insert(ok_req.clone(), &big_reply);
+        assert!(cache.get(&ok_req).is_none());
     }
 }

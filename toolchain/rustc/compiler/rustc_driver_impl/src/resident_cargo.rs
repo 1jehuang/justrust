@@ -18,7 +18,8 @@ use input_watch::InputWatch;
 
 const MAX_REQUEST: usize = 1024 * 1024;
 const IDLE_MS: i32 = 60_000;
-const RSS_LIMIT: usize = 2 * 1024 * 1024 * 1024;
+const DEFAULT_RSS_LIMIT: usize = 2 * 1024 * 1024 * 1024;
+const MAX_REVISIONS: usize = 64;
 
 // Single-byte precommit refusals. Keep in sync with Cargo's refusal_reason.
 // Old clients reject any non-R byte and fall back, without sending C.
@@ -483,6 +484,40 @@ fn disabled_experiment(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|value| value == "0")
 }
 
+fn decoder_selection(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some(value) if value == "0" => Ok(false),
+        Some(value) if value == "1" => Ok(true),
+        _ => Err("external decoder retention requires an explicit 0 or 1".into()),
+    }
+}
+
+fn rss_limit(value: Option<&std::ffi::OsStr>) -> Result<usize, String> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_RSS_LIMIT);
+    };
+    let mb: usize = value
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .filter(|&mb| mb > 0)
+        .ok_or_else(|| "resident RSS limit must be a positive integer in MiB".to_owned())?;
+    mb.checked_mul(1024 * 1024)
+        .ok_or_else(|| "resident RSS limit overflowed".to_owned())
+}
+
+fn max_revisions(value: Option<&std::ffi::OsStr>) -> Result<usize, String> {
+    let Some(value) = value else {
+        return Ok(MAX_REVISIONS);
+    };
+    let limit: usize = value
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| (1..=MAX_REVISIONS).contains(&n))
+        .ok_or_else(|| format!("resident max revisions must be between 1 and {MAX_REVISIONS}"))?;
+    Ok(limit)
+}
+
 fn macro_selection(
     value: Option<&std::ffi::OsStr>,
     owned: bool,
@@ -494,17 +529,16 @@ fn macro_selection(
     if !owned_selection(value) {
         return Err("proc-macro helpers require an explicit 0 or 1".into());
     }
-    if !owned || !disabled_experiment(decoders) {
-        return Err(
-            "proc-macro helpers require the owned batch with decoder retention disabled".into()
-        );
+    if !owned {
+        return Err("proc-macro helpers require the owned batch".into());
     }
+    decoder_selection(decoders)?;
     Ok(true)
 }
 
 #[cfg(test)]
 #[test]
-fn macro_helper_selection_is_explicit_and_uncached() {
+fn macro_helper_selection_allows_owned_with_decoders() {
     use std::ffi::OsStr;
     for disabled in [None, Some(OsStr::new("0"))] {
         assert_eq!(macro_selection(disabled, false, None), Ok(false));
@@ -514,10 +548,40 @@ fn macro_helper_selection_is_explicit_and_uncached() {
     }
     let enabled = Some(OsStr::new("1"));
     assert!(macro_selection(enabled, false, None).is_err());
-    assert!(macro_selection(enabled, true, Some(OsStr::new("1"))).is_err());
+    assert_eq!(macro_selection(enabled, true, Some(OsStr::new("1"))), Ok(true));
     assert!(macro_selection(enabled, true, Some(OsStr::new("invalid"))).is_err());
     assert_eq!(macro_selection(enabled, true, None), Ok(true));
     assert_eq!(macro_selection(enabled, true, Some(OsStr::new("0"))), Ok(true));
+}
+
+#[cfg(test)]
+#[test]
+fn decoder_selection_is_strict_and_default_off() {
+    use std::ffi::OsStr;
+    assert_eq!(decoder_selection(None), Ok(false));
+    assert_eq!(decoder_selection(Some(OsStr::new("0"))), Ok(false));
+    assert_eq!(decoder_selection(Some(OsStr::new("1"))), Ok(true));
+    for invalid in ["", "01", "true", "2", " 1"] {
+        assert!(decoder_selection(Some(OsStr::new(invalid))).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rss_limit_and_max_revisions_are_bounded() {
+    use std::ffi::OsStr;
+    assert_eq!(rss_limit(None), Ok(DEFAULT_RSS_LIMIT));
+    assert_eq!(rss_limit(Some(OsStr::new("512"))), Ok(512 * 1024 * 1024));
+    for invalid in ["", "0", "-1", "abc", "999999999999999999"] {
+        assert!(rss_limit(Some(OsStr::new(invalid))).is_err(), "{invalid}");
+    }
+    assert_eq!(max_revisions(None), Ok(MAX_REVISIONS));
+    assert_eq!(max_revisions(Some(OsStr::new("1"))), Ok(1));
+    assert_eq!(max_revisions(Some(OsStr::new("32"))), Ok(32));
+    assert_eq!(max_revisions(Some(OsStr::new("64"))), Ok(64));
+    for invalid in ["", "0", "65", "-1", "abc"] {
+        assert!(max_revisions(Some(OsStr::new(invalid))).is_err(), "{invalid}");
+    }
 }
 
 fn macro_shm_selection(value: Option<&std::ffi::OsStr>, helpers: bool) -> Result<bool, String> {
@@ -590,6 +654,12 @@ fn serve_requests(
 ) -> Result<(), String> {
     let query_cost_enabled =
         query_cost_selection(std::env::var_os("JUSTRUST_CARGO_RESIDENT_QUERY_COST").as_deref())?;
+    let decoder_selection_enabled =
+        decoder_selection(std::env::var_os("JUSTRUST_CARGO_RESIDENT_DECODERS").as_deref())?;
+    let rss_limit_bytes =
+        rss_limit(std::env::var_os("JUSTRUST_CARGO_RESIDENT_RSS_LIMIT_MB").as_deref())?;
+    let max_revisions_limit =
+        max_revisions(std::env::var_os("JUSTRUST_CARGO_RESIDENT_MAX_REVISIONS").as_deref())?;
     let macro_helpers = macro_selection(
         std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACROS").as_deref(),
         owned,
@@ -645,7 +715,7 @@ fn serve_requests(
             continue;
         }
         let rss = rustc_data_structures::profiling::get_resident_set_size();
-        if rss.is_none_or(|rss| rss >= RSS_LIMIT) {
+        if rss.is_none_or(|rss| rss >= rss_limit_bytes) {
             let _ = refuse(&mut peer, Refusal::Rss);
             return Ok(());
         }
@@ -694,9 +764,7 @@ fn serve_requests(
                             lexer_cache: true,
                             ast_cache: true,
                         },
-                        owned_selection(
-                            std::env::var_os("JUSTRUST_CARGO_RESIDENT_DECODERS").as_deref(),
-                        ),
+                        decoder_selection_enabled,
                         move |batch, config| {
                             serve_requests(
                                 listener,
@@ -795,7 +863,7 @@ fn serve_requests(
                 } else {
                     None
                 };
-                let live_invocation = if !macro_helpers && batch.is_some() {
+                let live_invocation = if batch.is_some() {
                     super::resident::frozen_semantic_invocation(&argv).ok()
                 } else {
                     None
@@ -805,18 +873,12 @@ fn serve_requests(
                         let (prepared, initial_callbacks) =
                             prepared.take().expect("owned preflight");
                         callbacks = initial_callbacks;
-                        batch.run_with_metadata_identity(
+                        batch.run(
                             prepared.config,
-                            macro_helpers,
                             |compiler, domain| {
                                 crate::run_compiler_pipeline_with_live_identity(
                                     compiler,
-                                    // Fresh macro expansions do not establish a stable
-                                    // cross-revision type/source identity. In particular,
-                                    // interned ADTs can retain old source-bearing data.
-                                    // Keep the process/source owner resident, but use a
-                                    // fresh type context until that identity is proven.
-                                    if macro_helpers { None } else { Some(domain) },
+                                    Some(domain),
                                     &mut callbacks,
                                     prepared.has_input,
                                     prepared.help_only,
@@ -867,20 +929,19 @@ fn serve_requests(
         }
         let watch_changed = watch.as_ref().is_some_and(|watch| watch.changed().unwrap_or(true));
         let owned_counts = batch.map(|batch| batch.counts());
-        let decoder_enabled = batch.is_some()
-            && owned_selection(std::env::var_os("JUSTRUST_CARGO_RESIDENT_DECODERS").as_deref());
+        let decoder_enabled = batch.is_some() && decoder_selection_enabled;
         let decoder = batch.map(|batch| batch.decoder_stats());
-        let retire = revision == 64
+        let retire = revision >= max_revisions_limit
             || decoder_enabled && decoder.is_some_and(|stats| stats.retired)
             || watch_changed
             || external_changed
-            || rss.is_none_or(|rss| rss >= RSS_LIMIT)
+            || rss.is_none_or(|rss| rss >= rss_limit_bytes)
             || owned_capacity_exhausted(owned_counts);
         let owned_stats = batch.map(|batch| {
             let (revisions, contexts) = batch.counts();
             let live = batch.live_stats();
             json!({"enabled":true,"revisions":revisions,"contexts":contexts,
-                "live_queries":!macro_helpers,"shared_type_interners":!macro_helpers,
+                "live_queries":batch.live_queries_enabled(),"shared_type_interners":true,
                 "external_decoders":decoder_enabled,"incremental_control":true,
                 "typeck_hits":live.typeck_hits,"typeck_misses":live.typeck_misses,
                 "mir_hits":live.mir_hits,"mir_leaf_hits":live.mir_leaf_hits,"mir_misses":live.mir_misses,

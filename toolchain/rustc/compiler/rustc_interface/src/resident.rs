@@ -135,6 +135,10 @@ impl<'domain> ResidentCompilerBatch<'domain> {
         rustc_parse::resident::stats()
     }
 
+    pub fn live_queries_enabled(&self) -> bool {
+        self.options.live_queries
+    }
+
     pub fn live_stats(&self) -> rustc_middle::ty::resident_live::LiveQueryStats {
         self.domain.live_query_state().map(|state| state.stats()).unwrap_or_default()
     }

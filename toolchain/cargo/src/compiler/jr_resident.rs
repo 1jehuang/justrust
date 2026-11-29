@@ -245,12 +245,6 @@ mod linux {
                     flag_enabled(cmd, "JUSTRUST_CARGO_RESIDENT_OWNED", true),
                     "macro helpers require the owned compiler batch"
                 );
-                ensure!(
-                    cmd.get_env("JUSTRUST_CARGO_RESIDENT_DECODERS")
-                        .as_deref()
-                        .is_none_or(|value| value == OsStr::new("0")),
-                    "macro helpers cannot retain external decoders"
-                );
                 jr_resident_inputs::capture_with_macros(&args, &cwd, &env)
             } else {
                 jr_resident_inputs::capture(&args, &cwd)

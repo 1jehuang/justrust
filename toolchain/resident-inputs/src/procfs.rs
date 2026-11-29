@@ -54,11 +54,13 @@ pub(crate) fn runtime_paths() -> Result<BTreeMap<String, PathBuf>, String> {
             let dev = meta.dev();
             let actual_major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000);
             let actual_minor = (dev & 0xff) | ((dev >> 12) & 0xffffff00);
-            if !meta.is_file()
-                || meta.ino() != inode
-                || actual_major != major
-                || actual_minor != minor
-            {
+            // On Btrfs, stat().st_dev reports the subvolume's anonymous device
+            // (major 0, minor A) while /proc/self/maps reports the superblock's
+            // anonymous device (major 0, minor B). Inode + non-deleted path
+            // identity still catches replacement.
+            let dev_matches = actual_major == major
+                && (actual_minor == minor || (major == 0 && actual_major == 0));
+            if !meta.is_file() || meta.ino() != inode || !dev_matches {
                 return Err("mapped runtime library was replaced".into());
             }
             if let Some(previous) = paths.insert(name.to_owned(), canonical.clone())

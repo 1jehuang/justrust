@@ -52,21 +52,45 @@ fn invalid(message: &'static str) -> io::Error {
 /// Writes one versioned frame and flushes it. Partial writes poison the stream.
 pub fn write_frame<W: Write + ?Sized>(writer: &mut W, frame: &Frame) -> io::Result<()> {
     let (kind, payload) = frame.parts();
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(invalid("proc-macro frame exceeds size limit"));
-    }
+    write_frame_parts(writer, kind, &[], payload)
+}
+
+fn write_frame_parts<W: Write + ?Sized>(
+    writer: &mut W,
+    kind: u8,
+    prefix: &[u8],
+    payload: &[u8],
+) -> io::Result<()> {
+    let total = prefix
+        .len()
+        .checked_add(payload.len())
+        .filter(|&len| len <= MAX_FRAME_BYTES)
+        .ok_or_else(|| invalid("proc-macro frame exceeds size limit"))?;
     let mut header = [0; HEADER_BYTES];
     header[..8].copy_from_slice(&MAGIC);
     header[8..10].copy_from_slice(&VERSION.to_le_bytes());
     header[10] = kind;
-    header[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    if payload.len() <= BUFFER_BYTES - HEADER_BYTES {
+    header[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+    if total <= BUFFER_BYTES - HEADER_BYTES {
         let mut bytes = [0; BUFFER_BYTES];
         bytes[..HEADER_BYTES].copy_from_slice(&header);
-        bytes[HEADER_BYTES..HEADER_BYTES + payload.len()].copy_from_slice(payload);
-        writer.write_all(&bytes[..HEADER_BYTES + payload.len()])?;
-    } else {
+        let prefix_end = HEADER_BYTES + prefix.len();
+        bytes[HEADER_BYTES..prefix_end].copy_from_slice(prefix);
+        bytes[prefix_end..prefix_end + payload.len()].copy_from_slice(payload);
+        writer.write_all(&bytes[..prefix_end + payload.len()])?;
+    } else if prefix.is_empty() {
         writer.write_all(&header)?;
+        writer.write_all(payload)?;
+    } else {
+        let mut head = [0; HEADER_BYTES + 8];
+        if prefix.len() <= 8 {
+            head[..HEADER_BYTES].copy_from_slice(&header);
+            head[HEADER_BYTES..HEADER_BYTES + prefix.len()].copy_from_slice(prefix);
+            writer.write_all(&head[..HEADER_BYTES + prefix.len()])?;
+        } else {
+            writer.write_all(&header)?;
+            writer.write_all(prefix)?;
+        }
         writer.write_all(payload)?;
     }
     writer.flush()
@@ -78,6 +102,15 @@ pub fn read_frame<R: Read + ?Sized>(reader: &mut R) -> io::Result<Frame> {
 }
 
 fn read_bounded_frame<R: Read + ?Sized>(reader: &mut R, remaining: usize) -> io::Result<Frame> {
+    let (frame, _) = read_bounded_frame_with_id(reader, remaining, None)?;
+    Ok(frame)
+}
+
+fn read_bounded_frame_with_id<R: Read + ?Sized>(
+    reader: &mut R,
+    remaining: usize,
+    expected_id: Option<u64>,
+) -> io::Result<(Frame, usize)> {
     if remaining < HEADER_BYTES {
         return Err(invalid("proc-macro request exceeds size limit"));
     }
@@ -97,11 +130,28 @@ fn read_bounded_frame<R: Read + ?Sized>(reader: &mut R, remaining: usize) -> io:
     if len > MAX_FRAME_BYTES || len > remaining - HEADER_BYTES {
         return Err(invalid("proc-macro frame or request exceeds size limit"));
     }
+    let strip_id = expected_id.is_some() && matches!(kind, 2..=4);
+    let payload_len = if strip_id {
+        let id = expected_id.unwrap();
+        if len < 8 {
+            return Err(invalid("unexpected proc-macro session exchange ID"));
+        }
+        let mut wire_id = [0; 8];
+        reader.read_exact(&mut wire_id)?;
+        if wire_id != id.to_le_bytes() {
+            return Err(invalid("unexpected proc-macro session exchange ID"));
+        }
+        len - 8
+    } else {
+        len
+    };
     let mut payload = Vec::new();
-    payload.try_reserve_exact(len).map_err(|_| invalid("cannot allocate proc-macro frame"))?;
-    payload.resize(len, 0);
+    payload
+        .try_reserve_exact(payload_len)
+        .map_err(|_| invalid("cannot allocate proc-macro frame"))?;
+    payload.resize(payload_len, 0);
     reader.read_exact(&mut payload)?;
-    Ok(match kind {
+    let frame = match kind {
         1 => Frame::Invoke(payload),
         2 => Frame::Callback(payload),
         3 => Frame::Reply(payload),
@@ -109,35 +159,60 @@ fn read_bounded_frame<R: Read + ?Sized>(reader: &mut R, remaining: usize) -> io:
         5 => Frame::Failure(payload),
         6 => Frame::Shutdown,
         _ => unreachable!(),
-    })
+    };
+    Ok((frame, len + HEADER_BYTES))
 }
 
 struct Exchange<S> {
     stream: S,
     remaining: usize,
     terminal: bool,
+    session_id: Option<u64>,
 }
 
 impl<S: Read + Write> Exchange<S> {
     fn new(stream: S) -> Self {
-        Self { stream, remaining: MAX_REQUEST_BYTES, terminal: false }
+        Self { stream, remaining: MAX_REQUEST_BYTES, terminal: false, session_id: None }
     }
 
-    fn send(&mut self, frame: Frame) -> io::Result<()> {
+    fn with_session_id(stream: S, id: u64) -> Self {
+        Self { stream, remaining: MAX_REQUEST_BYTES, terminal: false, session_id: Some(id) }
+    }
+
+    fn send_parts(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
         if self.terminal {
             return Err(invalid("frame after terminal proc-macro message"));
         }
-        let len = frame.parts().1.len() + HEADER_BYTES;
-        if len > self.remaining {
-            self.terminal = true;
-            return Err(invalid("proc-macro request exceeds size limit"));
-        }
+        let id_bytes;
+        let prefix: &[u8] = if let Some(id) = self.session_id
+            && matches!(kind, 1..=4)
+        {
+            id_bytes = id.to_le_bytes();
+            &id_bytes
+        } else {
+            &[]
+        };
+        let len = payload
+            .len()
+            .checked_add(prefix.len())
+            .and_then(|n| n.checked_add(HEADER_BYTES))
+            .filter(|&n| n <= self.remaining)
+            .ok_or_else(|| {
+                self.terminal = true;
+                invalid("proc-macro request exceeds size limit")
+            })?;
         // Poison before IO: an error must never permit retrying a partial frame.
         self.terminal = true;
-        write_frame(&mut self.stream, &frame)?;
+        write_frame_parts(&mut self.stream, kind, prefix, payload)?;
         self.remaining -= len;
-        self.terminal = matches!(frame, Frame::Complete(_) | Frame::Failure(_) | Frame::Shutdown);
+        self.terminal = matches!(kind, 4..=6);
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn send(&mut self, frame: Frame) -> io::Result<()> {
+        let (kind, payload) = frame.parts();
+        self.send_parts(kind, payload)
     }
 
     fn receive(&mut self) -> io::Result<Frame> {
@@ -145,8 +220,9 @@ impl<S: Read + Write> Exchange<S> {
             return Err(invalid("frame after terminal proc-macro message"));
         }
         self.terminal = true;
-        let frame = read_bounded_frame(&mut self.stream, self.remaining)?;
-        self.remaining -= frame.parts().1.len() + HEADER_BYTES;
+        let (frame, wire_len) =
+            read_bounded_frame_with_id(&mut self.stream, self.remaining, self.session_id)?;
+        self.remaining -= wire_len;
         self.terminal = matches!(frame, Frame::Complete(_) | Frame::Failure(_) | Frame::Shutdown);
         Ok(frame)
     }
@@ -215,23 +291,6 @@ pub struct Session<S> {
     poisoned: bool,
 }
 
-fn envelope(id: u64, payload: Vec<u8>) -> io::Result<Vec<u8>> {
-    if payload.len() > MAX_FRAME_BYTES - 8 {
-        return Err(invalid("proc-macro session payload exceeds frame limit"));
-    }
-    let mut result = Vec::with_capacity(8 + payload.len());
-    result.extend_from_slice(&id.to_le_bytes());
-    result.extend_from_slice(&payload);
-    Ok(result)
-}
-
-fn unenvelope(id: u64, payload: Vec<u8>) -> io::Result<Vec<u8>> {
-    if payload.len() < 8 || payload[..8] != id.to_le_bytes() {
-        return Err(invalid("unexpected proc-macro session exchange ID"));
-    }
-    Ok(payload[8..].to_vec())
-}
-
 impl<S: Read + Write> Session<S> {
     pub fn new(stream: S) -> Self {
         Self { stream: BufferedDuplex::new(stream), next: 1, poisoned: false }
@@ -245,10 +304,9 @@ impl<S: Read + Write> Session<S> {
         Ok(self.next)
     }
 
-    fn complete(&mut self, id: u64, outcome: Outcome) -> io::Result<Outcome> {
+    fn complete(&mut self, outcome: Outcome) -> io::Result<Outcome> {
         match outcome {
             Outcome::Complete(payload) => {
-                let payload = unenvelope(id, payload)?;
                 self.next += 1;
                 self.poisoned = false;
                 Ok(Outcome::Complete(payload))
@@ -260,14 +318,15 @@ impl<S: Read + Write> Session<S> {
     pub fn invoke(
         &mut self,
         invocation: Vec<u8>,
-        mut callback: impl FnMut(Vec<u8>) -> io::Result<Vec<u8>>,
+        callback: impl FnMut(Vec<u8>) -> io::Result<Vec<u8>>,
     ) -> io::Result<Outcome> {
         let id = self.begin()?;
-        let invocation = envelope(id, invocation)?;
-        let result = server_pump(&mut self.stream, invocation, |request| {
-            envelope(id, callback(unenvelope(id, request)?)?)
-        })?;
-        self.complete(id, result)
+        let result = server_pump_exchange(
+            Exchange::with_session_id(&mut self.stream, id),
+            invocation,
+            callback,
+        )?;
+        self.complete(result)
     }
 
     pub fn respond(
@@ -278,32 +337,39 @@ impl<S: Read + Write> Session<S> {
         ) -> io::Result<Vec<u8>>,
     ) -> io::Result<Outcome> {
         let id = self.begin()?;
-        let result = helper_pump(&mut self.stream, |request, callback| {
-            let request = unenvelope(id, request)?;
-            let result =
-                handler(request, &mut |request| unenvelope(id, callback(envelope(id, request)?)?))?;
-            envelope(id, result)
-        })?;
-        self.complete(id, result)
+        let result =
+            helper_pump_exchange(Exchange::with_session_id(&mut self.stream, id), handler)?;
+        self.complete(result)
     }
 }
 
 /// Compiler-side pump. Dispatches any number of callbacks before one terminal
 /// result. Callback errors/panics close this exchange without replaying Invoke.
 /// The caller must discard the underlying connection on every return path.
-pub fn server_pump<S, C>(stream: S, invocation: Vec<u8>, mut callback: C) -> io::Result<Outcome>
+pub fn server_pump<S, C>(stream: S, invocation: Vec<u8>, callback: C) -> io::Result<Outcome>
 where
     S: Read + Write,
     C: FnMut(Vec<u8>) -> io::Result<Vec<u8>>,
 {
-    let mut exchange = Exchange::new(stream);
-    exchange.send(Frame::Invoke(invocation))?;
+    server_pump_exchange(Exchange::new(stream), invocation, callback)
+}
+
+fn server_pump_exchange<S, C>(
+    mut exchange: Exchange<S>,
+    invocation: Vec<u8>,
+    mut callback: C,
+) -> io::Result<Outcome>
+where
+    S: Read + Write,
+    C: FnMut(Vec<u8>) -> io::Result<Vec<u8>>,
+{
+    exchange.send_parts(1, &invocation)?;
     loop {
         match exchange.receive()? {
             Frame::Callback(payload) => {
                 let reply = catch_unwind(AssertUnwindSafe(|| callback(payload)))
                     .map_err(|_| io::Error::other("proc-macro callback panicked"))??;
-                exchange.send(Frame::Reply(reply))?;
+                exchange.send_parts(3, &reply)?;
             }
             Frame::Complete(payload) => return Ok(Outcome::Complete(payload)),
             Frame::Failure(payload) => return Ok(Outcome::Failure(payload)),
@@ -320,35 +386,50 @@ where
     S: Read + Write,
     H: FnOnce(Vec<u8>, &mut dyn FnMut(Vec<u8>) -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>>,
 {
-    let mut exchange = Exchange::new(stream);
-    let invocation = match exchange.receive()? {
+    helper_pump_exchange(Exchange::new(stream), handler)
+}
+
+fn helper_pump_exchange<S, H>(mut exchange: Exchange<S>, handler: H) -> io::Result<Outcome>
+where
+    S: Read + Write,
+    H: FnOnce(Vec<u8>, &mut dyn FnMut(Vec<u8>) -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>>,
+{
+    let mut invocation = match exchange.receive()? {
         Frame::Invoke(payload) => payload,
         Frame::Shutdown => return Ok(Outcome::Shutdown),
         _ => return Err(invalid("expected Invoke or idle Shutdown")),
     };
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        handler(invocation, &mut |payload| {
-            exchange.send(Frame::Callback(payload))?;
-            match exchange.receive()? {
-                Frame::Reply(reply) => Ok(reply),
-                _ => {
-                    exchange.terminal = true;
-                    Err(invalid("expected callback Reply"))
+    let result = if let Some(id) = exchange.session_id
+        && (invocation.len() < 8 || invocation[..8] != id.to_le_bytes())
+    {
+        Ok(Err(invalid("unexpected proc-macro session exchange ID")))
+    } else {
+        if exchange.session_id.is_some() {
+            invocation.drain(..8);
+        }
+        catch_unwind(AssertUnwindSafe(|| {
+            handler(invocation, &mut |payload| {
+                exchange.send_parts(2, &payload)?;
+                match exchange.receive()? {
+                    Frame::Reply(reply) => Ok(reply),
+                    _ => {
+                        exchange.terminal = true;
+                        Err(invalid("expected callback Reply"))
+                    }
                 }
-            }
-        })
-    }));
+            })
+        }))
+    };
     let outcome = match result {
         Ok(Ok(payload)) => Outcome::Complete(payload),
         Ok(Err(error)) => Outcome::Failure(error.to_string().into_bytes()),
         Err(_) => Outcome::Failure(b"proc-macro helper panicked".to_vec()),
     };
-    let frame = match &outcome {
-        Outcome::Complete(payload) => Frame::Complete(payload.clone()),
-        Outcome::Failure(payload) => Frame::Failure(payload.clone()),
+    match &outcome {
+        Outcome::Complete(payload) => exchange.send_parts(4, payload)?,
+        Outcome::Failure(payload) => exchange.send_parts(5, payload)?,
         Outcome::Shutdown => unreachable!(),
-    };
-    exchange.send(frame)?;
+    }
     Ok(outcome)
 }
 
@@ -361,6 +442,16 @@ mod tests {
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &frame).unwrap();
         bytes
+    }
+
+    fn envelope(id: u64, payload: Vec<u8>) -> io::Result<Vec<u8>> {
+        if payload.len() > MAX_FRAME_BYTES - 8 {
+            return Err(invalid("proc-macro session payload exceeds frame limit"));
+        }
+        let mut result = Vec::with_capacity(8 + payload.len());
+        result.extend_from_slice(&id.to_le_bytes());
+        result.extend_from_slice(&payload);
+        Ok(result)
     }
 
     struct CountingIo {
