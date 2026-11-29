@@ -2017,6 +2017,64 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
         ResolverOutputs { global_ctxt, ast_lowering }
     }
 
+    /// Resident body-recheck helper: extracts `ResolverOutputs` via `mem::take`
+    /// while leaving the module graph, imports, prelude, and macro tables intact
+    /// so subsequent body-only edits can late-resolve a single function in-memory.
+    pub fn jr_take_outputs(&mut self) -> ResolverOutputs<'tcx> {
+        let proc_macros = mem::take(&mut self.proc_macros);
+        let expn_that_defined = mem::take(&mut self.expn_that_defined);
+        let extern_crate_map = mem::take(&mut self.extern_crate_map);
+        let maybe_unused_trait_imports = mem::take(&mut self.maybe_unused_trait_imports);
+        let glob_map = mem::take(&mut self.glob_map);
+        let main_def = self.main_def.take();
+        let confused_type_with_std_module = mem::take(&mut self.confused_type_with_std_module);
+        let paths_matching_assoc_types = mem::take(&mut self.paths_matching_assoc_types);
+        let effective_visibilities = mem::take(&mut self.effective_visibilities);
+
+        let stripped_cfg_items = mem::take(&mut self.stripped_cfg_items)
+            .into_iter()
+            .filter_map(|item| {
+                let parent_scope = self.owners.get(&item.parent_scope)?.def_id.to_def_id();
+                Some(StrippedCfgItem { parent_scope, ident: item.ident, cfg: item.cfg })
+            })
+            .collect();
+        let disambiguators = mem::take(&mut self.disambiguators)
+            .into_items()
+            .map(|(def_id, disamb)| (def_id, Steal::new(disamb)))
+            .collect();
+
+        let global_ctxt = ResolverGlobalCtxt {
+            expn_that_defined,
+            visibilities_for_hashing: mem::take(&mut self.visibilities_for_hashing),
+            effective_visibilities,
+            macro_reachable_adts: mem::take(&mut self.macro_reachable_adts),
+            extern_crate_map,
+            module_children: mem::take(&mut self.module_children),
+            ambig_module_children: mem::take(&mut self.ambig_module_children),
+            glob_map,
+            maybe_unused_trait_imports,
+            main_def,
+            trait_impls: mem::take(&mut self.trait_impls),
+            proc_macros,
+            confused_type_with_std_module,
+            paths_matching_assoc_types,
+            doc_link_resolutions: mem::take(&mut self.doc_link_resolutions),
+            doc_link_traits_in_scope: mem::take(&mut self.doc_link_traits_in_scope),
+            all_macro_rules: mem::take(&mut self.all_macro_rules),
+            stripped_cfg_items,
+            delegation_infos: mem::take(&mut self.delegation_infos),
+            delegation_inherent_fn_map: mem::take(&mut self.delegation_inherent_fn_map),
+        };
+        let ast_lowering = ResolverAstLowering {
+            partial_res_map: mem::take(&mut self.partial_res_map),
+            next_node_id: self.next_node_id,
+            owners: mem::take(&mut self.owners),
+            lint_buffer: Steal::new(mem::take(&mut self.lint_buffer)),
+            disambiguators,
+        };
+        ResolverOutputs { global_ctxt, ast_lowering }
+    }
+
     fn cstore(&self) -> FreezeReadGuard<'_, CStore> {
         CStore::from_tcx(self.tcx)
     }

@@ -132,6 +132,16 @@ impl<'a> Parser<'a> {
             .map(|i| i.map(Box::new))
     }
 
+    /// Resident body-recheck helper: parses a single `impl` associated item.
+    pub fn jr_parse_impl_assoc_item(&mut self) -> PResult<'a, Option<Box<AssocItem>>> {
+        let fn_parse_mode = FnParseMode {
+            req_name: |_, _| true,
+            context: FnContext::Impl,
+            req_body: true,
+        };
+        Ok(self.parse_assoc_item(fn_parse_mode, ForceCollect::No)?.flatten())
+    }
+
     fn parse_item_(
         &mut self,
         fn_parse_mode: FnParseMode,

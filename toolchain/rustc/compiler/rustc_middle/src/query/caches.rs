@@ -31,6 +31,18 @@ pub trait QueryCache: Sized {
     /// Calls a closure on each entry in this cache.
     fn for_each(&self, f: &mut dyn FnMut(&Self::Key, &Self::Value, DepNodeIndex));
 
+    /// Resident body-recheck helper: clears a cached entry for `key`.
+    ///
+    /// # Safety
+    /// Caller must guarantee single-threaded exclusive access during resident body recheck.
+    unsafe fn jr_clear(&self, _key: &Self::Key) {}
+
+    /// Resident body-recheck helper: overwrites a cached entry for `key`.
+    ///
+    /// # Safety
+    /// Caller must guarantee single-threaded exclusive access during resident body recheck.
+    unsafe fn jr_overwrite(&self, _key: Self::Key, _value: Self::Value, _index: DepNodeIndex) {}
+
     /// Returns the number of entries currently in this cache.
     ///
     /// Useful for reserving capacity in data structures that will hold the
@@ -74,6 +86,14 @@ where
                 f(k, &v.0, v.1);
             }
         }
+    }
+
+    unsafe fn jr_clear(&self, key: &K) {
+        self.cache.jr_remove(key);
+    }
+
+    unsafe fn jr_overwrite(&self, key: K, value: V, index: DepNodeIndex) {
+        self.cache.jr_overwrite(key, (value, index));
     }
 
     fn len(&self) -> usize {
@@ -170,6 +190,22 @@ where
         self.foreign.for_each(f);
     }
 
+    unsafe fn jr_clear(&self, key: &DefId) {
+        if key.krate == LOCAL_CRATE {
+            unsafe { self.local.jr_clear(&key.index) };
+        } else {
+            unsafe { self.foreign.jr_clear(key) };
+        }
+    }
+
+    unsafe fn jr_overwrite(&self, key: DefId, value: V, index: DepNodeIndex) {
+        if key.krate == LOCAL_CRATE {
+            unsafe { self.local.jr_overwrite(key.index, value, index) };
+        } else {
+            unsafe { self.foreign.jr_overwrite(key, value, index) };
+        }
+    }
+
     fn len(&self) -> usize {
         self.local.len() + self.foreign.len()
     }
@@ -195,6 +231,14 @@ where
 
     fn for_each(&self, f: &mut dyn FnMut(&Self::Key, &Self::Value, DepNodeIndex)) {
         self.for_each(f)
+    }
+
+    unsafe fn jr_clear(&self, key: &K) {
+        unsafe { self.jr_clear(key) };
+    }
+
+    unsafe fn jr_overwrite(&self, key: K, value: V, index: DepNodeIndex) {
+        unsafe { self.jr_overwrite(key, value, index) };
     }
 
     fn len(&self) -> usize {

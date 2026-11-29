@@ -6,7 +6,7 @@ pub use self::dep_node::{DepKind, DepKindVTable, DepNode, WorkProductId, dep_kin
 pub use self::dep_node_key::DepNodeKey;
 pub use self::graph::{
     DepGraph, DepGraphData, DepNodeIndex, QuerySideEffect, TaskDepsRef, WorkProduct,
-    WorkProductMap, hash_result,
+    WorkProductMap, hash_result, jr_dep_graph_suppressed, jr_with_dep_graph_suppressed,
 };
 use self::graph::{MarkFrame, print_markframe_trace};
 pub use self::resident::{

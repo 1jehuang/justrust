@@ -768,6 +768,27 @@ impl<'a> DiagCtxtHandle<'a> {
         self.dcx.inner.borrow().has_errors_or_delayed_bugs()
     }
 
+    /// Resident body-recheck helper: resets accumulated per-request error/warning
+    /// state while keeping the emitter and flags intact for the next recheck.
+    pub fn jr_reset_for_resident_recheck(&self) {
+        let mut inner = self.dcx.inner.borrow_mut();
+        inner.err_guars.clear();
+        inner.lint_err_guars.clear();
+        inner.delayed_bugs.clear();
+        inner.deduplicated_err_count = 0;
+        inner.deduplicated_warn_count = 0;
+        inner.has_printed = false;
+        inner.suppressed_expected_diag = false;
+        inner.taught_diagnostics.clear();
+        inner.emitted_diagnostic_codes.clear();
+        inner.emitted_diagnostics.clear();
+        inner.emitted_recursion_depth_exceeding_limit = false;
+        inner.stashed_diagnostics.clear();
+        inner.future_breakage_diagnostics.clear();
+        inner.fulfilled_expectations.clear();
+        inner.sorted_buffer = None;
+    }
+
     pub fn print_error_count(&self) {
         let mut inner = self.dcx.inner.borrow_mut();
 

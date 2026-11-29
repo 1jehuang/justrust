@@ -5830,6 +5830,228 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
             (use_items, use_injections)
         })
     }
+
+    /// Resident body-recheck helper: assigns fresh `NodeId`s and runs late
+    /// resolution for a single freshly parsed function `AstOwner` (`Item` or
+    /// `ImplItem`) inside its enclosing module (and `impl` `Self` scope, if any).
+    ///
+    /// Returns `Err(reason)` if the AST contains constructs that allocate new
+    /// `LocalDefId`s or require macro expansion (triggering clean fallback to a
+    /// full compile).
+    pub fn jr_resolve_single_fn(
+        &mut self,
+        def_id: LocalDefId,
+        enclosing_mod: LocalDefId,
+        impl_info: Option<(LocalDefId, Option<DefId>)>,
+        owner: &mut rustc_middle::middle::resolve::AstOwner,
+    ) -> Result<rustc_middle::middle::resolve::ResolverAstLowering<'tcx>, &'static str> {
+        use rustc_ast::mut_visit::MutVisitor;
+        use rustc_ast::visit::Visitor;
+        use rustc_middle::middle::resolve::{AstOwner, PerOwnerResolverData, ResolverAstLowering};
+        use rustc_data_structures::steal::Steal;
+
+        struct EligibilityCheck {
+            reject: Option<&'static str>,
+        }
+        impl<'ast> Visitor<'ast> for EligibilityCheck {
+            fn visit_stmt(&mut self, s: &'ast Stmt) {
+                if self.reject.is_some() {
+                    return;
+                }
+                match &s.kind {
+                    StmtKind::Item(_) => {
+                        self.reject = Some("nested-item");
+                        return;
+                    }
+                    StmtKind::MacCall(_) => {
+                        self.reject = Some("macro-call");
+                        return;
+                    }
+                    _ => {}
+                }
+                visit::walk_stmt(self, s);
+            }
+            fn visit_expr(&mut self, e: &'ast Expr) {
+                if self.reject.is_some() {
+                    return;
+                }
+                match &e.kind {
+                    ExprKind::Closure(_) => {
+                        self.reject = Some("closure");
+                        return;
+                    }
+                    ExprKind::Gen(..) => {
+                        self.reject = Some("gen-block");
+                        return;
+                    }
+                    ExprKind::ConstBlock(_) => {
+                        self.reject = Some("const-block");
+                        return;
+                    }
+                    ExprKind::InlineAsm(_) => {
+                        self.reject = Some("inline-asm");
+                        return;
+                    }
+                    ExprKind::MacCall(_) => {
+                        self.reject = Some("macro-call");
+                        return;
+                    }
+                    ExprKind::Array(exprs) => {
+                        for expr in exprs {
+                            self.visit_expr(expr);
+                        }
+                        return;
+                    }
+                    ExprKind::Repeat(..) => {
+                        self.reject = Some("repeat-anon-const");
+                        return;
+                    }
+                    _ => {}
+                }
+                visit::walk_expr(self, e);
+            }
+            fn visit_ty(&mut self, t: &'ast Ty) {
+                if self.reject.is_some() {
+                    return;
+                }
+                match &t.kind {
+                    TyKind::Array(_, _) => {
+                        self.reject = Some("array-anon-const");
+                        return;
+                    }
+                    TyKind::MacCall(_) => {
+                        self.reject = Some("macro-call");
+                        return;
+                    }
+                    TyKind::ImplTrait(_, _) => {
+                        self.reject = Some("impl-trait");
+                        return;
+                    }
+                    _ => {}
+                }
+                visit::walk_ty(self, t);
+            }
+            fn visit_pat(&mut self, p: &'ast Pat) {
+                if self.reject.is_some() {
+                    return;
+                }
+                if matches!(&p.kind, PatKind::MacCall(_)) {
+                    self.reject = Some("macro-call");
+                    return;
+                }
+                visit::walk_pat(self, p);
+            }
+        }
+
+        let mut check = EligibilityCheck { reject: None };
+        match owner {
+            AstOwner::Item(item) => check.visit_item(item),
+            AstOwner::ImplItem(item) => {
+                check.visit_assoc_item(item, visit::AssocCtxt::Impl { of_trait: false })
+            }
+            _ => return Err("unsupported-owner-kind"),
+        }
+        if let Some(reason) = check.reject {
+            return Err(reason);
+        }
+
+        let Some(&local_mod) = self.local_module_map.get(&enclosing_mod) else {
+            return Err("missing-enclosing-module");
+        };
+        let module = local_mod.into();
+
+        // Assign fresh NodeIds to every AST node in this re-parsed function.
+        struct AssignIds<'a, 'ra, 'tcx> {
+            resolver: &'a mut Resolver<'ra, 'tcx>,
+        }
+        impl<'a, 'ra, 'tcx> MutVisitor for AssignIds<'a, 'ra, 'tcx> {
+            fn visit_id(&mut self, id: &mut NodeId) {
+                *id = self.resolver.next_node_id();
+            }
+        }
+        let owner_node_id = match owner {
+            AstOwner::Item(item) => {
+                AssignIds { resolver: self }.visit_item(item);
+                item.id
+            }
+            AstOwner::ImplItem(item) => {
+                AssignIds { resolver: self }.visit_assoc_item(
+                    item,
+                    visit::AssocCtxt::Impl { of_trait: false },
+                );
+                item.id
+            }
+            _ => unreachable!(),
+        };
+
+        self.partial_res_map.clear();
+        self.owners.clear();
+        self.owners.insert(owner_node_id, PerOwnerResolverData::new(owner_node_id, def_id));
+
+        let parent_scope = ParentScope::module(module, self.arenas);
+        let start_rib_kind = RibKind::Module(module);
+        let mut visitor = LateResolutionVisitor {
+            r: self,
+            parent_scope,
+            ribs: PerNS {
+                value_ns: vec![Rib::new(start_rib_kind)],
+                type_ns: vec![Rib::new(start_rib_kind)],
+                macro_ns: vec![Rib::new(start_rib_kind)],
+            },
+            last_block_rib: None,
+            label_ribs: Vec::new(),
+            lifetime_ribs: Vec::new(),
+            lifetime_elision_candidates: None,
+            current_trait_ref: None,
+            diag_metadata: Default::default(),
+            in_func_body: false,
+            lifetime_uses: Default::default(),
+            use_injections: Vec::new(),
+            use_items: Vec::new(),
+        };
+
+        match owner {
+            AstOwner::Item(item) => {
+                visitor.visit_item(item);
+            }
+            AstOwner::ImplItem(item) => {
+                let Some((impl_def_id, trait_id)) = impl_info else {
+                    return Err("missing-impl-info");
+                };
+                let is_trait_impl = trait_id.is_some();
+                let res = Res::SelfTyAlias {
+                    alias_to: impl_def_id.to_def_id(),
+                    is_trait_impl,
+                };
+                visitor.with_self_rib(res, |this| {
+                    this.with_self_rib_ns(ValueNS, Res::SelfCtor(impl_def_id.to_def_id()), |this| {
+                        let mut seen_trait_items = Default::default();
+                        with_owner(this, item.id, |this| {
+                            this.resolve_impl_item(
+                                item,
+                                &mut seen_trait_items,
+                                trait_id,
+                                is_trait_impl,
+                                DUMMY_NODE_ID,
+                            );
+                        });
+                    });
+                });
+            }
+            _ => unreachable!(),
+        }
+
+        let partial_res_map = std::mem::take(&mut self.partial_res_map);
+        let owners = std::mem::take(&mut self.owners);
+        let next_node_id = self.next_node_id;
+        Ok(ResolverAstLowering {
+            partial_res_map,
+            next_node_id,
+            owners,
+            lint_buffer: Steal::new(Default::default()),
+            disambiguators: Default::default(),
+        })
+    }
 }
 
 /// Check if definition matches a path

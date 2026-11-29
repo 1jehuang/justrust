@@ -106,6 +106,8 @@ mod signal_handler {
 #[cfg(all(unix, any(target_env = "gnu", target_os = "macos")))]
 mod resident;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod resident_body;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod resident_cargo;
 #[cfg(target_os = "linux")]
 mod resident_proc_macro;
@@ -420,7 +422,29 @@ pub(crate) fn run_compiler_pipeline_with_live_identity<'tcx>(
             .unwrap_or_else(|| sess.dcx().fatal("resident type domain context capacity exhausted"))
         }
         None => create_and_enter_global_ctxt(compiler, krate, |tcx| {
-            analyze_and_codegen(compiler, tcx, callbacks)
+            let res = analyze_and_codegen(compiler, tcx, callbacks);
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if crate::resident_body::has_park_slot()
+                && passes::jr_is_metadata_only_check(sess)
+                && tcx.dcx().has_errors().is_none()
+            {
+                match res {
+                    Some(Done::Pending(linker)) => {
+                        let joined =
+                            linker.join(sess, tcx.incr_comp_session.as_ref(), codegen_backend);
+                        let crate_hash = joined.crate_hash;
+                        joined.link(sess, codegen_backend);
+                        crate::resident_body::park_live_tcx(tcx);
+                        return Some(Done::Linked(crate_hash));
+                    }
+                    Some(Done::Linked(crate_hash)) => {
+                        crate::resident_body::park_live_tcx(tcx);
+                        return Some(Done::Linked(crate_hash));
+                    }
+                    None => {}
+                }
+            }
+            res
         }),
     };
 

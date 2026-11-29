@@ -104,6 +104,51 @@ impl<'tcx> Iterator for ParentOwnerIterator<'tcx> {
 }
 
 impl<'tcx> TyCtxt<'tcx> {
+    /// Resident body-recheck helper: replaces a single function owner's lowered HIR
+    /// and evicts all body-level analysis queries for `def_id` so `typeck` and
+    /// `mir_borrowck` re-run against the newly lowered body.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive single-threaded access to `TyCtxt` while parked
+    /// between resident check requests.
+    pub unsafe fn jr_replace_body_and_evict(
+        self,
+        def_id: LocalDefId,
+        new_owner: rustc_hir::MaybeOwner<'tcx>,
+    ) {
+        use crate::dep_graph::DepNodeIndex;
+        use crate::hir::{AttributeMap, ProjectedMaybeOwner};
+        use crate::query::QueryCache;
+        use crate::query::erase::erase_val;
+
+        let qv = &self.query_system.query_vtables;
+        let dep = DepNodeIndex::from_u32(0);
+        let projected = ProjectedMaybeOwner::new(new_owner);
+        let attrs = new_owner.as_owner().map_or(AttributeMap::EMPTY, |o| &o.attrs);
+        unsafe {
+            <_ as QueryCache>::jr_overwrite(&qv.lower_to_hir.cache, def_id, erase_val(new_owner), dep);
+            <_ as QueryCache>::jr_overwrite(&qv.hir_owner.cache, def_id, erase_val(projected), dep);
+            <_ as QueryCache>::jr_overwrite(
+                &qv.hir_attr_map.cache,
+                OwnerId { def_id },
+                erase_val(attrs),
+                dep,
+            );
+            <_ as QueryCache>::jr_clear(&qv.typeck_root.cache, &def_id);
+            <_ as QueryCache>::jr_clear(&qv.used_trait_imports.cache, &def_id);
+            <_ as QueryCache>::jr_clear(&qv.thir_body.cache, &def_id);
+            <_ as QueryCache>::jr_clear(&qv.mir_built.cache, &def_id);
+            <_ as QueryCache>::jr_clear(&qv.mir_promoted.cache, &def_id);
+            <_ as QueryCache>::jr_clear(&qv.mir_drops_elaborated_and_const_checked.cache, &def_id);
+            <_ as QueryCache>::jr_clear(&qv.mir_borrowck.cache, &def_id);
+            <_ as QueryCache>::jr_clear(&qv.check_match.cache, &def_id);
+            <_ as QueryCache>::jr_clear(&qv.check_unsafety.cache, &def_id);
+            <_ as QueryCache>::jr_clear(&qv.check_liveness.cache, &def_id);
+            <_ as QueryCache>::jr_clear(&qv.check_tail_calls.cache, &def_id);
+            <_ as QueryCache>::jr_clear(&qv.mir_const_qualif.cache, &def_id.to_def_id());
+        }
+    }
+
     #[inline]
     pub fn local_def_id_to_hir_id(self, def_id: impl IntoQueryKey<LocalDefId>) -> HirId {
         let def_id = def_id.into_query_key();

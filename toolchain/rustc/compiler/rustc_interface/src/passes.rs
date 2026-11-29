@@ -848,35 +848,120 @@ fn write_out_deps(tcx: TyCtxt<'_>, outputs: &OutputFilenames, out_filenames: &[P
     }
 }
 
+thread_local! {
+    /// Scoped resident resolver slot active only for the duration of
+    /// `create_and_enter_global_ctxt` on metadata-only resident check sessions.
+    /// The RAII guard ensures the `Resolver` is dropped before `GlobalCtxt` and
+    /// `ResolverArenas`.
+    static JR_RESIDENT_RESOLVER: std::cell::Cell<Option<(
+        *const WorkerLocal<rustc_resolve::ResolverArenas<'static>>,
+        *mut Option<Resolver<'static, 'static>>,
+    )>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether this session is a metadata-only check compilation eligible for
+/// resident live-`TyCtxt` body-edit retention.
+pub fn jr_is_metadata_only_check(sess: &Session) -> bool {
+    if !rustc_session::resident::is_process() {
+        return false;
+    }
+    if matches!(
+        std::env::var_os("JUSTRUST_RESIDENT_BODY_FASTPATH")
+            .as_deref()
+            .and_then(|v| v.to_str()),
+        Some("0" | "off" | "false" | "no")
+    ) {
+        return false;
+    }
+    let ot = &sess.opts.output_types;
+    ot.contains_key(&OutputType::Metadata)
+        && !ot.contains_key(&OutputType::Exe)
+        && !ot.contains_key(&OutputType::Object)
+        && !ot.contains_key(&OutputType::Assembly)
+        && !ot.contains_key(&OutputType::LlvmAssembly)
+        && !ot.contains_key(&OutputType::Bitcode)
+        && !ot.contains_key(&OutputType::Mir)
+        && !ot.contains_key(&OutputType::ThinLinkBitcode)
+}
+
+pub use rustc_ast_lowering::jr_lower_single_owner;
+
+/// Runs `f` with the retained `Resolver` for the active resident check session.
+pub fn jr_with_retained_resolver<'tcx, R>(
+    f: impl FnOnce(&mut Resolver<'_, 'tcx>) -> R,
+) -> Option<R> {
+    let (_arenas_ptr, resolver_ptr) = JR_RESIDENT_RESOLVER.with(|c| c.get())?;
+    // SAFETY: `resolver_ptr` points to the stack-owned `Option<Resolver>` in
+    // `create_and_enter_global_ctxt`, which outlives the `|tcx|` closure.
+    let slot = unsafe { &mut *(resolver_ptr as *mut Option<Resolver<'_, 'tcx>>) };
+    let resolver = slot.as_mut()?;
+    Some(f(resolver))
+}
+
 fn resolver_for_lowering_raw<'tcx>(
     tcx: TyCtxt<'tcx>,
     (): (),
 ) -> (&'tcx Steal<ResolverAstLowering<'tcx>>, &'tcx Steal<ast::Crate>, &'tcx ResolverGlobalCtxt) {
     let mut costs = ResolverPhaseCosts::new();
-    let arenas = WorkerLocal::new(|_| Resolver::arenas());
+    let resident_slot = JR_RESIDENT_RESOLVER.with(|c| c.get());
+    let local_arenas = if resident_slot.is_none() {
+        Some(WorkerLocal::new(|_| Resolver::arenas()))
+    } else {
+        None
+    };
     let _ = tcx.registered_attr_tools(()); // Uses `crate_for_resolver`.
     let _ = tcx.registered_lint_tools(()); // Uses `crate_for_resolver`.
     let (krate, pre_configured_attrs) = tcx.crate_for_resolver(()).steal();
     // Root parsing normally precedes this provider. This interval only counts
     // AST acquisition/configuration actually performed by this invocation.
     costs.finish("resolver::resolver_ast_acquisition");
-    let mut resolver = Resolver::new(
-        tcx,
-        &pre_configured_attrs,
-        krate.spans.inner_span,
-        krate.spans.inject_use_span,
-        &arenas,
-    );
-    costs.finish("resolver::resolver_construction");
-    let krate = configure_and_expand(krate, &pre_configured_attrs, &mut resolver, &mut costs);
-
-    // Don't mutate the cstore or stable crate id map from here on.
-    tcx.untracked().freeze_cstore();
-
-    let ResolverOutputs {
-        global_ctxt: untracked_resolutions,
-        ast_lowering: untracked_resolver_for_lowering,
-    } = resolver.into_outputs();
+    let (krate, untracked_resolutions, untracked_resolver_for_lowering) =
+        if let Some((arenas_ptr, resolver_ptr)) = resident_slot {
+            // SAFETY: `arenas_ptr` and `resolver_ptr` live on the stack of
+            // `create_and_enter_global_ctxt` for the full lifetime of `tcx`.
+            let arenas = unsafe { &*arenas_ptr };
+            let mut resolver = Resolver::new(
+                tcx,
+                &pre_configured_attrs,
+                krate.spans.inner_span,
+                krate.spans.inject_use_span,
+                arenas,
+            );
+            costs.finish("resolver::resolver_construction");
+            let krate =
+                configure_and_expand(krate, &pre_configured_attrs, &mut resolver, &mut costs);
+            tcx.untracked().freeze_cstore();
+            let ResolverOutputs {
+                global_ctxt: untracked_resolutions,
+                ast_lowering: untracked_resolver_for_lowering,
+            } = resolver.jr_take_outputs();
+            // SAFETY: lifetime-erase `'tcx` into the scoped stack slot; the RAII
+            // guard drops it before `gcx_cell` and `resolver_arenas`.
+            unsafe {
+                let slot = &mut *(resolver_ptr as *mut Option<Resolver<'static, 'tcx>>);
+                *slot = Some(resolver);
+            }
+            (krate, untracked_resolutions, untracked_resolver_for_lowering)
+        } else {
+            let arenas = local_arenas.as_ref().unwrap();
+            let mut resolver = Resolver::new(
+                tcx,
+                &pre_configured_attrs,
+                krate.spans.inner_span,
+                krate.spans.inject_use_span,
+                arenas,
+            );
+            costs.finish("resolver::resolver_construction");
+            let krate =
+                configure_and_expand(krate, &pre_configured_attrs, &mut resolver, &mut costs);
+            // Don't mutate the cstore or stable crate id map from here on.
+            tcx.untracked().freeze_cstore();
+            let ResolverOutputs {
+                global_ctxt: untracked_resolutions,
+                ast_lowering: untracked_resolver_for_lowering,
+            } = resolver.into_outputs();
+            (krate, untracked_resolutions, untracked_resolver_for_lowering)
+        };
     costs.finish("resolver::freeze_and_resolver_outputs");
 
     let result: (
@@ -1010,8 +1095,44 @@ pub fn create_and_enter_global_ctxt<T, F: for<'tcx> FnOnce(TyCtxt<'tcx>) -> T>(
     // the context is dropped before the resources and their backing arenas.
     let arena = WorkerLocal::new(|_| Arena::default());
     let hir_arena = WorkerLocal::new(|_| rustc_hir::Arena::default());
+    let resolver_arenas = if jr_is_metadata_only_check(&compiler.sess) {
+        Some(WorkerLocal::new(|_| Resolver::arenas()))
+    } else {
+        None
+    };
     let resources = ty::GlobalCtxtResources::fresh(&arena, &hir_arena);
     let gcx_cell = OnceLock::new();
+    let mut retained_resolver: Option<Resolver<'_, '_>> = None;
+
+    struct ResolverScopeGuard {
+        prev: Option<(
+            *const WorkerLocal<rustc_resolve::ResolverArenas<'static>>,
+            *mut Option<Resolver<'static, 'static>>,
+        )>,
+        slot: Option<*mut Option<Resolver<'static, 'static>>>,
+    }
+    impl Drop for ResolverScopeGuard {
+        fn drop(&mut self) {
+            JR_RESIDENT_RESOLVER.with(|c| c.set(self.prev));
+            if let Some(slot) = self.slot {
+                // SAFETY: drop `Resolver` before `gcx_cell` and `resolver_arenas`.
+                unsafe {
+                    (*slot) = None;
+                }
+            }
+        }
+    }
+
+    let _resolver_guard = if let Some(ref arenas) = resolver_arenas {
+        let arenas_ptr = (arenas as *const WorkerLocal<rustc_resolve::ResolverArenas<'_>>)
+            .cast::<WorkerLocal<rustc_resolve::ResolverArenas<'static>>>();
+        let slot_ptr = (&mut retained_resolver as *mut Option<Resolver<'_, '_>>)
+            .cast::<Option<Resolver<'static, 'static>>>();
+        let prev = JR_RESIDENT_RESOLVER.with(|c| c.replace(Some((arenas_ptr, slot_ptr))));
+        Some(ResolverScopeGuard { prev, slot: Some(slot_ptr) })
+    } else {
+        None
+    };
 
     create_and_enter_global_ctxt_inner(compiler, &gcx_cell, &resources, krate, f)
 }

@@ -55,6 +55,33 @@ pub enum QuerySideEffect {
     CheckFeature { symbol: Symbol },
 }
 
+/// Thread-local suppression of incremental `DepGraph` recording during
+/// single-threaded resident body rechecks.
+///
+/// The initial compilation has already finished and saved its incremental
+/// dep-graph before parking. Re-running `typeck` / `mir_borrowck` for an edited
+/// function body must bypass `DepGraph` recording so re-forced queries do not
+/// collide with already-allocated `DepNode`s.
+pub fn jr_dep_graph_suppressed() -> bool {
+    JR_DEP_GRAPH_SUPPRESSED.with(|c| c.get())
+}
+
+pub fn jr_with_dep_graph_suppressed<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            JR_DEP_GRAPH_SUPPRESSED.with(|c| c.set(self.0));
+        }
+    }
+    let prev = JR_DEP_GRAPH_SUPPRESSED.with(|c| c.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+thread_local! {
+    static JR_DEP_GRAPH_SUPPRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Clone)]
 pub struct DepGraph {
     observation_enabled: bool,
@@ -240,13 +267,13 @@ impl DepGraph {
 
     #[inline]
     pub fn data(&self) -> Option<&DepGraphData> {
-        self.data.as_deref()
+        if jr_dep_graph_suppressed() { None } else { self.data.as_deref() }
     }
 
     /// Returns `true` if we are actually building the full dep-graph, and `false` otherwise.
     #[inline]
     pub fn is_fully_enabled(&self) -> bool {
-        self.data.is_some()
+        !jr_dep_graph_suppressed() && self.data.is_some()
     }
 
     /// Returns a clone of the in-memory retained dep graph, if it is being built

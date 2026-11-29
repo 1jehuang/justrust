@@ -184,6 +184,29 @@ impl<K: Eq + Hash, V> ShardedHashMap<K, V> {
         }
     }
 
+    /// Resident body-recheck helper: removes a key if present.
+    pub fn jr_remove(&self, key: &K) {
+        let hash = make_hash(key);
+        let mut shard = self.lock_shard_by_hash(hash);
+        if let Ok(entry) = shard.find_entry(hash, |(k, _)| k == key) {
+            entry.remove();
+        }
+    }
+
+    /// Resident body-recheck helper: inserts or overwrites a key.
+    pub fn jr_overwrite(&self, key: K, value: V) {
+        let hash = make_hash(&key);
+        let mut shard = self.lock_shard_by_hash(hash);
+        match table_entry(&mut shard, hash, &key) {
+            Entry::Occupied(mut e) => {
+                e.get_mut().1 = value;
+            }
+            Entry::Vacant(e) => {
+                e.insert((key, value));
+            }
+        }
+    }
+
     /// Insert value into the [`ShardedHashMap`] with unique key.
     ///
     /// This function panics if debug_assertions are enabled and uniqueness is violated.

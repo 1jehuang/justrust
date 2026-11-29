@@ -722,6 +722,8 @@ fn serve_requests(
     let mut watch_attempted = false;
     let mut watch: Option<InputWatch> = None;
     let mut revision = 0;
+    let mut parked_check: Option<crate::resident_body::ParkedCheckHandle> = None;
+    let worker_cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     loop {
         let (mut peer, request, mut prepared) =
             if let Some((peer, request, prepared, callbacks)) = pending.take() {
@@ -880,57 +882,108 @@ fn serve_requests(
         let start = Instant::now();
         let query_cost = rustc_query_impl::provider_stats::begin(query_cost_enabled);
         let mut callbacks = crate::TimePassesCallbacks::default();
-        let (result, macro_stats) = lease
-            .with_current(|| -> Result<_, String> {
-                // This owner is destroyed before restoring stdio or finishing
-                // the request scheduler, including ordinary fatal diagnostics.
-                // Never retain macro descriptors/decoders across requests.
-                let macros = if macro_helpers && !inproc_macros {
-                    Some(
-                        rustc_metadata::resident_proc_macro_request::RequestMacros::begin(
-                            std::env::current_exe().map_err(|error| error.to_string())?,
-                            lease.client(),
+        let mut fastpath_reason: Option<&'static str> = None;
+        let mut fastpath_status: Option<i32> = None;
+        if batch.is_none() {
+            if let Some(ref mut handle) = parked_check {
+                if handle.matches(&argv, &worker_cwd) {
+                    match handle.try_fast_recheck() {
+                        crate::resident_body::RecheckOutcome::Done { status, reason } => {
+                            fastpath_status = Some(status);
+                            fastpath_reason = Some(reason);
+                        }
+                        crate::resident_body::RecheckOutcome::Fallback { reason } => {
+                            fastpath_reason = Some(reason);
+                            parked_check = None;
+                        }
+                    }
+                } else {
+                    parked_check.take().unwrap().shutdown();
+                    fastpath_reason = Some("argv-or-cwd-changed");
+                }
+            }
+        }
+        let (status, macro_stats) = if let Some(status) = fastpath_status {
+            (status, None)
+        } else {
+            let (result, macro_stats) = lease
+                .with_current(|| -> Result<_, String> {
+                    // This owner is destroyed before restoring stdio or finishing
+                    // the request scheduler, including ordinary fatal diagnostics.
+                    // Never retain macro descriptors/decoders across requests.
+                    let macros = if macro_helpers && !inproc_macros {
+                        Some(
+                            rustc_metadata::resident_proc_macro_request::RequestMacros::begin(
+                                std::env::current_exe().map_err(|error| error.to_string())?,
+                                lease.client(),
+                            )
+                            .map_err(|error| error.to_string())?,
                         )
-                        .map_err(|error| error.to_string())?,
-                    )
-                } else {
-                    None
-                };
-                let live_invocation = if batch.is_some() {
-                    super::resident::frozen_semantic_invocation(&argv).ok()
-                } else {
-                    None
-                };
-                let result = crate::catch_fatal_errors(|| {
-                    if let Some(batch) = batch {
-                        let (prepared, initial_callbacks) =
-                            prepared.take().expect("owned preflight");
-                        callbacks = initial_callbacks;
-                        batch.run(
-                            prepared.config,
-                            |compiler, domain| {
-                                crate::run_compiler_pipeline_with_live_identity(
-                                    compiler,
-                                    Some(domain),
-                                    &mut callbacks,
-                                    prepared.has_input,
-                                    prepared.help_only,
-                                    prepared.registered_lints,
-                                    live_invocation.as_deref(),
-                                );
+                    } else {
+                        None
+                    };
+                    let live_invocation = if batch.is_some() {
+                        super::resident::frozen_semantic_invocation(&argv).ok()
+                    } else {
+                        None
+                    };
+                    let result = if batch.is_none()
+                        && crate::resident_body::is_check_argv(&argv)
+                    {
+                        let (status, new_handle) = crate::resident_body::run_and_maybe_park(
+                            argv.clone(),
+                            worker_cwd.clone(),
+                            |a| {
+                                let mut cb = crate::TimePassesCallbacks::default();
+                                if crate::catch_fatal_errors(|| {
+                                    crate::compiler_entrypoint(a, &mut cb);
+                                })
+                                .is_ok()
+                                {
+                                    0
+                                } else {
+                                    1
+                                }
                             },
                         );
+                        if new_handle.is_some() {
+                            parked_check = new_handle;
+                            if fastpath_reason.is_none() {
+                                fastpath_reason = Some("parked-initial");
+                            }
+                        }
+                        if status == 0 { Ok(()) } else { Err(()) }
                     } else {
-                        crate::compiler_entrypoint(&argv, &mut callbacks);
-                    }
-                });
-                // Observation must not change compiler diagnostics or status.
-                let macro_stats = macros.as_ref().and_then(|owner| owner.stats().ok());
-                drop(macros);
-                Ok((result, macro_stats))
-            })
-            .map_err(|e| format!("scheduler selection failed: {e:?}"))??;
-        let status = if result.is_ok() { 0 } else { 1 };
+                        crate::catch_fatal_errors(|| {
+                            if let Some(batch) = batch {
+                                let (prepared, initial_callbacks) =
+                                    prepared.take().expect("owned preflight");
+                                callbacks = initial_callbacks;
+                                batch.run(prepared.config, |compiler, domain| {
+                                    crate::run_compiler_pipeline_with_live_identity(
+                                        compiler,
+                                        Some(domain),
+                                        &mut callbacks,
+                                        prepared.has_input,
+                                        prepared.help_only,
+                                        prepared.registered_lints,
+                                        live_invocation.as_deref(),
+                                    );
+                                });
+                            } else {
+                                crate::compiler_entrypoint(&argv, &mut callbacks);
+                            }
+                        })
+                        .map_err(|_| ())
+                    };
+                    // Observation must not change compiler diagnostics or status.
+                    let macro_stats = macros.as_ref().and_then(|owner| owner.stats().ok());
+                    drop(macros);
+                    Ok((result, macro_stats))
+                })
+                .map_err(|e| format!("scheduler selection failed: {e:?}"))??;
+            (if result.is_ok() { 0 } else { 1 }, macro_stats)
+        };
         if let Some(batch) = batch {
             batch.finish_live_revision(status == 0);
             batch.finish_decoder_revision(status == 0);
@@ -1038,12 +1091,16 @@ fn serve_requests(
         if let Some(owned_stats) = owned_stats {
             reply["owned"] = owned_stats;
         }
+        if let Some(reason) = fastpath_reason {
+            reply["body_fastpath"] = json!(reason);
+        }
         serde_json::to_writer(&mut peer, &reply).map_err(|e| e.to_string())?;
         peer.write_all(b"\n").map_err(|e| e.to_string())?;
         // Free superseded same-namespace graph snapshots after replying to Cargo
         // so deallocation stays off the build critical path.
         rustc_middle::dep_graph::resident_graph_prune_stale();
         if retire {
+            drop(parked_check);
             return Ok(());
         }
     }

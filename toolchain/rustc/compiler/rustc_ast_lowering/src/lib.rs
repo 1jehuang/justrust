@@ -781,6 +781,47 @@ fn lower_to_hir(tcx: TyCtxt<'_>, def_id: LocalDefId) -> hir::MaybeOwner<'_> {
     item
 }
 
+/// Resident body-recheck helper: lowers a single freshly resolved function
+/// `AstOwner` (`Item` or `ImplItem`) into HIR without touching any other owner.
+pub fn jr_lower_single_owner<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    resolver: &ResolverAstLowering<'tcx>,
+    node: &AstOwner,
+) -> hir::MaybeOwner<'tcx> {
+    fn with_lctx<'hir>(
+        tcx: TyCtxt<'hir>,
+        resolver: &ResolverAstLowering<'hir>,
+        owner: NodeId,
+        f: impl FnOnce(&mut LoweringContext<'_, 'hir>) -> hir::OwnerNode<'hir>,
+    ) -> hir::MaybeOwner<'hir> {
+        let mut lctx = LoweringContext::new(tcx, resolver, owner);
+        static JR_DISAMBIG_BASE: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(100_000);
+        let base = JR_DISAMBIG_BASE.fetch_add(128, std::sync::atomic::Ordering::Relaxed);
+        lctx.curr_owner.disambiguator.jr_seed(
+            rustc_hir::definitions::DefPathData::LifetimeNs(rustc_span::symbol::kw::UnderscoreLifetime),
+            base,
+        );
+        let item = f(&mut lctx);
+        hir::MaybeOwner::Owner(lctx.curr_owner.into_owner_info(tcx, item))
+    }
+
+    match node {
+        AstOwner::Item(item) => {
+            with_lctx(tcx, resolver, item.id, |lctx| hir::OwnerNode::Item(lctx.lower_item(item)))
+        }
+        AstOwner::ImplItem(item) => with_lctx(tcx, resolver, item.id, |lctx| {
+            hir::OwnerNode::ImplItem(lctx.lower_impl_item(item))
+        }),
+        AstOwner::TraitItem(item) => with_lctx(tcx, resolver, item.id, |lctx| {
+            hir::OwnerNode::TraitItem(lctx.lower_trait_item(item))
+        }),
+        AstOwner::Crate(_) | AstOwner::ForeignItem(_) => {
+            rustc_span::bug!("jr_lower_single_owner only supports fn Item/ImplItem/TraitItem")
+        }
+    }
+}
+
 #[derive(Copy, Clone, PartialEq, Debug)]
 enum ParamMode {
     /// Any path in a type context.

@@ -1018,6 +1018,10 @@ pub(super) fn execute_query_incr_inner<'tcx, C: QueryCache>(
     key: C::Key,
     mode: QueryMode,
 ) -> Option<C::Value> {
+    if rustc_middle::dep_graph::jr_dep_graph_suppressed() {
+        return Some(try_execute_query::<C, false>(query, tcx, span, key, None).0);
+    }
+
     let dep_node = DepNode::construct(tcx, query.dep_kind, &key);
 
     // Check if query execution can be skipped, for `ensure_ok`.

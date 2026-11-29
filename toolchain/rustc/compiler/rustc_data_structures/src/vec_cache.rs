@@ -317,6 +317,42 @@ where
         }
     }
 
+    /// Resident body-recheck helper: clears a single cached slot.
+    ///
+    /// # Safety
+    /// Caller must guarantee no concurrent readers or writers access this slot.
+    pub unsafe fn jr_clear(&self, key: &K) {
+        let key = u32::try_from(key.index()).unwrap();
+        let slot_idx = SlotIndex::from_index(key);
+        let ptr = self.buckets[slot_idx.bucket_idx].load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let slot = unsafe { ptr.add(slot_idx.index_in_bucket) };
+            unsafe { (*slot).index_and_lock.store(0, Ordering::Release) };
+        }
+    }
+
+    /// Resident body-recheck helper: overwrites an existing slot or inserts a new one.
+    ///
+    /// # Safety
+    /// Caller must guarantee no concurrent readers or writers access this slot.
+    pub unsafe fn jr_overwrite(&self, key: K, value: V, index: I) {
+        let key_u32 = u32::try_from(key.index()).unwrap();
+        let slot_idx = SlotIndex::from_index(key_u32);
+        let ptr = self.buckets[slot_idx.bucket_idx].load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let slot = unsafe { ptr.add(slot_idx.index_in_bucket) };
+            let cur = unsafe { (*slot).index_and_lock.load(Ordering::Acquire) };
+            if cur >= 2 {
+                unsafe {
+                    (*slot).value = value;
+                    (*slot).index_and_lock.store(index.index() as u32 + 2, Ordering::Release);
+                }
+                return;
+            }
+        }
+        self.complete(key, value, index);
+    }
+
     pub fn for_each(&self, f: &mut dyn FnMut(&K, &V, I)) {
         for idx in 0..self.len.load(Ordering::Acquire) {
             let key = SlotIndex::from_index(idx as u32);
@@ -327,9 +363,11 @@ where
                 None => unreachable!(),
                 Some(((), key)) => {
                     let key = K::new(key as usize);
-                    // unwrap() is OK: present entries are always written only after we put the real
-                    // entry.
-                    let value = self.lookup(&key).unwrap();
+                    // Resident body rechecks may evict entries via `jr_clear`,
+                    // leaving `present` populated while `lookup` returns `None`.
+                    let Some(value) = self.lookup(&key) else {
+                        continue;
+                    };
                     f(&key, &value.0, value.1);
                 }
             }

@@ -119,6 +119,17 @@ impl<T> FreezeLock<T> {
         // SAFETY: This is frozen so the data cannot be modified and shared access is sound.
         unsafe { &*self.data.get() }
     }
+
+    /// Temporarily unfreeze a `FreezeLock` for exclusive single-threaded resident rechecks.
+    ///
+    /// # Safety
+    /// Caller must guarantee no shared references returned by `freeze()` are live
+    /// across the subsequent mutation, and no concurrent readers exist.
+    #[inline]
+    pub unsafe fn jr_unfreeze(&self) {
+        let _lock = self.lock.write();
+        self.frozen.store(false, Ordering::Release);
+    }
 }
 
 /// A guard holding shared access to a `FreezeLock` which is in a locked state or frozen.

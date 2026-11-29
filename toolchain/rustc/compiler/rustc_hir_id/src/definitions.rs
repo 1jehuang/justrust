@@ -38,6 +38,11 @@ impl PerParentDisambiguatorState {
             next: Default::default(),
         }
     }
+
+    #[inline(always)]
+    pub fn jr_seed(&mut self, data: DefPathData, start: u32) {
+        self.next.insert(data, start);
+    }
 }
 
 #[extension(pub trait PerParentDisambiguatorsMap)]
