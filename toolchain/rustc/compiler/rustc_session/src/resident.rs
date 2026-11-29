@@ -24,6 +24,7 @@ impl ProcessFlag {
 }
 
 static PROCESS: ProcessFlag = ProcessFlag::new();
+static INPROC_MACROS: ProcessFlag = ProcessFlag::new();
 static FRONTEND_REQUESTED: OnceLock<bool> = OnceLock::new();
 
 /// Whether the explicit native resident driver may retain owned frontend snapshots.
@@ -49,6 +50,17 @@ pub fn enable_process() {
 /// Whether the driver permanently opted this process into native resident mode.
 pub fn is_process() -> bool {
     PROCESS.is_enabled()
+}
+
+/// Opt this resident worker into in-process proc-macro execution (the worker's
+/// external manifest hashes every proc-macro dylib, so dylib changes rotate workers).
+pub fn enable_inproc_macros() {
+    INPROC_MACROS.enable();
+}
+
+/// Whether this resident worker allows in-process proc-macro loading.
+pub fn inproc_macros_enabled() -> bool {
+    is_process() && INPROC_MACROS.is_enabled()
 }
 
 #[cfg(test)]

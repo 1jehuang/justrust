@@ -49,6 +49,7 @@ mod cstore_impl;
 /// A reference to the raw binary version of crate metadata.
 /// This struct applies [`MemDecoder`]'s validation when constructed
 /// so that later constructions are guaranteed to succeed.
+#[derive(Clone)]
 pub(crate) struct MetadataBlob(OwnedSlice);
 
 #[cfg(test)]

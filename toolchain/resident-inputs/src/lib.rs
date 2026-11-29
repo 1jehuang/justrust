@@ -1,12 +1,12 @@
 //! Exact, conservative external Rust dependency snapshots for resident compilation.
 //! Unsupported inputs are errors so callers can fall back to ordinary compilation.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Structural screening only, never independent runtime admission.
 pub mod proc_macro;
@@ -308,6 +308,122 @@ fn membership(
     Ok(paths)
 }
 
+#[cfg(unix)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+struct StatStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+impl StatStamp {
+    fn from_meta(m: &Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedInput {
+    stamp: StatStamp,
+    hash: String,
+    dynamic_needed: Option<Vec<String>>,
+    archive_checked: bool,
+}
+
+#[cfg(unix)]
+const MAX_STAT_CACHE_ENTRIES: usize = 8192;
+
+#[cfg(unix)]
+struct StatCacheState {
+    loaded_from: Option<PathBuf>,
+    entries: BTreeMap<PathBuf, CachedInput>,
+    dirty: bool,
+}
+
+#[cfg(unix)]
+fn stat_cache() -> &'static Mutex<StatCacheState> {
+    static CACHE: OnceLock<Mutex<StatCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(StatCacheState {
+            loaded_from: None,
+            entries: BTreeMap::new(),
+            dirty: false,
+        })
+    })
+}
+
+#[cfg(unix)]
+fn disk_cache_path() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("JUSTRUST_CARGO_RESIDENT_DIR")?);
+    let meta = fs::symlink_metadata(&dir).ok()?;
+    use std::os::unix::fs::PermissionsExt;
+    if !meta.is_dir() || meta.file_type().is_symlink() || (meta.permissions().mode() & 0o777) != 0o700 {
+        return None;
+    }
+    Some(dir.join("stat-hash-cache-v1.json"))
+}
+
+#[cfg(unix)]
+fn load_disk_cache_if_needed(state: &mut StatCacheState) {
+    let Some(path) = disk_cache_path() else {
+        return;
+    };
+    if state.loaded_from.as_ref() == Some(&path) {
+        return;
+    }
+    state.loaded_from = Some(path.clone());
+    if let Ok(bytes) = fs::read(&path)
+        && bytes.len() <= 4 * 1024 * 1024
+        && let Ok(loaded) = serde_json::from_slice::<BTreeMap<PathBuf, CachedInput>>(&bytes)
+    {
+        for (k, v) in loaded {
+            if state.entries.len() >= MAX_STAT_CACHE_ENTRIES {
+                break;
+            }
+            state.entries.entry(k).or_insert(v);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn flush_disk_cache_if_dirty() {
+    let Ok(mut state) = stat_cache().lock() else {
+        return;
+    };
+    if !state.dirty {
+        return;
+    }
+    let Some(path) = disk_cache_path() else {
+        state.dirty = false;
+        return;
+    };
+    let Ok(encoded) = serde_json::to_vec(&state.entries) else {
+        state.dirty = false;
+        return;
+    };
+    state.dirty = false;
+    drop(state);
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if fs::write(&tmp, &encoded).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
 fn unchanged(a: &Metadata, b: &Metadata) -> bool {
     #[cfg(unix)]
     {
@@ -433,58 +549,112 @@ fn snapshot_once(
         if before.len() > MAX_TOTAL_BYTES - total {
             return Err("byte budget exceeded".into());
         }
-        let mut file = File::open(&path).map_err(|e| e.to_string())?;
-        if !unchanged(&before, &file.metadata().map_err(|e| e.to_string())?) {
-            return Err("input raced open".into());
-        }
-        // Thin archives and linker scripts can reference files outside the closure.
-        // Only self-contained ar archives are admitted as native static libraries.
-        if native_directories
+        let is_native_archive = native_directories
             .iter()
             .any(|dir| path.parent() == Some(dir.as_path()))
-            && path.extension().is_some_and(|ext| ext == "a")
-        {
-            let mut magic = [0u8; 8];
-            file.read_exact(&mut magic).map_err(|e| e.to_string())?;
-            if &magic != b"!<arch>\n" {
-                return Err("non-self-contained native archive unsupported".into());
-            }
-            use std::io::{Seek, SeekFrom};
-            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        }
-        let mut hasher = blake3::Hasher::new();
-        let mut bytes = 0u64;
+            && path.extension().is_some_and(|ext| ext == "a");
         let dynamic =
             macros && (path.extension().is_some_and(|ext| ext == "so") || runtime.contains(&path));
-        let mut object = Vec::new();
         if dynamic && before.len() > 64 * 1024 * 1024 {
             return Err("macro object budget exceeded".into());
         }
-        let mut buffer = [0u8; 65536];
-        loop {
-            let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            bytes += n as u64;
-            if bytes > MAX_TOTAL_BYTES - total {
-                return Err("byte budget exceeded".into());
-            }
-            hasher.update(&buffer[..n]);
-            if dynamic {
-                if object.len().saturating_add(n) > 64 * 1024 * 1024 {
-                    return Err("macro object budget exceeded".into());
+
+        #[cfg(unix)]
+        let cached_hit = {
+            let stamp = StatStamp::from_meta(&before);
+            stat_cache().lock().ok().and_then(|mut state| {
+                load_disk_cache_if_needed(&mut state);
+                let entry = state.entries.get(&path)?;
+                if entry.stamp != stamp {
+                    return None;
                 }
-                object.extend_from_slice(&buffer[..n]);
+                if is_native_archive && !entry.archive_checked {
+                    return None;
+                }
+                if dynamic && entry.dynamic_needed.is_none() {
+                    return None;
+                }
+                Some((entry.hash.clone(), entry.dynamic_needed.clone()))
+            })
+        };
+        #[cfg(not(unix))]
+        let cached_hit: Option<(String, Option<Vec<String>>)> = None;
+
+        let (bytes, hash_hex, needed_libs, after) = if let Some((hash_hex, needed_libs)) = cached_hit
+        {
+            let after = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if !unchanged(&before, &after) {
+                return Err("input changed during read".into());
             }
-        }
-        let after = file.metadata().map_err(|e| e.to_string())?;
-        if bytes != before.len() || !unchanged(&before, &after) {
-            return Err("input changed during read".into());
-        }
+            (before.len(), hash_hex, needed_libs, after)
+        } else {
+            let mut file = File::open(&path).map_err(|e| e.to_string())?;
+            if !unchanged(&before, &file.metadata().map_err(|e| e.to_string())?) {
+                return Err("input raced open".into());
+            }
+            // Thin archives and linker scripts can reference files outside the closure.
+            // Only self-contained ar archives are admitted as native static libraries.
+            if is_native_archive {
+                let mut magic = [0u8; 8];
+                file.read_exact(&mut magic).map_err(|e| e.to_string())?;
+                if &magic != b"!<arch>\n" {
+                    return Err("non-self-contained native archive unsupported".into());
+                }
+                use std::io::{Seek, SeekFrom};
+                file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            }
+            let mut hasher = blake3::Hasher::new();
+            let mut bytes = 0u64;
+            let mut object = Vec::new();
+            let mut buffer = [0u8; 65536];
+            loop {
+                let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                bytes += n as u64;
+                if bytes > MAX_TOTAL_BYTES - total {
+                    return Err("byte budget exceeded".into());
+                }
+                hasher.update(&buffer[..n]);
+                if dynamic {
+                    if object.len().saturating_add(n) > 64 * 1024 * 1024 {
+                        return Err("macro object budget exceeded".into());
+                    }
+                    object.extend_from_slice(&buffer[..n]);
+                }
+            }
+            let after = file.metadata().map_err(|e| e.to_string())?;
+            if bytes != before.len() || !unchanged(&before, &after) {
+                return Err("input changed during read".into());
+            }
+            let needed_libs = if dynamic {
+                Some(proc_macro::validate_proc_macro_elf(&object).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let hash_hex = hasher.finalize().to_hex().to_string();
+            #[cfg(unix)]
+            if let Ok(mut state) = stat_cache().lock() {
+                if state.entries.len() >= MAX_STAT_CACHE_ENTRIES {
+                    state.entries.clear();
+                }
+                state.entries.insert(
+                    path.clone(),
+                    CachedInput {
+                        stamp: StatStamp::from_meta(&after),
+                        hash: hash_hex.clone(),
+                        dynamic_needed: needed_libs.clone(),
+                        archive_checked: is_native_archive,
+                    },
+                );
+                state.dirty = true;
+            }
+            (bytes, hash_hex, needed_libs, after)
+        };
         total += bytes;
-        if dynamic {
-            for needed in proc_macro::validate_proc_macro_elf(&object).map_err(|e| e.to_string())? {
+        if let Some(needed_list) = needed_libs {
+            for needed in needed_list {
                 let selected = runtime_paths
                     .get(&needed)
                     .ok_or("runtime dependency is not mapped in compiler host")?;
@@ -502,7 +672,7 @@ fn snapshot_once(
         files.push(Input {
             path: path.clone(),
             bytes,
-            hash: hasher.finalize().to_hex().to_string(),
+            hash: hash_hex,
         });
         observed.push((path, after));
     }
@@ -518,6 +688,8 @@ fn snapshot_once(
             return Err("input changed during capture".into());
         }
     }
+    #[cfg(unix)]
+    flush_disk_cache_if_dirty();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let manifest = Manifest {
         schema: SCHEMA,

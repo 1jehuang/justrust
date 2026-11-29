@@ -276,7 +276,7 @@ impl CratePaths {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CrateFlavor {
     Rlib,
     Rmeta,
@@ -831,6 +831,62 @@ impl<'a> CrateLocator<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ResidentMetadataStamp {
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl ResidentMetadataStamp {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        let mtime = meta.modified().ok()?;
+        let (mtime_secs, mtime_nanos) = match mtime.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => (-(e.duration().as_secs() as i64), e.duration().subsec_nanos()),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                mtime_secs,
+                mtime_nanos,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self { len: meta.len(), mtime_secs, mtime_nanos })
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ResidentMetadataKey {
+    path: PathBuf,
+    flavor: CrateFlavor,
+    target_arch: String,
+    cfg_version: &'static str,
+}
+
+struct ResidentMetadataEntry {
+    stamp: ResidentMetadataStamp,
+    blob: MetadataBlob,
+}
+
+static RESIDENT_METADATA_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<rustc_data_structures::fx::FxHashMap<ResidentMetadataKey, ResidentMetadataEntry>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Default::default()));
+
+const RESIDENT_METADATA_MAX_ENTRIES: usize = 512;
+
 fn get_metadata_section<'p>(
     target: &Target,
     flavor: CrateFlavor,
@@ -839,6 +895,32 @@ fn get_metadata_section<'p>(
     cfg_version: &'static str,
     crate_name: Option<Symbol>,
 ) -> Result<MetadataBlob, MetadataError<'p>> {
+    let resident_key_and_stamp = if rustc_session::resident::is_process()
+        && matches!(flavor, CrateFlavor::Rlib | CrateFlavor::Rmeta | CrateFlavor::Dylib)
+    {
+        ResidentMetadataStamp::from_path(filename).map(|stamp| {
+            let key = ResidentMetadataKey {
+                path: filename.to_path_buf(),
+                flavor,
+                target_arch: target.llvm_target.to_string(),
+                cfg_version,
+            };
+            (key, stamp)
+        })
+    } else {
+        None
+    };
+
+    if let Some((ref key, stamp)) = resident_key_and_stamp {
+        if let Ok(cache) = RESIDENT_METADATA_CACHE.lock() {
+            if let Some(entry) = cache.get(key) {
+                if entry.stamp == stamp {
+                    return Ok(entry.blob.clone());
+                }
+            }
+        }
+    }
+
     if !filename.exists() {
         return Err(MetadataError::NotPresent(filename));
     }
@@ -935,6 +1017,14 @@ fn get_metadata_section<'p>(
     match blob.check_compatibility(cfg_version) {
         Ok(()) => {
             debug!("metadata blob read okay");
+            if let Some((key, stamp)) = resident_key_and_stamp {
+                if let Ok(mut cache) = RESIDENT_METADATA_CACHE.lock() {
+                    if cache.len() >= RESIDENT_METADATA_MAX_ENTRIES && !cache.contains_key(&key) {
+                        cache.clear();
+                    }
+                    cache.insert(key, ResidentMetadataEntry { stamp, blob: blob.clone() });
+                }
+            }
             Ok(blob)
         }
         Err(None) => Err(MetadataError::LoadFailure(format!(

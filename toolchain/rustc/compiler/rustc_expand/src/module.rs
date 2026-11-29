@@ -69,14 +69,19 @@ pub(crate) fn parse_external_mod(
         }
 
         // Actually parse the external file as a module.
-        let mut parser = unwrap_or_emit_fatal(new_parser_from_file(
-            &sess.psess,
-            &mp.file_path,
-            StripTokens::ShebangAndFrontmatter,
-            Some(span),
-        ));
-        let (inner_attrs, items, inner_span) =
-            parser.parse_mod(exp!(Eof)).map_err(ModError::ParserError)?;
+        let mut parser = {
+            let _jr_lex = rustc_data_structures::profiling::jr_phase("lex_external_mod");
+            unwrap_or_emit_fatal(new_parser_from_file(
+                &sess.psess,
+                &mp.file_path,
+                StripTokens::ShebangAndFrontmatter,
+                Some(span),
+            ))
+        };
+        let (inner_attrs, items, inner_span) = {
+            let _jr_parse = rustc_data_structures::profiling::jr_phase("parse_external_mod");
+            parser.parse_mod(exp!(Eof)).map_err(ModError::ParserError)?
+        };
         attrs.extend(inner_attrs);
         (items, inner_span, mp.file_path)
     };

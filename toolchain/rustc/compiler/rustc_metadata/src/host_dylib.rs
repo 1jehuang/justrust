@@ -131,7 +131,9 @@ pub(crate) fn dlsym_proc_macros(
     // never execute in a worker that can run subsequent compiler sessions.
     // load_symbol_from_dylib intentionally leaks the library, so fresh TyCtxts
     // alone do not provide per-session isolation or reload changed dylib files.
-    if rustc_session::resident::is_process() {
+    if rustc_session::resident::is_process()
+        && !rustc_session::resident::inproc_macros_enabled()
+    {
         return Err(DylibError::DlOpen(
             path.display().to_string(),
             "native resident rustc does not support proc-macro crates: per-session \

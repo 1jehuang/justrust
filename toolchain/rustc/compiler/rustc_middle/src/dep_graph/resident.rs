@@ -9,10 +9,13 @@ use rustc_session::Session;
 
 use super::serialized::SerializedDepGraph;
 
-// 124 MiB total leaves 4 MiB for namespace strings, mutexes and allocator slack.
-// Capture includes final grouping arrays and estimated fully built lazy maps.
-pub(super) const CAPTURE_LIMIT: usize = 31 * 1024 * 1024;
-const CACHE_LIMIT: usize = 62 * 1024 * 1024;
+// Large real-world crates (e.g. justrust at ~1.2M dep-graph nodes / ~9.2M edges)
+// exceed 31 MiB (~340 MiB estimated cost with serialized bytes). 256 MiB per
+// capture / 768 MiB total allows both the active previous graph and the newly
+// published graph to coexist during `publish()` before the previous session drops,
+// keeping steady-state retention to one hot graph well under the 2 GiB RSS cap.
+pub(super) const CAPTURE_LIMIT: usize = 256 * 1024 * 1024;
+const CACHE_LIMIT: usize = 768 * 1024 * 1024;
 const MAX_NAMESPACES: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +81,34 @@ impl Cache {
 
     fn unavailable(&mut self) {
         self.stats.misses += 1;
+    }
+
+    fn prune_stale(&mut self) {
+        let mut released_bytes = 0;
+        let mut evictions = 0;
+        let len = self.entries.len();
+        let mut keep = vec![true; len];
+        for i in 0..len {
+            if Arc::strong_count(&self.entries[i].graph) != 1 {
+                continue;
+            }
+            let ns = &self.entries[i].namespace;
+            if self.entries.iter().skip(i + 1).any(|newer| &newer.namespace == ns) {
+                keep[i] = false;
+                released_bytes += self.entries[i].cost;
+                evictions += 1;
+            }
+        }
+        if evictions > 0 {
+            let mut idx = 0;
+            self.entries.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
+            self.stats.retained_bytes -= released_bytes;
+            self.stats.evictions += evictions;
+        }
     }
 
     fn idle(&mut self) -> ResidentGraphStats {
@@ -156,6 +187,12 @@ static CACHE: Mutex<Cache> = Mutex::new(Cache::new());
 
 pub fn resident_graph_stats() -> ResidentGraphStats {
     CACHE.lock().unwrap_or_else(|e| e.into_inner()).stats
+}
+
+/// Evict older same-namespace snapshots that are no longer pinned by an active
+/// compilation, keeping only the latest snapshot per namespace in steady state.
+pub fn resident_graph_prune_stale() {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).prune_stale();
 }
 
 /// Release cached graphs that are not held by active compilations and return

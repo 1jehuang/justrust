@@ -260,10 +260,16 @@ fn receive(stream: &mut UnixStream) -> Result<Request, Refusal> {
         stream.read_exact(&mut b).map_err(|e| e.to_string())?;
         line.push(b[0]);
     }
+    let external_enabled = match std::env::var_os("JUSTRUST_CARGO_RESIDENT_EXTERNAL")
+        .as_deref()
+        .and_then(|v| v.to_str())
+    {
+        Some("0" | "off" | "false" | "no") => false,
+        _ => true,
+    };
     let (id, args, external, external_verify_nanos) = decode_request(
         &line,
-        std::env::var_os("JUSTRUST_CARGO_RESIDENT_EXTERNAL").as_deref()
-            == Some(std::ffi::OsStr::new("1")),
+        external_enabled,
         &std::env::current_dir().map_err(|e| e.to_string())?,
     )
     .map_err(|_| Refusal::DecodeRequest)?;
@@ -634,13 +640,14 @@ fn owned_capacity_exhausted(counts: Option<(usize, usize)>) -> bool {
 fn owned_environment_supported() -> bool {
     // The Cargo experiment does not inherit the isolated typed/decoder/cache
     // experiments. They have different admission and lifetime contracts.
+    // JUSTRUST_RUSTC_RESIDENT_FRONTEND is allowed so owned batches can keep the
+    // incremental dep_graph and OnDiskCache archive warm in RAM.
     [
         "JUSTRUST_RUSTC_RESIDENT_TYPED",
         "JUSTRUST_RUSTC_RESIDENT_DECODERS",
         "JUSTRUST_RUSTC_RESIDENT_LEXER",
         "JUSTRUST_RUSTC_RESIDENT_AST",
         "JUSTRUST_RUSTC_RESIDENT_VALUES",
-        "JUSTRUST_RUSTC_RESIDENT_FRONTEND",
     ]
     .iter()
     .all(|name| disabled_experiment(std::env::var_os(name).as_deref()))
@@ -660,11 +667,23 @@ fn serve_requests(
         rss_limit(std::env::var_os("JUSTRUST_CARGO_RESIDENT_RSS_LIMIT_MB").as_deref())?;
     let max_revisions_limit =
         max_revisions(std::env::var_os("JUSTRUST_CARGO_RESIDENT_MAX_REVISIONS").as_deref())?;
-    let macro_helpers = macro_selection(
-        std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACROS").as_deref(),
-        owned,
-        std::env::var_os("JUSTRUST_CARGO_RESIDENT_DECODERS").as_deref(),
-    )?;
+    let inproc_requested = std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACRO_INPROC").as_deref()
+        == Some(std::ffi::OsStr::new("1"));
+    let macro_helpers = if inproc_requested
+        && owned_selection(std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACROS").as_deref())
+    {
+        true
+    } else {
+        macro_selection(
+            std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACROS").as_deref(),
+            owned,
+            std::env::var_os("JUSTRUST_CARGO_RESIDENT_DECODERS").as_deref(),
+        )?
+    };
+    let inproc_macros = macro_helpers && inproc_requested;
+    if inproc_macros {
+        rustc_session::resident::enable_inproc_macros();
+    }
     let shared_macros = macro_shm_selection(
         std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACRO_SHM").as_deref(),
         macro_helpers,
@@ -852,7 +871,7 @@ fn serve_requests(
                 // This owner is destroyed before restoring stdio or finishing
                 // the request scheduler, including ordinary fatal diagnostics.
                 // Never retain macro descriptors/decoders across requests.
-                let macros = if macro_helpers {
+                let macros = if macro_helpers && !inproc_macros {
                     Some(
                         rustc_metadata::resident_proc_macro_request::RequestMacros::begin(
                             std::env::current_exe().map_err(|error| error.to_string())?,
@@ -914,6 +933,7 @@ fn serve_requests(
         outputs.finish()?;
         lease.finish().map_err(|e| format!("request scheduler ownership did not retire: {e:?}"))?;
         drop(cancel);
+        rustc_middle::dep_graph::resident_graph_prune_stale();
         let (hits, misses, entries) = rustc_query_impl::resident_stats();
         let graph = rustc_middle::dep_graph::resident_graph_stats();
         let archive = rustc_middle::query::on_disk_cache::OnDiskCache::resident_stats();
@@ -949,7 +969,7 @@ fn serve_requests(
                 "retained_estimated_bytes":live.retained_estimated_bytes})
         });
         let mut reply = json!({"id":id,"status":status,"pid":std::process::id(),
-            "proc_macro_helpers":macro_helpers,
+            "proc_macro_helpers":macro_helpers,"proc_macro_inproc":inproc_macros,
             "external_inputs_verified":external.is_some(),"external_inputs_changed":external_changed,
             "input_watch_enabled":watch_enabled,"input_watch_active":watch.is_some(),
             "input_watch_changed":watch_changed,

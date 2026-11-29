@@ -618,12 +618,26 @@ struct OwnedCapture {
 }
 
 impl OwnedCapture {
-    fn new(sess: &Session) -> Option<Self> {
-        Some(Self {
-            namespace: resident::namespace(sess)?,
-            _permit: Some(resident::CapturePermit::acquire()?),
-            graph: Some(SerializedDepGraph::default()),
-        })
+    fn new(sess: &Session, previous: &SerializedDepGraph) -> Option<Self> {
+        let namespace = resident::namespace(sess)?;
+        let permit = resident::CapturePermit::acquire()?;
+        let mut graph = SerializedDepGraph::default();
+        // Pre-allocate from the previous revision's size so warm edits avoid
+        // repeated reallocations while staying strictly inside CAPTURE_LIMIT.
+        let prev_nodes = previous.nodes.len();
+        let prev_edges = previous.edge_list_data.len();
+        if prev_nodes > 0 {
+            let init_nodes = (prev_nodes + prev_nodes / 16 + 4096).next_multiple_of(256);
+            let init_edges =
+                (prev_edges + prev_edges / 16 + 256 * 1024).next_multiple_of(64 * 1024);
+            if Self::estimated_cost(init_nodes, init_edges) <= resident::CAPTURE_LIMIT {
+                graph.nodes.raw.reserve_exact(init_nodes);
+                graph.value_fingerprints.raw.reserve_exact(init_nodes);
+                graph.edge_list_indices.raw.reserve_exact(init_nodes);
+                graph.edge_list_data.reserve_exact(init_edges);
+            }
+        }
+        Some(Self { namespace, _permit: Some(permit), graph: Some(graph) })
     }
 
     // Includes sparse arrays, grouping arrays and a conservative allowance for all
@@ -667,15 +681,19 @@ impl OwnedCapture {
         }
         if len > graph.nodes.len() {
             let null = DepNode { kind: DepKind::Null, key_fingerprint: Fingerprint::ZERO.into() };
-            graph.nodes.raw.reserve_exact(len - graph.nodes.len());
-            graph.value_fingerprints.raw.reserve_exact(len - graph.value_fingerprints.len());
-            graph.edge_list_indices.raw.reserve_exact(len - graph.edge_list_indices.len());
+            // Use geometric growth (`reserve`, not `reserve_exact`) to avoid O(N^2)
+            // reallocations across 256-node batches on large crates.
+            graph.nodes.raw.reserve(len - graph.nodes.len());
+            graph.value_fingerprints.raw.reserve(len - graph.value_fingerprints.len());
+            graph.edge_list_indices.raw.reserve(len - graph.edge_list_indices.len());
             graph.nodes.resize(len, null);
             graph.value_fingerprints.resize(len, Fingerprint::ZERO);
             graph.edge_list_indices.resize(len, EdgeHeader { repr: 0, num_edges: 0 });
         }
-        if edge_capacity > graph.edge_list_data.capacity() {
-            graph.edge_list_data.reserve_exact(edge_capacity - graph.edge_list_data.len());
+        let edge_needed =
+            graph.edge_list_data.len().saturating_add(bytes).saturating_add(DEP_NODE_PAD);
+        if edge_needed > graph.edge_list_data.capacity() {
+            graph.edge_list_data.reserve(edge_needed - graph.edge_list_data.len());
         }
         debug_assert_eq!(graph.nodes[index].kind, DepKind::Null);
         graph.nodes[index] = info.node;
@@ -698,6 +716,16 @@ impl OwnedCapture {
             graph.edge_list_indices.raw.pop();
         }
         graph.edge_list_data.extend_from_slice(&[0; DEP_NODE_PAD]);
+        if graph.nodes.raw.capacity() > graph.nodes.raw.len() + graph.nodes.raw.len() / 4 {
+            graph.nodes.raw.shrink_to_fit();
+            graph.value_fingerprints.raw.shrink_to_fit();
+            graph.edge_list_indices.raw.shrink_to_fit();
+        }
+        if graph.edge_list_data.capacity()
+            > graph.edge_list_data.len() + graph.edge_list_data.len() / 4
+        {
+            graph.edge_list_data.shrink_to_fit();
+        }
         let mut kinds: Vec<LazyKindIndex> =
             iter::repeat_with(LazyKindIndex::default).take(DepKind::NUM_VARIANTS).collect();
         for node in &graph.nodes {
@@ -729,9 +757,9 @@ impl OwnedCapture {
         let Some(graph) = self.graph.take() else {
             return;
         };
+        let graph = Self::complete_graph(graph, session_count);
         let cost =
             Self::estimated_cost(graph.nodes.raw.capacity(), graph.edge_list_data.capacity());
-        let graph = Self::complete_graph(graph, session_count);
         // These are the encoder-owned exact output bytes, including the header,
         // options and terminal magic. Never pair native graph state with bytes
         // reread from a mutable artifact, even through its original file handle.
@@ -823,7 +851,7 @@ mod resident_capture_tests {
             value_fingerprint: Fingerprint::ZERO,
             edges: &[],
         };
-        capture.record(DepNodeIndex::from_u32(1_000_000), &info);
+        capture.record(DepNodeIndex::from_u32(2_000_000), &info);
         assert!(capture.graph.is_none());
         capture.record(DepNodeIndex::from_u32(0), &info);
         assert!(capture.graph.is_none());
@@ -836,12 +864,22 @@ struct Stat {
     edge_counter: u64,
 }
 
+struct BufferedCaptureNode {
+    index: DepNodeIndex,
+    node: DepNode,
+    value_fingerprint: Fingerprint,
+    edge_start: u32,
+    edge_len: u32,
+}
+
 struct LocalEncoderState {
     next_node_index: u32,
     remaining_node_index: u32,
     encoder: MemEncoder,
     node_count: usize,
     edge_count: usize,
+    capture_nodes: Vec<BufferedCaptureNode>,
+    capture_edges: Vec<DepNodeIndex>,
 
     /// Stores the number of times we've encoded each dep kind.
     kind_stats: Vec<u32>,
@@ -872,7 +910,7 @@ impl EncoderState {
         record_stats: bool,
         previous: Arc<SerializedDepGraph>,
     ) -> Self {
-        let capture = OwnedCapture::new(sess)
+        let capture = OwnedCapture::new(sess, &previous)
             .filter(|_| encoder.enable_memory_snapshot(resident::CAPTURE_LIMIT));
         Self {
             capture: capture.map(|capture| Lock::new(Some(capture))),
@@ -886,6 +924,8 @@ impl EncoderState {
                     remaining_node_index: 0,
                     edge_count: 0,
                     node_count: 0,
+                    capture_nodes: Vec::new(),
+                    capture_edges: Vec::new(),
                     encoder: MemEncoder::new(),
                     kind_stats: iter::repeat_n(0, DepKind::NUM_VARIANTS).collect(),
                 })
@@ -961,11 +1001,35 @@ impl EncoderState {
     }
 
     #[inline]
+    fn flush_capture(&self, local: &mut LocalEncoderState) {
+        if local.capture_nodes.is_empty() {
+            return;
+        }
+        if let Some(capture) = &self.capture {
+            if let Some(capture) = capture.lock().as_mut() {
+                for entry in &local.capture_nodes {
+                    let start = entry.edge_start as usize;
+                    let end = start + entry.edge_len as usize;
+                    let info = NodeInfo {
+                        node: entry.node,
+                        value_fingerprint: entry.value_fingerprint,
+                        edges: &local.capture_edges[start..end],
+                    };
+                    capture.record(entry.index, &info);
+                }
+            }
+        }
+        local.capture_nodes.clear();
+        local.capture_edges.clear();
+    }
+
+    #[inline]
     fn flush_mem_encoder(&self, local: &mut LocalEncoderState) {
         let data = &mut local.encoder.data;
         if data.len() > 64 * 1024 {
             self.file.lock().as_mut().unwrap().emit_raw_bytes(&data[..]);
             data.clear();
+            self.flush_capture(local);
         }
     }
 
@@ -977,10 +1041,16 @@ impl EncoderState {
         retained_graph: &Option<Lock<RetainedDepGraph>>,
         local: &mut LocalEncoderState,
     ) {
-        if let Some(capture) = &self.capture {
-            if let Some(capture) = capture.lock().as_mut() {
-                capture.record(index, node);
-            }
+        if self.capture.is_some() {
+            let edge_start = local.capture_edges.len() as u32;
+            local.capture_edges.extend_from_slice(node.edges);
+            local.capture_nodes.push(BufferedCaptureNode {
+                index,
+                node: node.node,
+                value_fingerprint: node.value_fingerprint,
+                edge_start,
+                edge_len: node.edges.len() as u32,
+            });
         }
         node.encode(&mut local.encoder, index);
         self.flush_mem_encoder(&mut *local);
@@ -1019,6 +1089,7 @@ impl EncoderState {
 
             let data = mem::take(&mut local.encoder.data);
             self.file.lock().as_mut().unwrap().emit_raw_bytes(&data);
+            self.flush_capture(&mut local);
 
             LocalEncoderResult {
                 kind_stats: local.kind_stats.clone(),

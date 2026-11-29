@@ -644,6 +644,7 @@ impl CStore {
         if crate_root.is_proc_macro_crate()
             && rustc_session::resident::is_process()
             && !request_macros
+            && !rustc_session::resident::inproc_macros_enabled()
         {
             // A returned loader error can be suppressed during speculative name
             // resolution and degrade into "can't find crate". This is an explicit

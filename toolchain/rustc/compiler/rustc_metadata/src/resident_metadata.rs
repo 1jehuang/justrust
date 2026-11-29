@@ -367,6 +367,9 @@ impl CStore {
                     .try_reserve_exact(snapshot.metadata.crates.len())
                     .map_err(|_| ExternalSourceSnapshotError::Allocation)?;
                 for (cnum, data) in self.iter_crate_data() {
+                    if observed && data.is_proc_macro_crate() {
+                        continue;
+                    }
                     states.push((cnum.as_u32(), data.resident_decoder_identity()));
                 }
                 Ok(PublishedDecoders {
@@ -407,6 +410,9 @@ impl CStore {
                     proc_macro,
                 )?;
                 for (loaded, data) in self.iter_crate_data() {
+                    if data.is_proc_macro_crate() {
+                        continue;
+                    }
                     let (bytes, map) = data.resident_metadata_inputs();
                     if !published.loaded_matches(
                         loaded.as_u32(),
@@ -740,10 +746,13 @@ impl CStore {
         limits: ExternalSourceSnapshotLimits,
     ) -> Result<ObservedExternalSourceSnapshot, ExternalSourceSnapshotError> {
         let metadata = self
-            .capture_external_metadata(limits.metadata)
+            .capture_external_metadata_inner(limits.metadata, true)
             .map_err(ExternalSourceSnapshotError::Metadata)?;
         let (mut count, mut bytes) = (0, 0);
         for (cnum, data) in self.iter_crate_data() {
+            if data.is_proc_macro_crate() {
+                continue;
+            }
             data.with_resident_source_inputs(|expected, imports| {
                 validate_observed_source_inputs(
                     cnum.as_u32(),
@@ -764,6 +773,9 @@ impl CStore {
         };
         let mut retained_bytes = 0;
         for (cnum, data) in self.iter_crate_data() {
+            if data.is_proc_macro_crate() {
+                continue;
+            }
             data.with_resident_source_inputs(|expected, imports| {
                 retain_observed_source_inputs(
                     cnum.as_u32(),
@@ -850,9 +862,20 @@ impl CStore {
         &self,
         limits: MetadataSnapshotLimits,
     ) -> Result<ExternalMetadataSnapshot, MetadataSnapshotError> {
+        self.capture_external_metadata_inner(limits, false)
+    }
+
+    fn capture_external_metadata_inner(
+        &self,
+        limits: MetadataSnapshotLimits,
+        skip_proc_macros: bool,
+    ) -> Result<ExternalMetadataSnapshot, MetadataSnapshotError> {
         let mut builder = SnapshotBuilder::new(limits);
         for (cnum, data) in self.iter_crate_data() {
             if data.is_proc_macro_crate() {
+                if skip_proc_macros {
+                    continue;
+                }
                 return Err(MetadataSnapshotError::ProcMacro);
             }
             let (bytes, map) = data.resident_metadata_inputs();

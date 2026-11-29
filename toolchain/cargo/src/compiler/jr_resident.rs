@@ -242,7 +242,8 @@ mod linux {
                 .collect::<Vec<_>>();
             if flag_enabled(cmd, "JUSTRUST_CARGO_RESIDENT_MACROS", true) {
                 ensure!(
-                    flag_enabled(cmd, "JUSTRUST_CARGO_RESIDENT_OWNED", true),
+                    flag_enabled(cmd, "JUSTRUST_CARGO_RESIDENT_OWNED", true)
+                        || flag_enabled(cmd, "JUSTRUST_CARGO_RESIDENT_MACRO_INPROC", false),
                     "macro helpers require the owned compiler batch"
                 );
                 jr_resident_inputs::capture_with_macros(&args, &cwd, &env)
