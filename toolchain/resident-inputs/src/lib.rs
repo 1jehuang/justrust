@@ -13,9 +13,9 @@ pub mod proc_macro;
 mod procfs;
 
 pub const SCHEMA: u32 = 3;
-pub const MAX_FILES: usize = 2048;
-pub const MAX_TOTAL_BYTES: u64 = 1 << 30;
-pub const MAX_MANIFEST_BYTES: usize = 1 << 20;
+pub const MAX_FILES: usize = 16384;
+pub const MAX_TOTAL_BYTES: u64 = 4 << 30;
+pub const MAX_MANIFEST_BYTES: usize = 8 << 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -277,6 +277,11 @@ fn membership(
             let kind = entry.file_type().map_err(|e| e.to_string())?;
             if kind.is_symlink() {
                 return Err("symlink in dependency directory".into());
+            }
+            // Build-script OUT_DIRs passed as `-L native=` routinely contain
+            // build/include/src subdirectories that linkers never read.
+            if native && kind.is_dir() {
+                continue;
             }
             let path = entry.path();
             let name = path
