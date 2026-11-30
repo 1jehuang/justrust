@@ -154,6 +154,9 @@ impl<'tcx> TyCtxt<'tcx> {
             <_ as QueryCache>::jr_clear(&qv.check_liveness.cache, &def_id);
             <_ as QueryCache>::jr_clear(&qv.check_tail_calls.cache, &def_id);
             <_ as QueryCache>::jr_clear(&qv.mir_const_qualif.cache, &def_id.to_def_id());
+            <_ as QueryCache>::jr_clear(&qv.optimized_mir.cache, &def_id.to_def_id());
+            <_ as QueryCache>::jr_clear(&qv.mir_for_ctfe.cache, &def_id.to_def_id());
+            <_ as QueryCache>::jr_clear(&qv.promoted_mir.cache, &def_id.to_def_id());
         }
     }
 

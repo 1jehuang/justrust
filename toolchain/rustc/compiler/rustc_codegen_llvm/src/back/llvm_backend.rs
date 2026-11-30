@@ -418,6 +418,14 @@ impl CodegenBackend for LlvmCodegenBackend {
             self.name(),
         );
     }
+
+    fn jr_recompile_single_cgu(
+        &self,
+        tcx: TyCtxt<'_>,
+        cgu_name: Symbol,
+    ) -> Option<CompiledModule> {
+        Some(rustc_codegen_ssa::back::write::jr_recompile_single_cgu(self, tcx, cgu_name))
+    }
 }
 
 pub struct ModuleLlvm {

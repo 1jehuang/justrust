@@ -226,6 +226,43 @@ impl Linker {
 }
 
 impl JoinedLinker {
+    /// justrust: link the crate while preserving its object files on disk so a
+    /// parked resident `TyCtxt` can recompile one CGU and relink without
+    /// re-running the frontend or monomorphization collector.
+    pub fn jr_relink(&self, sess: &Session, codegen_backend: &dyn CodegenBackend) {
+        rustc_codegen_ssa::back::link::jr_set_preserve_link_objects(true);
+        codegen_backend.link(
+            sess,
+            self.compiled_modules.clone(),
+            self.crate_info.clone(),
+            rustc_metadata::EncodedMetadata::empty(),
+            &self.output_filenames,
+        );
+        rustc_codegen_ssa::back::link::jr_set_preserve_link_objects(false);
+    }
+
+    pub fn jr_replace_module(&mut self, cgu_name: &str, module: rustc_codegen_ssa::CompiledModule) -> bool {
+        if let Some(slot) = self.compiled_modules.modules.iter_mut().find(|m| m.name == cgu_name) {
+            *slot = module;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn jr_cleanup_objects(&self) {
+        for m in &self.compiled_modules.modules {
+            if let Some(ref obj) = m.object {
+                let _ = std::fs::remove_file(obj);
+            }
+        }
+        if let Some(ref m) = self.compiled_modules.allocator_module
+            && let Some(ref obj) = m.object
+        {
+            let _ = std::fs::remove_file(obj);
+        }
+    }
+
     pub fn link(self, sess: &Session, codegen_backend: &dyn CodegenBackend) {
         let _timer = sess.timer("link");
         let compiled_modules = self.compiled_modules;

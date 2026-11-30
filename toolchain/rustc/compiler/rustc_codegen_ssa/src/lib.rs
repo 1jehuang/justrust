@@ -118,7 +118,7 @@ impl<M> ModuleCodegen<M> {
     }
 }
 
-#[derive(Debug, Encodable, Decodable)]
+#[derive(Clone, Debug, Encodable, Decodable)]
 pub struct CompiledModule {
     pub name: String,
     pub kind: ModuleKind,
@@ -322,7 +322,7 @@ pub struct TargetConfig {
     pub has_reliable_f128_math: bool,
 }
 
-#[derive(Encodable, Decodable)]
+#[derive(Clone, Encodable, Decodable)]
 pub struct CompiledModules {
     pub modules: Vec<CompiledModule>,
     pub allocator_module: Option<CompiledModule>,

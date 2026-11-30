@@ -1232,7 +1232,7 @@ fn start_run(
     // builds or non-jr toolchains (e.g., rust-toolchain.toml). Opt out with
     // JUSTRUST_CARGO_RESIDENT=0/off.
     if selected_jr_toolchain
-        && args.first().map(String::as_str) == Some("check")
+        && matches!(args.first().map(String::as_str), Some("check" | "test"))
         && let Some(dir) = hosted_warm_resident_dir(cwd, env)
     {
         c.env("JUSTRUST_CARGO_RESIDENT_DIR", dir);

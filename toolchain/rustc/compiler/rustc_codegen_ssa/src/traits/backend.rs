@@ -128,6 +128,16 @@ pub trait CodegenBackend {
         String::new()
     }
 
+    /// justrust: synchronously re-codegen a single CGU for the resident
+    /// live-`TyCtxt` `--emit=link` body-edit fast path.
+    fn jr_recompile_single_cgu(
+        &self,
+        _tcx: TyCtxt<'_>,
+        _cgu_name: Symbol,
+    ) -> Option<crate::CompiledModule> {
+        None
+    }
+
     /// This is called on the returned [`CompiledModules`] from [`join_codegen`](Self::join_codegen).
     fn link(
         &self,

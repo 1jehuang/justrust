@@ -65,6 +65,18 @@ use crate::{
     diagnostics,
 };
 
+std::thread_local! {
+    static JR_PRESERVE_LINK_OBJECTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn jr_set_preserve_link_objects(preserve: bool) {
+    JR_PRESERVE_LINK_OBJECTS.with(|c| c.set(preserve));
+}
+
+pub fn jr_preserve_link_objects() -> bool {
+    JR_PRESERVE_LINK_OBJECTS.with(|c| c.get())
+}
+
 pub fn ensure_removed(dcx: DiagCtxtHandle<'_>, path: &Path) {
     if let Err(e) = fs::remove_file(path) {
         if e.kind() != io::ErrorKind::NotFound {
@@ -442,7 +454,7 @@ pub fn link_binary(
     // Remove the temporary object file and metadata if we aren't saving temps.
     sess.time("link_binary_remove_temps", || {
         // If the user requests that temporaries are saved, don't delete any.
-        if sess.opts.cg.save_temps {
+        if sess.opts.cg.save_temps || jr_preserve_link_objects() {
             return;
         }
 

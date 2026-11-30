@@ -132,9 +132,16 @@ pub(crate) fn is_check_argv(argv: &[String]) -> bool {
         return false;
     }
     let mut has_metadata = false;
+    let mut has_link = false;
+    let mut is_test_or_bin = false;
     let mut i = 0;
     while i < argv.len() {
         let arg = argv[i].as_str();
+        if arg == "--test" || arg == "--crate-type=bin" {
+            is_test_or_bin = true;
+        } else if arg == "--crate-type" && argv.get(i + 1).map(|s| s.as_str()) == Some("bin") {
+            is_test_or_bin = true;
+        }
         let emit_val = if let Some(val) = arg.strip_prefix("--emit=") {
             Some(val)
         } else if arg == "--emit" {
@@ -148,6 +155,7 @@ pub(crate) fn is_check_argv(argv: &[String]) -> bool {
                 let kind = part.split('=').next().unwrap_or(part);
                 match kind {
                     "metadata" => has_metadata = true,
+                    "link" => has_link = true,
                     "dep-info" => {}
                     _ => return false,
                 }
@@ -155,7 +163,7 @@ pub(crate) fn is_check_argv(argv: &[String]) -> bool {
         }
         i += 1;
     }
-    has_metadata
+    (has_metadata && !has_link) || (has_link && !has_metadata && is_test_or_bin)
 }
 
 /// Spawns a compiler thread with a live-`TyCtxt` park slot installed.
@@ -225,7 +233,48 @@ pub(crate) fn has_park_slot() -> bool {
 ///
 /// Signals the resident loop that Request 1 succeeded, then parks inside `|tcx|`
 /// handling body-only rechecks until a non-body edit or shutdown arrives.
+pub(crate) struct ParkedLinkState<'a> {
+    joined: rustc_interface::JoinedLinker,
+    codegen_backend: &'a dyn rustc_codegen_ssa::traits::CodegenBackend,
+    cgu_map: rustc_data_structures::fx::FxHashMap<LocalDefId, rustc_span::Symbol>,
+}
+
+impl<'a> Drop for ParkedLinkState<'a> {
+    fn drop(&mut self) {
+        self.joined.jr_cleanup_objects();
+    }
+}
+
 pub(crate) fn park_live_tcx<'tcx>(tcx: TyCtxt<'tcx>) {
+    park_live_tcx_inner(tcx, None);
+}
+
+pub(crate) fn park_live_tcx_with_link<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    joined: rustc_interface::JoinedLinker,
+    codegen_backend: &dyn rustc_codegen_ssa::traits::CodegenBackend,
+) {
+    let mut cgu_map = rustc_data_structures::fx::FxHashMap::default();
+    let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
+    for cgu in cgus {
+        let name = cgu.name();
+        for (item, _) in cgu.items() {
+            if let rustc_middle::mono::MonoItem::Fn(instance) = item {
+                if instance.args.is_empty()
+                    && let Some(local_def_id) = instance.def_id().as_local()
+                {
+                    cgu_map.insert(local_def_id, name);
+                }
+            }
+        }
+    }
+    park_live_tcx_inner(
+        tcx,
+        Some(ParkedLinkState { joined, codegen_backend, cgu_map }),
+    );
+}
+
+fn park_live_tcx_inner<'tcx>(tcx: TyCtxt<'tcx>, mut link_state: Option<ParkedLinkState<'_>>) {
     let slot_ptr = JR_PARK_SLOT.load(Ordering::Acquire);
     if slot_ptr.is_null() {
         return;
@@ -249,7 +298,7 @@ pub(crate) fn park_live_tcx<'tcx>(tcx: TyCtxt<'tcx>) {
         match slot.cmd_rx.recv() {
             Ok(RecheckCmd::TryFastRecheck) => {
                 let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    try_fast_recheck_once(tcx, &mut index)
+                    try_fast_recheck_once(tcx, &mut index, link_state.as_mut())
                 })) {
                     Ok(outcome) => outcome,
                     Err(_) => RecheckOutcome::Fallback { reason: "recheck-panicked" },
@@ -265,6 +314,7 @@ pub(crate) fn park_live_tcx<'tcx>(tcx: TyCtxt<'tcx>) {
         }
     }
 
+    drop(link_state);
     // Reset diagnostics before exiting `create_and_enter_global_ctxt` so
     // `tcx.finish()` does not see stale error state from a prior failed recheck.
     tcx.dcx().jr_reset_for_resident_recheck();
@@ -569,7 +619,11 @@ struct PendingFileEdit {
     fn_edit: Option<(usize, usize, usize, isize)>,
 }
 
-fn try_fast_recheck_once<'tcx>(tcx: TyCtxt<'tcx>, index: &mut CrateBodyIndex) -> RecheckOutcome {
+fn try_fast_recheck_once<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    index: &mut CrateBodyIndex,
+    mut link_state: Option<&mut ParkedLinkState<'_>>,
+) -> RecheckOutcome {
     tcx.dcx().jr_reset_for_resident_recheck();
 
     // 1. Stat all tracked local source files and classify edits.
@@ -799,7 +853,39 @@ fn try_fast_recheck_once<'tcx>(tcx: TyCtxt<'tcx>, index: &mut CrateBodyIndex) ->
         }
     }
 
-    // 4. All edited functions checked cleanly! Update our baseline index & touch `.rmeta`.
+    // 4. If parked for `--emit=link`, re-codegen only the affected CGU(s) and relink.
+    let mut relinked = false;
+    if let Some(ref mut ls) = link_state {
+        let mut dirty_cgus: Vec<rustc_span::Symbol> = Vec::new();
+        for edit in &edits {
+            let Some((fn_idx, _, _, _)) = edit.fn_edit else {
+                continue;
+            };
+            let def_id = index.files[edit.file_idx].fns[fn_idx].def_id;
+            let Some(&cgu_name) = ls.cgu_map.get(&def_id) else {
+                return RecheckOutcome::Fallback { reason: "fn-not-in-cgu" };
+            };
+            if !dirty_cgus.contains(&cgu_name) {
+                dirty_cgus.push(cgu_name);
+            }
+        }
+        for cgu_name in dirty_cgus {
+            let Some(compiled) = ls.codegen_backend.jr_recompile_single_cgu(tcx, cgu_name) else {
+                return RecheckOutcome::Fallback { reason: "cgu-recompile-unsupported" };
+            };
+            if !ls.joined.jr_replace_module(cgu_name.as_str(), compiled) {
+                return RecheckOutcome::Fallback { reason: "cgu-not-found-in-modules" };
+            }
+        }
+        ls.joined.jr_relink(tcx.sess, ls.codegen_backend);
+        if tcx.dcx().has_errors().is_some() {
+            tcx.dcx().print_error_count();
+            return RecheckOutcome::Done { status: 1, reason: "body-relink-error" };
+        }
+        relinked = true;
+    }
+
+    // 5. All edited functions checked cleanly! Update our baseline index & touch `.rmeta`.
     for edit in edits {
         let file = &mut index.files[edit.file_idx];
         if let Some((fn_idx, new_item_hi, new_body_hi, delta)) = edit.fn_edit {
@@ -822,5 +908,8 @@ fn try_fast_recheck_once<'tcx>(tcx: TyCtxt<'tcx>, index: &mut CrateBodyIndex) ->
         touch_file_now(path);
     }
 
-    RecheckOutcome::Done { status: 0, reason: "body-recheck-ok" }
+    RecheckOutcome::Done {
+        status: 0,
+        reason: if relinked { "body-relink-ok" } else { "body-recheck-ok" },
+    }
 }

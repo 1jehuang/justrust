@@ -425,23 +425,45 @@ pub(crate) fn run_compiler_pipeline_with_live_identity<'tcx>(
             let res = analyze_and_codegen(compiler, tcx, callbacks);
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             if crate::resident_body::has_park_slot()
-                && passes::jr_is_metadata_only_check(sess)
                 && tcx.dcx().has_errors().is_none()
             {
-                match res {
-                    Some(Done::Pending(linker)) => {
+                if passes::jr_is_metadata_only_check(sess) {
+                    match res {
+                        Some(Done::Pending(linker)) => {
+                            let joined =
+                                linker.join(sess, tcx.incr_comp_session.as_ref(), codegen_backend);
+                            let crate_hash = joined.crate_hash;
+                            joined.link(sess, codegen_backend);
+                            crate::resident_body::park_live_tcx(tcx);
+                            return Some(Done::Linked(crate_hash));
+                        }
+                        Some(Done::Linked(crate_hash)) => {
+                            crate::resident_body::park_live_tcx(tcx);
+                            return Some(Done::Linked(crate_hash));
+                        }
+                        None => {}
+                    }
+                } else if sess.opts.optimize == rustc_session::config::OptLevel::No
+                    && sess.lto() == rustc_session::config::Lto::No
+                    && !sess.opts.unstable_opts.no_link
+                    && sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Exe)
+                    && tcx
+                        .crate_types()
+                        .iter()
+                        .all(|ct| *ct == rustc_structures::CrateType::Executable)
+                {
+                    if let Some(Done::Pending(linker)) = res {
                         let joined =
                             linker.join(sess, tcx.incr_comp_session.as_ref(), codegen_backend);
                         let crate_hash = joined.crate_hash;
-                        joined.link(sess, codegen_backend);
-                        crate::resident_body::park_live_tcx(tcx);
+                        joined.jr_relink(sess, codegen_backend);
+                        crate::resident_body::park_live_tcx_with_link(
+                            tcx,
+                            joined,
+                            codegen_backend,
+                        );
                         return Some(Done::Linked(crate_hash));
                     }
-                    Some(Done::Linked(crate_hash)) => {
-                        crate::resident_body::park_live_tcx(tcx);
-                        return Some(Done::Linked(crate_hash));
-                    }
-                    None => {}
                 }
             }
             res

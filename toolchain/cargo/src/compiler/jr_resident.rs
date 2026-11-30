@@ -53,7 +53,7 @@ mod linux {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    const JOBSERVER: &[&str] = &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
+    const JOBSERVER: &[&str] = &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS", "JUSTRUST_TEST_POOL"];
     const RECORDING: &[&str] = &[
         "JUSTRUST_RUSTC_PHASE_LOG",
         "JUSTRUST_RUSTC_PHASES_FILE",

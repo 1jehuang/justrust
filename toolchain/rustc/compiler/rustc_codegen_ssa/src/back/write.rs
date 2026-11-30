@@ -1201,6 +1201,55 @@ enum MainThreadState {
     Lending,
 }
 
+/// justrust: synchronously re-codegen a single CGU into an object file for the
+/// resident live-`TyCtxt` `--emit=link` body-edit fast path.
+pub fn jr_recompile_single_cgu<B>(
+    backend: &B,
+    tcx: TyCtxt<'_>,
+    cgu_name: rustc_span::Symbol,
+) -> CompiledModule
+where
+    B: ExtraBackendMethods + WriteBackendMethods<Module = <B as ExtraBackendMethods>::Module>,
+{
+    let sess = tcx.sess;
+    let regular_config = Arc::new(ModuleConfig::new(
+        ModuleKind::Regular,
+        tcx,
+        false,
+    ));
+    let cgcx = CodegenContext {
+        crate_types: tcx.crate_types().to_vec(),
+        lto: sess.lto(),
+        use_linker_plugin_lto: sess.opts.cg.linker_plugin_lto.enabled(),
+        dylib_lto: sess.opts.unstable_opts.dylib_lto,
+        prefer_dynamic: sess.opts.cg.prefer_dynamic,
+        fewer_names: sess.fewer_names(),
+        save_temps: sess.opts.cg.save_temps,
+        time_trace: sess.opts.unstable_opts.llvm_time_trace,
+        remark: sess.opts.cg.remark.clone(),
+        remark_dir: None,
+        old_incr_comp_session_dir: None,
+        new_incr_comp_session_dir: None,
+        output_filenames: Arc::clone(tcx.output_filenames(())),
+        module_config: regular_config,
+        opt_level: sess.opts.optimize,
+        msvc_imps_needed: msvc_imps_needed(tcx),
+        is_pe_coff: sess.target.is_like_windows,
+        target_can_use_split_dwarf: sess.target_can_use_split_dwarf(),
+        target_arch: sess.target.arch.to_string(),
+        target_is_like_darwin: sess.target.is_like_darwin,
+        target_is_like_aix: sess.target.is_like_aix,
+        target_is_like_gpu: sess.target.is_like_gpu,
+        split_debuginfo: sess.split_debuginfo(),
+        split_dwarf_kind: sess.opts.unstable_opts.split_dwarf_kind,
+        parallel: None,
+        pointer_size: tcx.data_layout.pointer_size(),
+    };
+    let (shared_emitter, _shared_emitter_main) = SharedEmitter::new();
+    let (module, _) = backend.compile_codegen_unit(tcx, cgu_name, false);
+    B::codegen(&cgcx, &sess.prof, &shared_emitter, module, &cgcx.module_config)
+}
+
 fn start_executing_work<B: WriteBackendMethods>(
     backend: B,
     tcx: TyCtxt<'_>,
