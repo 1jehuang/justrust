@@ -25,6 +25,7 @@ mod depcache_remote;
 mod depcache_why;
 mod e2e;
 mod early;
+mod estimate;
 mod export;
 mod failure;
 mod findings;

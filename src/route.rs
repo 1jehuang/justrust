@@ -452,6 +452,47 @@ pub fn hosted_stays_local(local: Option<f64>, cold_target: bool) -> Option<Strin
     }
 }
 
+/// Conservative hosted-first fast path: only routes a lightweight `check` to
+/// local when we are confident (warm target, bounded dirty-set scan, and
+/// recent local history or warm resident worker) that it will beat the remote
+/// network RTT floor.
+fn conservative_local_fast_path(
+    sub: &str,
+    args: &[String],
+    now: f64,
+) -> Option<crate::estimate::LocalFastPrediction> {
+    if !crate::estimate::is_lightweight_check(sub, args) {
+        return None;
+    }
+    let cwd_path = std::env::current_dir().ok()?;
+    let cold = cold_target(&cwd_path);
+    if cold {
+        return None;
+    }
+    let cwd = cwd_path.to_string_lossy().into_owned();
+    let entries = load_entries(&cwd);
+    let local_med = local_median(args, &cwd, &entries, now)?;
+    let last_local = crate::estimate::last_local_finish(args, &cwd, &entries, now, LOCAL_MAX_AGE)?;
+    let floor =
+        crate::estimate::remote_rtt_floor(&entries, now, REMOTE_MAX_AGE, remote_client_wall);
+    let workspace_root = cwd_path
+        .ancestors()
+        .find(|d| d.join("Cargo.lock").exists())
+        .or_else(|| cwd_path.ancestors().find(|d| d.join("Cargo.toml").exists()))
+        .unwrap_or(&cwd_path);
+    let dirty = crate::estimate::scan_dirty_scope(workspace_root, last_local);
+    let resident_warm = crate::estimate::resident_worker_warm(now);
+    crate::estimate::predict_local_beats_rtt_floor(&crate::estimate::LocalEstimateInput {
+        sub: sub.to_string(),
+        args: args.to_vec(),
+        cold_target: cold,
+        local_median_secs: Some(local_med),
+        remote_rtt_floor_secs: floor,
+        dirty,
+        resident_warm,
+    })
+}
+
 /// Median local wall for exactly these args in `cwd`, recent samples only.
 fn local_median(args: &[String], cwd: &str, entries: &[IndexEntry], now: f64) -> Option<f64> {
     let mut v: Vec<&IndexEntry> = entries
@@ -853,6 +894,10 @@ pub fn maybe_remote(full: &[OsString]) {
     } else if on_battery_hosted(m, &backend) {
         ON_BATTERY.to_string()
     } else if hosted_first(m, &backend) {
+        if let Some(pred) = conservative_local_fast_path(sub, &args, now) {
+            warm_if_up(full);
+            return say_local(&pred.reason);
+        }
         HOSTED_FIRST.to_string()
     } else if remote_default {
         if recently_failed(now) {
