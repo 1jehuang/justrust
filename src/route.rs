@@ -169,6 +169,7 @@ fn unsupported_hosted_target(args: &[OsString], env_target: Option<OsString>) ->
                         crate::msvc_tools::supported(t)
                             || crate::arm64_tools::supported(t)
                             || (crate::ios_tools::supported(t) && ios_sdk_selected())
+                            || (t == crate::remote_windows::MACOS_TARGET && macos_platform_selected())
                     })
                     && routable_build(&strings))
                 && !(windows_compile && target == crate::cross_tools::WINDOWS_GNU)
@@ -177,6 +178,10 @@ fn unsupported_hosted_target(args: &[OsString], env_target: Option<OsString>) ->
                         .to_str()
                         .is_some_and(crate::remote_artifacts::musl_target))
         })
+}
+
+fn macos_platform_selected() -> bool {
+    crate::remote_windows::selected_platform().ok() == Some("macos")
 }
 
 /// A `build` whose outputs can be returned efficiently: optimized native
@@ -200,6 +205,7 @@ fn routable_build(args: &[String]) -> bool {
         if crate::msvc_tools::supported(target)
             || crate::arm64_tools::supported(target)
             || (crate::ios_tools::supported(target) && ios_sdk_selected())
+            || (target == crate::remote_windows::MACOS_TARGET && macos_platform_selected())
         {
             let os: Vec<OsString> = args.iter().map(OsString::from).collect();
             return crate::slots::profile_dir(&os).file_name()
@@ -1596,5 +1602,30 @@ mod tests {
         assert!(is_remote(&run(&["test"], &h)));
         let h = vec![e(&["test"], 30.0, true, 10.0)];
         assert!(!is_remote(&run(&["test"], &h)));
+    }
+
+    #[test]
+    fn macos_platform_release_build_is_routable() {
+        let prev = std::env::var_os("JUSTRUST_HOST_PLATFORM");
+        unsafe { std::env::set_var("JUSTRUST_HOST_PLATFORM", "macos") };
+        let release_args: Vec<String> = [
+            "build",
+            "--release",
+            "--target",
+            crate::remote_windows::MACOS_TARGET,
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let debug_args: Vec<String> = ["build", "--target", crate::remote_windows::MACOS_TARGET]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(routable_build(&release_args));
+        assert!(!routable_build(&debug_args));
+        match prev {
+            Some(v) => unsafe { std::env::set_var("JUSTRUST_HOST_PLATFORM", v) },
+            None => unsafe { std::env::remove_var("JUSTRUST_HOST_PLATFORM") },
+        }
     }
 }
