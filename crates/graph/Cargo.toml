@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
 description = "Execution graph validation and reporting for justrust"
-license = "MIT"
+license-file = "../../LICENSE"
 repository = "https://github.com/1jehuang/justrust"
 
 [dependencies]

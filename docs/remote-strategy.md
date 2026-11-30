@@ -158,15 +158,15 @@ info, and duplicate slots to measure what a zero-target-dir mode saves.
 
 ## Open source and licensing
 
-Decision: open client, closed hosted service, licensed by layer. A
-self-hostable single-tenant server under FSL-1.1-ALv2 was planned in `server/`
-but was dropped on 2026-11-12 before any code was written. The exact rules and file layout are in
+Decision: source-available client under FSL-1.1-MIT (MIT inbound for
+contributions), closed hosted service. A self-hostable single-tenant server
+under FSL-1.1-ALv2 was planned in `server/` but was dropped on 2026-11-12
+before any code was written. The exact rules and file layout are in
 [LICENSING.md](../LICENSING.md).
 
 | Layer | License | Why |
 |---|---|---|
-| Client and local tool (today's crate) | MIT | Adoption. Companies avoid restrictive licenses on build tools, and it is already public under MIT |
-| Wire protocol and cache key format | MIT | Third-party clients and integrations (CI, sccache or Bazel bridges) make justrust the standard |
+| Client, local tool, and wire protocol (today's crate) | FSL-1.1-MIT (outbound) / MIT (inbound) | Free for internal use and converts to MIT after 2 years, while preventing competing commercial services from packaging it |
 | Multi-tenant cloud: global shared cache, prebuild fleet, isolation, poisoning defenses, scheduling, billing | Closed, separate private repo | Unproven security surface, and it is the revenue layer. Revisit FSL once it is hardened |
 
 Reasoning:

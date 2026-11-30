@@ -7,7 +7,7 @@ readme = "README.md"
 keywords = ["cargo", "build", "compile", "agents", "profiling"]
 categories = ["development-tools", "development-tools::build-utils"]
 description = "Rust compile as a service for coding agents"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/1jehuang/justrust"
 # toolchain/ holds the fully vendored compiler forks, built separately.
 exclude = ["/toolchain/", "/.wrangler/"]

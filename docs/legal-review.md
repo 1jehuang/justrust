@@ -11,7 +11,7 @@ it are marked dropped.
 
 | Part | License | Files |
 |---|---|---|
-| Client, local tooling, protocol, docs | MIT | `LICENSE` |
+| Client, local tooling, protocol, docs | FSL-1.1-MIT (outbound) | `LICENSE` |
 | Hosted multi-tenant service | Proprietary, separate private repository | none here |
 | Inbound contributions | MIT, stated without a CLA | `CONTRIBUTING.md`, `.github/pull_request_template.md` |
 | Attribution | Contributor and third-party notices | `NOTICE` |
@@ -32,5 +32,5 @@ it are marked dropped.
 ## Decisions already made
 
 See [remote-strategy.md](remote-strategy.md#open-source-and-licensing) for
-the reasoning: MIT client, closed hosted service, no CLA to keep contributing
-frictionless, and a switch to a CLA if review requires.
+the reasoning: FSL-1.1-MIT client (MIT inbound), closed hosted service, no CLA
+to keep contributing frictionless, and a switch to a CLA if review requires.

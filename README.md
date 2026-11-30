@@ -281,5 +281,7 @@ See the [toolchain plan](docs/toolchain.md) for the roadmap.
 
 ## Contributing and license
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). The client is MIT. Vendored toolchain sources retain
-their component licenses and third-party notices. See [LICENSING.md](LICENSING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md). The client is licensed under
+[FSL-1.1-MIT](LICENSE) (outbound), with contributions licensed under MIT
+(inbound). Vendored toolchain sources retain their component licenses and
+third-party notices. See [LICENSING.md](LICENSING.md).

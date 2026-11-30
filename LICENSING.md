@@ -1,18 +1,19 @@
 # Licensing
 
-The justrust client is open source. Licenses are scoped by directory; imported components
-also retain their file-level licenses and third-party notices. The reasoning is in
+The justrust client is source-available under **FSL-1.1-MIT** (outbound), with
+contributions licensed to the project under **MIT** (inbound). Licenses are
+scoped by directory; imported components also retain their file-level licenses
+and third-party notices. The reasoning is in
 [docs/remote-strategy.md](docs/remote-strategy.md#open-source-and-licensing).
 
 | Path | License | Covers |
 |---|---|---|
-| Everything not listed below | [MIT](LICENSE) | The `justrust` CLI, local build tooling, shared dependency cache, remote machine management, docs |
-| `protocol/` (future) | MIT | Wire protocol and cache key format, so other tools can implement them |
+| Everything not listed below | [FSL-1.1-MIT](LICENSE) | The `justrust` CLI, local build tooling, shared dependency cache, remote machine management, wire protocol, docs (converts to MIT two years after each release) |
 | `toolchain/` imported sources | Component and file-level licenses retained in each tree, including MIT/Apache-2.0 and third-party notices | Owned compiler, Rust libraries, Cargo, and included tools; see `toolchain/sources.json` for import provenance |
 
 Vendoring does not relicense imported code. Preserve the component `LICENSE*`,
 `COPYRIGHT`, attribution, and third-party notices when changing or distributing
-these trees. The root MIT license is not a replacement for those notices.
+these trees. The root FSL-1.1-MIT license is not a replacement for those notices.
 The client crate excludes `toolchain/` from its package.
 
 The hosted multi-tenant service (global shared cache, prebuild fleet, tenant
