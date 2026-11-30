@@ -121,10 +121,14 @@ mod linux {
     }
 
     fn args_allowed_with_external(args: &[String], external: bool) -> bool {
-        ["--jobs-backend=1", "--jobs-linker=1"]
-            .iter()
-            .all(|flag| args.iter().filter(|a| a.as_str() == *flag).count() == 1)
-            && !args.iter().any(|a| {
+        ["--jobs-backend", "--jobs-linker"].iter().all(|option| {
+            let matching: Vec<_> = args
+                .iter()
+                .filter(|a| *a == option || a.starts_with(&format!("{option}=")))
+                .collect();
+            matching.is_empty()
+                || (matching.len() == 1 && matching[0].as_str() == format!("{option}=1"))
+        }) && !args.iter().any(|a| {
                 a.starts_with('@')
                     || (!external && (a == "--extern" || a.starts_with("--extern=")))
                     || a == "--target"

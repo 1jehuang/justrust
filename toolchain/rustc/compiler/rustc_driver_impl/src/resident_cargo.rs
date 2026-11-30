@@ -69,12 +69,15 @@ pub(super) unsafe fn run() -> ExitCode {
 
 fn eligible(args: &[String], external: bool) -> Result<(), String> {
     // Reject aliases/duplicates as well as overrides. The private compiler pool
-    // has one implicit token, while Cargo holds its scheduler slot for this RPC.
+    // has one implicit token, while Cargo holds its scheduler slot for this RPC,
+    // so omitted --jobs-backend/--jobs-linker default to the serial pool.
     for option in ["--jobs-backend", "--jobs-linker"] {
         let matching: Vec<_> =
             args.iter().filter(|a| *a == option || a.starts_with(&format!("{option}="))).collect();
-        if matching.len() != 1 || matching[0].as_str() != format!("{option}=1") {
-            return Err(format!("requires exactly {option}=1"));
+        if !matching.is_empty()
+            && (matching.len() != 1 || matching[0].as_str() != format!("{option}=1"))
+        {
+            return Err(format!("requires {option}=1 or omitted"));
         }
     }
     for (i, arg) in args.iter().enumerate() {

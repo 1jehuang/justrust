@@ -1179,16 +1179,20 @@ fn start_run(
         c.env(k, v);
     }
     let policy = crate::toolchain_policy::current();
-    match store_toolchain(cwd, args, env, policy.as_ref()) {
+    let selected_jr_toolchain = match store_toolchain(cwd, args, env, policy.as_ref()) {
         Ok(Some(tc)) => {
+            let is_jr = tc.starts_with("jr-");
             // A compiler this machine has not built with before: its copy
             // of the store's index predates the fleet's units for it.
             crate::prebuilt_proxy::note_toolchain(tc.as_ref());
             c.env("JUSTRUST_TOOLCHAIN", tc);
+            is_jr
         }
-        Ok(None) => {}
+        Ok(None) => env
+            .iter()
+            .any(|(k, v)| k == "JUSTRUST_TOOLCHAIN" && v.starts_with("jr-")),
         Err(refused) => bail!("build not started: {refused}"),
-    }
+    };
     if let Some(j) = machine_jobs(args, env) {
         c.env("CARGO_BUILD_JOBS", j.to_string());
     }
@@ -1221,6 +1225,20 @@ fn start_run(
     // same account without recompiling from scratch.
     if !env.iter().any(|(k, _)| k == "JUSTRUST_LOCALCACHE_PORTABLE") {
         c.env("JUSTRUST_LOCALCACHE_PORTABLE", "1");
+    }
+    // Auto-provision the resident compiler directory on warm Linux hosted `check`
+    // builds using an owned `jr-*` toolchain so incremental body edits hit the
+    // in-memory live-TyCtxt fast path without bypassing shim depcache on cold
+    // builds or non-jr toolchains (e.g., rust-toolchain.toml). Opt out with
+    // JUSTRUST_CARGO_RESIDENT=0/off.
+    if selected_jr_toolchain
+        && args.first().map(String::as_str) == Some("check")
+        && let Some(dir) = hosted_warm_resident_dir(cwd, env)
+    {
+        c.env("JUSTRUST_CARGO_RESIDENT_DIR", dir);
+        if workspace_uses_parallel_frontend_wrapper(cwd, env) {
+            c.env("CARGO_BUILD_RUSTC_WRAPPER", "");
+        }
     }
     // cargo and rustup live in ~/.cargo/bin, and Homebrew tools (zstd, git)
     // live in /opt/homebrew/bin or /usr/local/bin on macOS, which a non-login
@@ -1458,6 +1476,78 @@ fn own_run_lifetime(command: &mut Command) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = command;
+}
+
+/// Auto-provision a private resident-compiler socket directory on warm Linux
+/// hosted `check` builds so incremental edits reuse in-memory `jr-rustc` state.
+fn hosted_warm_resident_dir(cwd: &Path, env: &[(String, String)]) -> Option<PathBuf> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cwd, env);
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if env.iter().any(|(k, _)| k == "JUSTRUST_CARGO_RESIDENT_DIR") {
+            return None;
+        }
+        if env.iter().any(|(k, v)| {
+            k == "JUSTRUST_CARGO_RESIDENT" && matches!(v.as_str(), "0" | "off" | "false" | "no")
+        }) {
+            return None;
+        }
+        if !workspace_has_warm_target(cwd, env) {
+            return None;
+        }
+        let dir = crate::paths::home().ok()?.join("resident-cargo");
+        std::fs::create_dir_all(&dir).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Some(dir)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn workspace_has_warm_target(cwd: &Path, env: &[(String, String)]) -> bool {
+    if let Some((_, t)) = env.iter().find(|(k, _)| k == "CARGO_TARGET_DIR") {
+        let p = Path::new(t);
+        return p.join("debug").is_dir() || p.join("release").is_dir();
+    }
+    let Some(root) = cwd
+        .ancestors()
+        .find(|d| d.join("Cargo.lock").is_file())
+        .or_else(|| cwd.ancestors().find(|d| d.join("Cargo.toml").is_file()))
+    else {
+        return false;
+    };
+    let target = root.join("target");
+    target.join("debug").is_dir()
+        || target.join("release").is_dir()
+        || target.join("justrust-slots").is_dir()
+}
+
+/// Detect a workspace `.cargo/config.toml` that only sets the stock-cargo
+/// `rustc-parallel-frontend` wrapper, which would otherwise block `jr-cargo`'s
+/// `is_unwrapped()` check and prevent resident live-`TyCtxt` reuse.
+fn workspace_uses_parallel_frontend_wrapper(cwd: &Path, env: &[(String, String)]) -> bool {
+    if env
+        .iter()
+        .any(|(k, _)| k == "RUSTC_WRAPPER" || k == "CARGO_BUILD_RUSTC_WRAPPER")
+    {
+        return false;
+    }
+    let Some(root) = cwd
+        .ancestors()
+        .find(|d| d.join(".cargo/config.toml").is_file())
+    else {
+        return false;
+    };
+    std::fs::read_to_string(root.join(".cargo/config.toml"))
+        .map(|s| s.contains("rustc-parallel-frontend"))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
