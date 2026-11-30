@@ -68,6 +68,7 @@ mod reuse;
 mod stock_verify;
 mod test_reuse;
 mod theoretical;
+mod verify;
 // Build-host eviction runs on Unix hosts only.
 #[cfg_attr(not(unix), allow(dead_code))]
 mod remote_evict;
@@ -213,6 +214,9 @@ enum Command {
     /// `cargo run` with compact agent output and a timing profile.
     #[command(disable_help_flag = true)]
     Run(Passthrough),
+    /// Formal verification with Kani (`cargo kani`) and compact verdict output.
+    #[command(disable_help_flag = true)]
+    Verify(Passthrough),
     /// Run any cargo command, recording it with normal cargo output.
     #[command(disable_help_flag = true)]
     Cargo(Passthrough),
@@ -1120,6 +1124,7 @@ fn command_name(c: &Command) -> Option<&'static str> {
         Command::Records { .. } => "records",
         Command::History { .. } => "history",
         Command::Update { .. } => "update",
+        Command::Verify(_) => "verify",
     })
 }
 
@@ -1135,6 +1140,12 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Zigbuild(p) => agent("zigbuild", p.args),
         Command::Clippy(p) => agent("clippy", p.args),
         Command::Run(p) => agent("run", p.args),
+        Command::Verify(p) => {
+            let code = verify::run(p.args)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Command::Graph {
             path,
             manifest,
