@@ -787,6 +787,7 @@ fn try_fast_recheck_once<'tcx>(tcx: TyCtxt<'tcx>, index: &mut CrateBodyIndex) ->
                 let _ = tcx.typeck(f.def_id);
                 if tcx.dcx().has_errors().is_none() {
                     let _ = tcx.mir_borrowck(f.def_id);
+                    let _ = tcx.check_liveness(f.def_id);
                 }
                 tcx.dcx().emit_stashed_diagnostics();
             });
