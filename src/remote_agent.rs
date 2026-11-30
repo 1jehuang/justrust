@@ -1236,6 +1236,9 @@ fn start_run(
         && let Some(dir) = hosted_warm_resident_dir(cwd, env)
     {
         c.env("JUSTRUST_CARGO_RESIDENT_DIR", dir);
+        // Disable jr-cargo daemon when using resident rustc so the worker socket
+        // key stays stable across consecutive warm check edits.
+        c.env("JUSTRUST_CARGO_DAEMON", "0");
         if workspace_uses_parallel_frontend_wrapper(cwd, env) {
             c.env("CARGO_BUILD_RUSTC_WRAPPER", "");
         }

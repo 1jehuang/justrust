@@ -91,7 +91,8 @@ fn eligible(args: &[String], external: bool) -> Result<(), String> {
             || arg.starts_with("--jobs-frontend=")
             || arg.starts_with('@')
             || arg == "-"
-            || arg.contains("proc-macro")
+            || arg == "--crate-type=proc-macro"
+            || arg == "proc-macro"
             || arg.starts_with("--jr-resident")
         {
             return Err("unsupported resident compiler input".into());

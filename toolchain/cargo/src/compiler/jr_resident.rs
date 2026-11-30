@@ -147,7 +147,8 @@ mod linux {
                     })
                     || a.starts_with("threads=")
                     || a.starts_with("codegen-backend=")
-                    || a.contains("proc-macro")
+                    || a == "--crate-type=proc-macro"
+                    || a == "proc-macro"
                     || a == "--print"
                     || a.starts_with("--print=")
             })
