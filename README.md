@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/justrust-icon-dark.svg">
-  <img src="assets/justrust-icon.svg" alt="justrust: a halftone gear" width="140">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/justrust-icon-dark.png">
+  <img src="assets/justrust-icon.png" alt="justrust: a drafted gear" width="140">
 </picture>
 
 # justrust
