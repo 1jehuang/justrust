@@ -21,19 +21,42 @@ justrust vertically integrates and optimizes the Rust build toolchain to make
 the entire edit, check, and test loop faster. Use it locally or with our remote
 build service.
 
-Holistic benchmarks (`bench/holistic.py`, `v0.1.74`–`v0.1.84` / toolchain `v0.1.29` remote hosted vs local Stock Cargo on Intel Core Ultra X9):
+Historical cold-build and swarm results (`bench/holistic.py`, `v0.1.74`–`v0.1.84` / toolchain `v0.1.29` remote hosted vs local Stock Cargo on Intel Core Ultra X9). Current warm results follow separately:
 
 | Scenario | Category | Stock Cargo (local) | justrust (remote) | Speedup |
 |---|---|---:|---:|---:|
 | `jcode` release build | Cold clone | 653.5 s | **68.3 s** | **9.6×** |
-| `jcode` bin check | Warm edit (resident) | 4.8 s | **0.89 s** | **5.3×** |
 | `jcode-tui` lib test | Fresh worktree | 218.1 s | **41.0 s** | **5.3×** |
 | `uv-resolver` check | Fresh worktree | 35.0 s | **7.9 s** | **4.4×** |
 | `jcode-tui` lib test | Cold clone | 221.8 s | **53.8 s** | **4.1×** |
 | `ripgrep` release build | Cold clone | 15.2 s | **5.3 s** | **2.9×** |
-| `jcode-tui` lib test | Agent-paced (5 s gap) | 10.7 s | **5.1 s** | **2.1×** |
-| `jcode-tui` lib test | Warm edit (0 ms gap) | 11.2 s | **8.3 s** | **1.3×** |
 | 4-agent parallel swarm | Swarm | 10.8 s | **10.0 s** | **1.1×** |
+
+Warm rerun, December 1, 2026 (`v0.1.85`, shared production toolchain
+`v0.1.30`): end-to-end medians from
+`bench/results/holistic-20261201-152729.json`. Ratios below 1× mean hosted
+was slower. These are observed results, not a demonstrated resident-compiler
+speedup. The laptop was on battery with `balance_power` / `powersave`.
+
+| Scenario | Category | Stock Cargo (local) | justrust (remote) | Stock / hosted |
+|---|---|---:|---:|---:|
+| `ignore` lib test (ripgrep) | Warm edit | 0.42 s | 0.90 s | 0.46× |
+| `uv-resolver` check | Warm edit | 0.73 s | 1.61 s | 0.46× |
+| `jcode-tui` lib test | Warm edit | 10.92 s | 10.55 s | 1.04× |
+| `jcode` bin check | Warm attempt, failed warmup | 4.62 s | 66.46 s | 0.07× |
+| `uv-resolver` check | Agent-paced (5 s gap) | 0.84 s | 4.91 s | 0.17× |
+| `jcode-tui` lib test | Agent-paced (5 s gap) | 11.85 s | 7.62 s | 1.56× |
+
+Tiny workloads have three samples per side; the others have two, except paced
+`uv`, which has only one accepted hosted sample (the other lacked a summary).
+The `uv` summaries do not identify the compiler, so those rows cannot establish
+resident-compiler performance. The failed `jcode` check warmup left a rebuild in
+the measured samples: 129.36 s followed by 3.55 s, not a steady-state median.
+For paced tests, run `20261201-154625790-2751111` spent only 0.22 s executing on
+the host but waited 4.12 s for prebuild work, taking 4.49 s end to end. The other
+paced test sample took 10.75 s. The promoted compiler passed all 1,584 release
+source tests on hosted in run `20261201-152649727-2700367`; the wider warm
+benchmark still exposes reliability and orchestration costs.
 
 *(Earlier Oct 14 `uv` local/remote comparison: [docs/readme-uv-benchmark-20261014.md](docs/readme-uv-benchmark-20261014.md).)*
 
