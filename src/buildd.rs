@@ -2448,27 +2448,48 @@ fn watch_roots(dm: &Daemon, roots: &[PathBuf]) {
     }
 }
 
+/// Collect an edit burst. An empty path is a warm-queue control wake, not
+/// a source edit: do not add a debounce delay or extend an existing burst.
+/// Source stamps and candidate checks still run before any prebuild starts.
+fn prebuild_events(
+    rx: &std::sync::mpsc::Receiver<PathBuf>,
+    retry: bool,
+    debounce: Duration,
+) -> Option<Vec<PathBuf>> {
+    let mut dirty = Vec::new();
+    let mut deadline = Instant::now()
+        + if retry {
+            debounce
+        } else {
+            Duration::from_secs(3600)
+        };
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(p) if p.as_os_str().is_empty() => {
+                if dirty.is_empty() && !retry {
+                    return Some(dirty);
+                }
+            }
+            Ok(p) => {
+                dirty.push(p);
+                deadline = Instant::now() + debounce;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Some(dirty),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 /// The prebuild seam: when sources under a remembered request's roots
 /// change, start that request as a prebuild once the burst of events is
 /// over. A request whose previous build is still running is retried after
 /// it finishes (its sources are already stale).
 fn prebuild_loop(dm: &Arc<Daemon>, rx: std::sync::mpsc::Receiver<PathBuf>) {
-    let mut dirty: Vec<PathBuf> = Vec::new();
     let mut retry: Vec<String> = Vec::new();
     loop {
-        let timeout = if dirty.is_empty() && retry.is_empty() {
-            Duration::from_secs(3600)
-        } else {
-            DEBOUNCE
+        let Some(dirty) = prebuild_events(&rx, !retry.is_empty(), DEBOUNCE) else {
+            return;
         };
-        match rx.recv_timeout(timeout) {
-            Ok(p) => {
-                dirty.push(p);
-                continue;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-        }
         // Queued by `warm`: prebuilt whatever the watcher saw.
         let queued = dm.warm.take_ready();
         let wanted: Vec<(String, Request, Vec<PathBuf>)> = {
@@ -2488,7 +2509,6 @@ fn prebuild_loop(dm: &Arc<Daemon>, rx: std::sync::mpsc::Receiver<PathBuf>) {
             }
             select_prebuild_candidates(&st, &dirty, &retry, &queued, now)
         };
-        dirty.clear();
         retry.clear();
         if dm.draining.load(std::sync::atomic::Ordering::SeqCst) || dm.exe_replaced() {
             drain_and_exit(dm, "binary replaced on disk, stopping prebuilds");
@@ -2630,6 +2650,47 @@ mod tests {
         /// `justrust local off` on the machine under test.
         pub(super) static LOCAL_OFF: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn warm_control_wake_has_no_source_debounce() {
+        let (tx, baseline_rx) = std::sync::mpsc::channel();
+        tx.send(PathBuf::new()).unwrap();
+        let baseline_start = Instant::now();
+        // Previous loop treated the control wake as a source event.
+        baseline_rx.recv().unwrap();
+        assert!(matches!(
+            baseline_rx.recv_timeout(DEBOUNCE),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        let baseline = baseline_start.elapsed();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(PathBuf::new()).unwrap();
+        let start = Instant::now();
+        assert!(
+            prebuild_events(&rx, false, Duration::from_secs(10))
+                .unwrap()
+                .is_empty()
+        );
+        let elapsed = start.elapsed();
+        eprintln!("warm control wake: previous {baseline:?}, current {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn warm_control_wake_preserves_source_burst_and_retry_debounce() {
+        for retry in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if !retry {
+                tx.send(PathBuf::from("/ws/src/lib.rs")).unwrap();
+            }
+            tx.send(PathBuf::new()).unwrap();
+            let start = Instant::now();
+            let dirty = prebuild_events(&rx, retry, Duration::from_millis(30)).unwrap();
+            assert!(start.elapsed() >= Duration::from_millis(30));
+            assert_eq!(dirty.len(), usize::from(!retry));
+            assert!(dirty.iter().all(|p| !p.as_os_str().is_empty()));
+        }
     }
 
     #[test]
