@@ -3,23 +3,26 @@
 
 Only ESRCH proves a PID completed. Live PIDs (including reused PIDs), zombies,
 and permission errors are left alone. One supervisor owns the accumulator.
-Storage is bounded by live writers, profiles produced during a poll/merge, and
-one accumulator plus its atomic replacement, not the length of training.
+A training-only rustc admission gate holds one slot until its completed profile
+is committed. Storage is bounded by one writer/profile plus the accumulator and
+its atomic replacement, not a poll interval or the length of training.
 """
 
 import argparse
 import errno
+import fcntl
 import os
 from pathlib import Path
 import re
 import signal
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
 
 BATCH_SIZE = 8
-POLL_SECONDS = 0.25
+POLL_SECONDS = 0.05
 
 
 def completed(path):
@@ -99,8 +102,65 @@ def stop_training(process):
     process.wait()
 
 
+def writer(directory, lock, command):
+    """Hold admission through reap AND profile retirement, not just compilation.
+
+    Cargo can enqueue arbitrary work, but queued wrappers cannot start rustc.
+    Parents stay runnable and reap normally. The child waits for explicit admission
+    so an old profile with its reused PID cannot be overwritten before detection.
+    """
+    with open(lock, "a") as slot:
+        fcntl.flock(slot, fcntl.LOCK_EX)
+        read_fd, write_fd = os.pipe()
+        try:
+            # Preserve Cargo's inherited jobserver descriptors through both
+            # Python and exec. pass_fds=(read_fd,) would silently close them.
+            os.set_inheritable(read_fd, True)
+            child = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()),
+                 "--exec-writer", str(read_fd), *command], close_fds=False)
+            os.close(read_fd)
+            read_fd = None
+            profile = directory / f"prof.{child.pid}.fdata"
+            if profile.exists():
+                os.close(write_fd)
+                write_fd = None
+                child.wait()
+                raise RuntimeError(f"refusing to overwrite stale BOLT profile: {profile}")
+            os.write(write_fd, b"1")
+            os.close(write_fd)
+            write_fd = None
+            status = child.wait()
+            # ESRCH is now observable by the supervisor. Do not return the slot
+            # until the atomic commit and unlink have both succeeded.
+            while profile.exists():
+                time.sleep(POLL_SECONDS)
+            return status if status >= 0 else 128 - status
+        finally:
+            if read_fd is not None:
+                os.close(read_fd)
+            if write_fd is not None:
+                os.close(write_fd)
+
+
 def train(directory, merger, command):
-    process = subprocess.Popen(command, start_new_session=True)
+    # A private wrapper is scoped to this training process tree. Arbitrary
+    # inherited wrappers may fork instead of exec, invalidating PID ownership.
+    for name in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+        if os.environ.get(name):
+            raise RuntimeError(f"BOLT admission requires no inherited {name}")
+    with tempfile.TemporaryDirectory(prefix=".admission-", dir=directory) as gate:
+        wrapper = Path(gate) / "rustc-wrapper"
+        launch = [sys.executable, str(Path(__file__).resolve()), "--writer",
+                  str(directory.resolve()), str(Path(gate) / "slot"), "--"]
+        wrapper.write_text("#!/bin/sh\nexec " + shlex.join(launch) + ' "$@"\n')
+        wrapper.chmod(0o700)
+        environment = dict(os.environ, RUSTC_WRAPPER=str(wrapper.resolve()))
+        return supervise(directory, merger, command, environment)
+
+
+def supervise(directory, merger, command, environment):
+    process = subprocess.Popen(command, start_new_session=True, env=environment)
     try:
         while process.poll() is None:
             coalesce(directory, merger)
@@ -128,6 +188,15 @@ def train(directory, merger, command):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--exec-writer":
+        fd = int(sys.argv[2])
+        admitted = os.read(fd, 1)
+        os.close(fd)
+        if admitted != b"1":
+            return 1
+        os.execvp(sys.argv[3], sys.argv[3:])
+    if len(sys.argv) > 1 and sys.argv[1] == "--writer":
+        return writer(Path(sys.argv[2]), sys.argv[3], sys.argv[5:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profiles", required=True, type=Path)
     parser.add_argument("--merge-fdata", required=True, type=Path)

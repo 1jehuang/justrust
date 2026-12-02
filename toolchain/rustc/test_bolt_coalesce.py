@@ -148,6 +148,59 @@ class Coalescing(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("1 foo 0 1 foo 4 0 20", (self.directory / "merged.fdata").read_text())
 
+    def test_burst_admission_bounds_backlog_until_slow_merge_commits(self):
+        slow = self.directory / "slow merger"
+        slow.write_text("#!/bin/sh\nsleep 0.08\nexec " + str(MERGER) + ' "$@"\n')
+        slow.chmod(0o700)
+        # Twenty-four callers are queued simultaneously. Each real compiler
+        # asserts that no previous writer's profile remains before it starts.
+        compiler = (
+            "import os,pathlib; "
+            f"d=pathlib.Path({str(self.directory)!r}); "
+            "assert not list(d.glob('prof.*.fdata')), 'producer admitted before commit'; "
+            "(d / ('prof.%s.fdata' % os.getpid())).write_text('1 foo 0 1 foo 4 0 1\\n')"
+        )
+        code = (
+            "import os,subprocess,sys; "
+            f"cmd=[os.environ['RUSTC_WRAPPER'],sys.executable,'-c',{compiler!r}]; "
+            "children=[subprocess.Popen(cmd) for _ in range(24)]; "
+            "statuses=[child.wait() for child in children]; "
+            "assert statuses == [0]*24, statuses"
+        )
+        result = self.run_helper(code, merger=slow)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 foo 0 1 foo 4 0 24", (self.directory / "merged.fdata").read_text())
+        self.assertEqual(coalescer.profiles(self.directory), [])
+        self.assertEqual(list(self.directory.glob(".admission-*")), [])
+
+    def test_admission_preserves_cargo_jobserver_descriptors(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            os.set_inheritable(read_fd, True)
+            status = coalescer.writer(
+                self.directory, self.directory / "slot",
+                [sys.executable, "-c", f"import os; os.fstat({read_fd})"])
+            self.assertEqual(status, 0)
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+    def test_admission_rejects_pid_reuse_before_child_exec(self):
+        source = self.profile(19)
+        original = source.read_bytes()
+        child = mock.Mock(pid=int(source.stem.split(".")[1]))
+        with mock.patch.object(coalescer.subprocess, "Popen", return_value=child):
+            with self.assertRaisesRegex(RuntimeError, "stale BOLT profile"):
+                coalescer.writer(self.directory, self.directory / "slot", ["unused"])
+        child.wait.assert_called_once()
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_inherited_wrappers_cannot_bypass_admission(self):
+        for name in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: "/wrapper"}):
+                with self.assertRaisesRegex(RuntimeError, name):
+                    coalescer.train(self.directory, MERGER, ["unused"])
+
     def test_training_signal_status(self):
         result = self.run_helper("import os,signal; os.kill(os.getpid(), signal.SIGTERM)")
         self.assertEqual(result.returncode, 143, result.stderr)
