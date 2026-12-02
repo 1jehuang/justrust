@@ -675,6 +675,82 @@ pub fn units_from_wrapper_procs(procs: &[ProcRecord], run_dir: &Path) -> Vec<Uni
         .collect()
 }
 
+/// Units compiled by a persistent `jr-rustc --jr-resident-cargo` worker. jr-cargo
+/// sends those requests over the worker socket instead of running `$RUSTC`, so the
+/// shim records nothing and the run reported "0 compiled" with the whole compile
+/// shown as cargo startup. Cargo's verbose `Compiling <pkg>` line still marks the
+/// start; the unit ends at `Finished` (or the last cargo line). CPU and memory are
+/// the worker's for this run. Only used when a resident worker was observed, and
+/// never for a package the shim already recorded.
+pub fn units_from_resident_output(
+    procs: &[ProcRecord],
+    lines: &[crate::record::OutputLine],
+    recorded: &[Unit],
+) -> Vec<Unit> {
+    let workers: Vec<&ProcRecord> = procs
+        .iter()
+        .filter(|p| p.cmdline.contains("--jr-resident-cargo"))
+        .collect();
+    if workers.is_empty() {
+        return Vec::new();
+    }
+    let finished = lines
+        .iter()
+        .find(|l| l.l.trim_start().starts_with("Finished "))
+        .or(lines.last())
+        .map(|l| l.t);
+    let Some(finished) = finished else {
+        return Vec::new();
+    };
+    let mut out: Vec<Unit> = Vec::new();
+    for line in lines {
+        let Some(rest) = line.l.trim_start().strip_prefix("Compiling ") else {
+            continue;
+        };
+        let mut words = rest.split_whitespace();
+        let (Some(package), Some(version)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let Some(version) = version.strip_prefix('v') else {
+            continue;
+        };
+        let crate_name = package.replace('-', "_");
+        if recorded
+            .iter()
+            .chain(out.iter())
+            .any(|u| u.package == package || u.crate_name == crate_name)
+        {
+            continue;
+        }
+        let manifest_dir = rest
+            .split_once(" (")
+            .and_then(|(_, p)| p.strip_suffix(')'))
+            .unwrap_or_default()
+            .to_owned();
+        let wall = (finished - line.t).max(0.0);
+        out.push(Unit {
+            package: package.to_owned(),
+            version: version.to_owned(),
+            local: manifest_dir.starts_with('/'),
+            manifest_dir,
+            crate_name,
+            incremental: true,
+            phase_coverage: "resident-output".into(),
+            start: line.t,
+            end: line.t + wall,
+            wall,
+            ..Default::default()
+        });
+    }
+    // One worker per resident unit is the common case; attribute its CPU and
+    // memory only when that pairing is unambiguous.
+    if out.len() == 1 && workers.len() == 1 {
+        out[0].user = workers[0].cpu_secs;
+        out[0].max_rss_mb = workers[0].max_rss_mb;
+    }
+    out
+}
+
 /// Map rustc `-Ztime-passes` output onto frontend/codegen/link/incremental.
 ///
 /// Passes nest, so only passes that run directly on the main thread and do not
@@ -3207,6 +3283,48 @@ mod tests {
             short.cpu_secs_note.as_deref(),
             Some("compiler CPU lower bound")
         );
+    }
+
+    #[test]
+    fn resident_worker_compiles_become_units() {
+        let worker = ProcRecord {
+            pid: 9,
+            comm: "rustc".into(),
+            cmdline: "/t/jr-1/bin/rustc --jr-resident-cargo".into(),
+            kind: "rustc".into(),
+            first_seen: 0.6,
+            last_seen: 57.9,
+            cpu_secs: 55.6,
+            max_rss_mb: 3581.0,
+        };
+        let line = |t: f64, l: &str| crate::record::OutputLine {
+            t,
+            s: "e".into(),
+            l: l.into(),
+        };
+        let lines = [
+            line(0.1, "       Fresh jcode-core v0.1.0 (/w/crates/jcode-core)"),
+            line(0.14, "   Compiling jcode-tui v0.1.0 (/w/crates/jcode-tui)"),
+            line(
+                57.79,
+                "    Finished `test` profile [unoptimized] target(s) in 57.79s",
+            ),
+            line(57.9, "     Running `/w/target/debug/deps/jcode_tui-d6`"),
+        ];
+        let units = units_from_resident_output(std::slice::from_ref(&worker), &lines, &[]);
+        assert_eq!(units.len(), 1);
+        let u = &units[0];
+        assert_eq!(
+            (u.package.as_str(), u.crate_name.as_str()),
+            ("jcode-tui", "jcode_tui")
+        );
+        assert!(u.local);
+        assert!((u.wall - 57.65).abs() < 1e-9);
+        assert_eq!(u.user, 55.6);
+        assert_eq!(u.phase_coverage, "resident-output");
+        // Without a worker, or when the shim already recorded the unit, nothing is added.
+        assert!(units_from_resident_output(&[], &lines, &[]).is_empty());
+        assert!(units_from_resident_output(&[worker], &lines, &units).is_empty());
     }
 
     #[test]

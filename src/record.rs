@@ -1197,6 +1197,8 @@ fn finish(
     )?;
     let mut units = summary::load_units(run_dir);
     units.extend(summary::units_from_wrapper_procs(procs, run_dir));
+    let resident = summary::units_from_resident_output(procs, lines, &units);
+    units.extend(resident);
     let mut s = summary::build(
         meta,
         git,
