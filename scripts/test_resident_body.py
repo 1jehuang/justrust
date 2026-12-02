@@ -5,6 +5,7 @@ JR_TEST_RESIDENT_RUSTC=/absolute/path/to/rustc python3 scripts/test_resident_bod
 No Cargo invocation, installation, compiler promotion, or benchmark substitution.
 """
 import array
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,15 +36,22 @@ class Worker:
                      '--emit=' + emit, f'-Ccodegen-units={codegen_units}',
                      '-Cincremental=' + str(self.directory / 'incremental'),
                      'probe.rs', '-o', 'probe']
+        self.closed = False
+        self.env = env.copy()
+        self.env.pop('JUSTRUST_RUSTC_RESIDENT_CARGO_FD')
         self.sequence = 0
         self.emit = emit
 
     def close(self):
+        if self.closed:
+            return
+        self.closed = True
         if self.process.poll() is None:
             os.killpg(self.process.pid, signal.SIGTERM)
         self.process.wait(timeout=10)
         self.process.stderr.close()
         self.listener.close()
+        self.socket_path.unlink(missing_ok=True)
 
     def request(self, source):
         (self.directory / 'probe.rs').write_text(source)
@@ -147,20 +155,74 @@ class NativeBodyTests(unittest.TestCase):
         self.exercise(True, 'link')
 
     def test_link_closure_body_semantic_edit(self):
+        self.exercise_semantic_edit_and_restart(1)
+
+    def test_link_multiple_cgus_semantic_edit_and_restart(self):
+        self.exercise_semantic_edit_and_restart(16)
+
+    def exercise_semantic_edit_and_restart(self, codegen_units):
         compiler = str(Path(os.environ['JR_TEST_RESIDENT_RUSTC']).resolve(strict=True))
         with tempfile.TemporaryDirectory(prefix='jr-body-') as directory:
-            worker = Worker(compiler, directory, 'link')
+            worker = Worker(compiler, directory, 'link', codegen_units)
             self.addCleanup(worker.close)
-            result, output = worker.request(source('--initial', True))
+            initial_source = source('--initial', True)
+            Path(directory, 'probe.rs').write_text(initial_source)
+            # Seed a finalized cache before parking. Terminating a parked
+            # compiler need not finalize its new incremental session, so an
+            # unseeded test could accidentally exercise only cold rebuilds.
+            seeded = subprocess.run([compiler, *worker.args], cwd=directory,
+                                    env=worker.env, capture_output=True,
+                                    text=True, timeout=120)
+            self.assertEqual(seeded.returncode, 0, seeded.stdout + seeded.stderr)
+            result, output = worker.request(initial_source)
             self.assertEqual(result['status'], 0, output)
-            for value in ('--closure-edit-one', '--closure-edit-two'):
-                changed = source('--initial', True).replace(
-                    'on.then_some(flag)', f'on.then_some("{value}")')
+            # Initial object paths can be hard links into incremental state.
+            # A resident relink must not modify any of those persisted bytes.
+            baseline = {path: hashlib.sha256(path.read_bytes()).digest()
+                        for path in Path(directory, 'incremental').rglob('*')
+                        if path.is_file() and path.suffix in ('.o', '.bc')}
+            self.assertTrue(baseline, 'no incremental artifacts to protect')
+
+            def assert_baseline_unchanged():
+                for path, digest in baseline.items():
+                    self.assertTrue(path.is_file(), f'baseline artifact removed: {path}')
+                    self.assertEqual(hashlib.sha256(path.read_bytes()).digest(), digest,
+                                     f'baseline artifact overwritten: {path}')
+
+            for value in ('--closure-edit-one', '--closure-edit-two', '--closure-edit-three'):
+                changed = initial_source.replace('on.then_some(flag)', f'on.then_some("{value}")')
                 result, output = worker.request(changed)
                 self.assertEqual(result['status'], 0, output)
                 self.assertEqual(result.get('body_fastpath'), 'body-relink-ok', (result, output))
                 run = worker.run_binary(value)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                assert_baseline_unchanged()
+                invalid = initial_source.replace('on.then_some(flag)', 'on.then_some(42)')
+                result, output = worker.request(invalid)
+                self.assertNotEqual(result['status'], 0, result)
+                self.assertIn('error[E', output)
+                assert_baseline_unchanged()
+            result, output = worker.request(changed)
+            self.assertEqual(result['status'], 0, output)
+            self.assertEqual(result.get('body_fastpath'), 'body-relink-ok', (result, output))
+            assert_baseline_unchanged()
+            worker.close()
+            # A fresh ordinary compiler must safely reuse the same incremental
+            # cache, both for the edited source and the original green graph.
+            for text, expected in ((changed, value), (initial_source, '--initial')):
+                Path(directory, 'probe.rs').write_text(text)
+                compiled = subprocess.run([compiler, *worker.args], cwd=directory,
+                                          env=worker.env, capture_output=True,
+                                          text=True, timeout=120)
+                self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+                run = worker.run_binary(expected)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            restarted = Worker(compiler, directory, 'link', codegen_units)
+            self.addCleanup(restarted.close)
+            result, output = restarted.request(changed)
+            self.assertEqual(result['status'], 0, output)
+            run = restarted.run_binary(value)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_link_multiple_cgus_repeated_closure_edits(self):
         self.exercise(True, 'link', codegen_units=16)

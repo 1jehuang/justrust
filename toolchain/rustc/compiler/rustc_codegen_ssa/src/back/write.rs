@@ -2,8 +2,8 @@ use std::marker::PhantomData;
 use std::num::NonZero;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::{assert_matches, fs, io, str, thread};
 
 use rustc_abi::Size;
@@ -1201,6 +1201,25 @@ enum MainThreadState {
     Lending,
 }
 
+// Resident generations must never write through initial CGU paths: those may
+// be hard links into the persistent incremental cache. Keep each generation's
+// private directory alive until its module is replaced or the parked linker
+// is dropped. Only directories created here can enter this ownership table.
+static JR_RESIDENT_ARTIFACTS: Mutex<Vec<(PathBuf, tempfile::TempDir)>> = Mutex::new(Vec::new());
+
+/// Release only artifacts owned by resident codegen, never baseline outputs or
+/// incremental work products. Dropping the guard removes all auxiliary files,
+/// including split DWARF and global assembly objects.
+pub fn jr_cleanup_resident_module(module: &CompiledModule) {
+    let Some(object) = module.object.as_ref() else {
+        return;
+    };
+    let mut artifacts = JR_RESIDENT_ARTIFACTS.lock().unwrap();
+    if let Some(index) = artifacts.iter().position(|(path, _)| path == object) {
+        artifacts.swap_remove(index);
+    }
+}
+
 /// justrust: synchronously re-codegen a single CGU into an object file for the
 /// resident live-`TyCtxt` `--emit=link` body-edit fast path.
 pub fn jr_recompile_single_cgu<B>(
@@ -1212,6 +1231,23 @@ where
     B: ExtraBackendMethods + WriteBackendMethods<Module = <B as ExtraBackendMethods>::Module>,
 {
     let sess = tcx.sess;
+    let artifacts = tempfile::Builder::new()
+        .prefix("jr-resident-cgu-")
+        .tempdir()
+        .unwrap_or_else(|error| {
+            sess.dcx().fatal(format!("cannot create resident CGU directory: {error}"))
+        });
+    let output_filenames = Arc::new(OutputFilenames::new(
+        artifacts.path().to_owned(),
+        cgu_name.to_string(),
+        cgu_name.to_string(),
+        None,
+        Some(artifacts.path().to_owned()),
+        None,
+        Some(artifacts.path().to_owned()),
+        String::new(),
+        sess.opts.output_types.clone(),
+    ));
     let regular_config = Arc::new(ModuleConfig::new(
         ModuleKind::Regular,
         tcx,
@@ -1230,7 +1266,7 @@ where
         remark_dir: None,
         old_incr_comp_session_dir: None,
         new_incr_comp_session_dir: None,
-        output_filenames: Arc::clone(tcx.output_filenames(())),
+        output_filenames,
         module_config: regular_config,
         opt_level: sess.opts.optimize,
         msvc_imps_needed: msvc_imps_needed(tcx),
@@ -1247,7 +1283,12 @@ where
     };
     let (shared_emitter, _shared_emitter_main) = SharedEmitter::new();
     let (module, _) = backend.compile_codegen_unit(tcx, cgu_name, false);
-    B::codegen(&cgcx, &sess.prof, &shared_emitter, module, &cgcx.module_config)
+    let compiled = B::codegen(&cgcx, &sess.prof, &shared_emitter, module, &cgcx.module_config);
+    if let Some(object) = compiled.object.as_ref() {
+        assert!(object.starts_with(artifacts.path()));
+        JR_RESIDENT_ARTIFACTS.lock().unwrap().push((object.clone(), artifacts));
+    }
+    compiled
 }
 
 fn start_executing_work<B: WriteBackendMethods>(

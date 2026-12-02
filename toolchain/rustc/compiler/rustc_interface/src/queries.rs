@@ -243,24 +243,22 @@ impl JoinedLinker {
 
     pub fn jr_replace_module(&mut self, cgu_name: &str, module: rustc_codegen_ssa::CompiledModule) -> bool {
         if let Some(slot) = self.compiled_modules.modules.iter_mut().find(|m| m.name == cgu_name) {
+            rustc_codegen_ssa::back::write::jr_cleanup_resident_module(slot);
             *slot = module;
             true
         } else {
+            rustc_codegen_ssa::back::write::jr_cleanup_resident_module(&module);
             false
         }
     }
 
     pub fn jr_cleanup_objects(&self) {
-        for m in &self.compiled_modules.modules {
-            if let Some(ref obj) = m.object {
-                let _ = std::fs::remove_file(obj);
-            }
+        for module in &self.compiled_modules.modules {
+            rustc_codegen_ssa::back::write::jr_cleanup_resident_module(module);
         }
-        if let Some(ref m) = self.compiled_modules.allocator_module
-            && let Some(ref obj) = m.object
-        {
-            let _ = std::fs::remove_file(obj);
-        }
+        // Initial modules (including the allocator) belong to the ordinary
+        // compilation. They may alias persistent incremental work products,
+        // and are deliberately not owned or deleted by resident cleanup.
     }
 
     pub fn link(self, sess: &Session, codegen_backend: &dyn CodegenBackend) {
