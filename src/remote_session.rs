@@ -918,6 +918,7 @@ fn restored_line(silent: Duration) -> String {
 struct RecoveryBudget {
     retries: usize,
     lost_at: Option<Instant>,
+    retry_at: Option<Instant>,
 }
 
 impl RecoveryBudget {
@@ -925,16 +926,24 @@ impl RecoveryBudget {
         self.lost_at.map(|at| at + GRACE)
     }
 
-    fn retry(&mut self, error: &anyhow::Error, now: Instant) -> bool {
+    fn retry(&mut self, error: &anyhow::Error, now: Instant) -> Option<Instant> {
         if !retryable(error) {
-            return false;
+            return None;
         }
         let started = *self.lost_at.get_or_insert(now);
-        if self.retries >= RECONNECTS || now.saturating_duration_since(started) >= GRACE {
-            return false;
+        // First reattach is immediate. Space subsequent attempts instead of
+        // exhausting all three on a same-second local network/DNS outage.
+        // Anchor to the previous attempt, not the outage start, so a slow
+        // failed connection cannot make later retries bunch up.
+        let at = self
+            .retry_at
+            .map_or(now, |last| now.max(last + GRACE / RECONNECTS as u32));
+        if self.retries >= RECONNECTS || at >= started + GRACE {
+            return None;
         }
         self.retries += 1;
-        true
+        self.retry_at = Some(at);
+        Some(at)
     }
 
     /// The session answered an attach, so that outage is over. The attempt
@@ -1191,7 +1200,12 @@ fn bridge(target: Target, prefix: String, executable: PinnedSessionExecutable) -
         }
         match result {
             Ok(_) => return Ok(()),
-            Err(e) if recovery.retry(&e, Instant::now()) => {
+            Err(e) => {
+                let Some(at) = recovery.retry(&e, Instant::now()) else {
+                    bail!(
+                        "hosted original-session recovery failed, build was not resubmitted: {e:#}"
+                    )
+                };
                 // A failed reattach attempt keeps the first loss's time.
                 let heard = *last_seen.lock().unwrap();
                 silent_since.get_or_insert(heard);
@@ -1199,9 +1213,23 @@ fn bridge(target: Target, prefix: String, executable: PinnedSessionExecutable) -
                     "{INTERRUPTED}, reattaching original session ({}/{RECONNECTS})",
                     recovery.retries
                 );
-            }
-            Err(e) => {
-                bail!("hosted original-session recovery failed, build was not resubmitted: {e:#}")
+                let (lock, cv) = &*pending;
+                let (queue, _) = cv
+                    .wait_timeout_while(
+                        lock.lock().unwrap(),
+                        at.saturating_duration_since(Instant::now()),
+                        |queue| !queue.closed,
+                    )
+                    .unwrap();
+                if queue.closed {
+                    return Err(e);
+                }
+                // Scheduler delays must not start an attachment outside grace.
+                if recovery.deadline().is_some_and(|end| Instant::now() >= end) {
+                    bail!(
+                        "hosted original-session recovery failed, build was not resubmitted: {e:#}"
+                    )
+                }
             }
         }
     }

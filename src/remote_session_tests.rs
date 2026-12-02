@@ -483,29 +483,33 @@ fn recovery_is_transport_only_and_exhausts_attempt_and_wall_budgets() {
     let error = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
     let mut budget = RecoveryBudget::default();
     for _ in 0..RECONNECTS {
-        assert!(budget.retry(&error, now));
+        assert!(budget.retry(&error, now).is_some());
     }
-    assert!(!budget.retry(&error, now));
+    assert!(budget.retry(&error, now).is_none());
     let mut budget = RecoveryBudget::default();
-    assert!(budget.retry(&error, now));
-    assert!(!budget.retry(&error, now + GRACE));
+    assert!(budget.retry(&error, now).is_some());
+    assert!(budget.retry(&error, now + GRACE).is_none());
     // A later outage of the same session gets its own budget once an attach
     // succeeded in between, however long after the first outage it starts.
     let mut budget = RecoveryBudget::default();
-    assert!(budget.retry(&error, now));
+    assert!(budget.retry(&error, now).is_some());
     budget.reattached();
     assert!(budget.deadline().is_none());
     for _ in 0..RECONNECTS {
-        assert!(budget.retry(&error, now + GRACE * 10));
+        assert!(budget.retry(&error, now + GRACE * 10).is_some());
     }
-    assert!(!budget.retry(&error, now + GRACE * 10));
+    assert!(budget.retry(&error, now + GRACE * 10).is_none());
     for reason in [
         "compiler failed",
         "test failed: exit 101",
         "identity changed",
         "original session is gone (lostjob)",
     ] {
-        assert!(!RecoveryBudget::default().retry(&anyhow::anyhow!(reason), now));
+        assert!(
+            RecoveryBudget::default()
+                .retry(&anyhow::anyhow!(reason), now)
+                .is_none()
+        );
     }
     assert!(!retryable(&anyhow::Error::from(std::io::Error::from(
         std::io::ErrorKind::PermissionDenied
@@ -618,4 +622,46 @@ fn journal_exhaustion_is_explicit_and_never_truncates_existing_diagnostics() {
         std::fs::read(f.broker.dir.join("output")).unwrap(),
         diagnostic
     );
+}
+
+#[test]
+fn recovery_schedule_spaces_fast_failures_inside_original_grace() {
+    let start = Instant::now();
+    let error = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+    let mut budget = RecoveryBudget::default();
+    assert_eq!(budget.deadline(), None);
+    let mut now = start;
+    for seconds in [0, 10, 20] {
+        let at = budget.retry(&error, now).unwrap();
+        assert_eq!(at, start + Duration::from_secs(seconds));
+        assert_eq!(budget.deadline(), Some(start + GRACE));
+        now = at; // Immediate SSH network/DNS failure at each scheduled attempt.
+    }
+    assert_eq!(budget.retry(&error, now), None);
+    budget.reattached();
+    assert_eq!(
+        budget.retry(&error, start + GRACE * 2),
+        Some(start + GRACE * 2)
+    );
+}
+
+#[test]
+fn recovery_schedule_never_catches_up_or_extends_grace_after_slow_failure() {
+    let start = Instant::now();
+    let error = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+    let mut budget = RecoveryBudget::default();
+    assert_eq!(budget.retry(&error, start), Some(start));
+    let late = start + Duration::from_secs(19);
+    assert_eq!(budget.retry(&error, late), Some(late));
+    let last = start + Duration::from_secs(29);
+    assert_eq!(budget.retry(&error, late), Some(last));
+    assert_eq!(budget.deadline(), Some(start + GRACE));
+
+    let mut budget = RecoveryBudget::default();
+    assert_eq!(budget.retry(&error, start), Some(start));
+    let late = start + Duration::from_secs(20);
+    assert_eq!(budget.retry(&error, late), Some(late));
+    // A ten-second spacing would land exactly on the deadline, so do not retry.
+    assert_eq!(budget.retry(&error, late), None);
+    assert_eq!(budget.deadline(), Some(start + GRACE));
 }
