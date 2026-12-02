@@ -420,8 +420,12 @@ def run_warm(category: str, cases: list[tuple], stacks: list[str], rounds: int, 
             checkouts[st] = co
             print(f'  [{category}] warming {st:6s} {name} ...', flush=True)
             w = run_cmd(st, co, sub, args)
-            if w['exit'] != 0:
-                print(f'    WARN warmup failed: {w["errors"]}', flush=True)
+            if w['exit'] != 0 or w['errors'] or (need_tests and w['passed'] == 0):
+                raise RuntimeError(
+                    f'{category}/{name}/{st}: warmup failed '
+                    f'(exit={w["exit"]}, passed={w["passed"]}, errors={w["errors"]}). '
+                    'No warm samples may be measured until warmup succeeds.'
+                )
         for r in range(rounds):
             order = stacks if r % 2 == 0 else list(reversed(stacks))
             for st in order:
@@ -450,7 +454,7 @@ def summarize(samples: list[dict]) -> dict:
     by_scen: dict[str, dict[str, list[float]]] = {}
     scen_cat: dict[str, str] = {}
     for s in samples:
-        if s.get('errors'):
+        if s.get('errors') or s.get('exit', 0) != 0:
             continue
         sc = s['scenario']
         scen_cat[sc] = s['category']
