@@ -160,6 +160,51 @@ impl<'tcx> TyCtxt<'tcx> {
         }
     }
 
+    /// Recollect the executable's mono graph after resident body replacement.
+    /// Fresh closure DefIds and newly called generic functions must enter codegen,
+    /// rather than being linked against the previous body's mono-item partition.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive parked access with dep-graph recording suppressed.
+    pub unsafe fn jr_refresh_mono_partitions(
+        self,
+        edited: &[LocalDefId],
+    ) -> crate::mono::MonoItemPartitions<'tcx> {
+        use crate::dep_graph::DepNodeIndex;
+        use crate::query::QueryCache;
+        use crate::query::erase::restore_val;
+
+        fn clear_matching<C: QueryCache>(cache: &C, matches: impl Fn(&C::Key) -> bool)
+        where
+            C::Key: Copy,
+        {
+            let mut keys = Vec::new();
+            cache.for_each(&mut |key, _, _| {
+                if matches(key) {
+                    keys.push(*key);
+                }
+            });
+            for key in keys {
+                // SAFETY: Only invoked by the exclusive resident helper below.
+                unsafe { cache.jr_clear(&key) };
+            }
+        }
+
+        let qv = &self.query_system.query_vtables;
+        let changed = |id: DefId| id.as_local().is_some_and(|id| edited.contains(&id));
+        clear_matching(&qv.items_of_instance.cache, |key| changed(key.0.def_id()));
+        clear_matching(&qv.size_estimate.cache, |key| changed(key.def_id()));
+        clear_matching(&qv.codegen_unit.cache, |_| true);
+        clear_matching(&qv.is_codegened_item.cache, |_| true);
+        let query = &qv.collect_and_partition_mono_items;
+        // Call the real provider once, bypassing only the old singleton cache.
+        let refreshed = (query.invoke_provider_fn)(self, ());
+        unsafe {
+            query.cache.jr_overwrite((), refreshed, DepNodeIndex::from_u32(0));
+        }
+        restore_val(refreshed)
+    }
+
     #[inline]
     pub fn local_def_id_to_hir_id(self, def_id: impl IntoQueryKey<LocalDefId>) -> HirId {
         let def_id = def_id.into_query_key();

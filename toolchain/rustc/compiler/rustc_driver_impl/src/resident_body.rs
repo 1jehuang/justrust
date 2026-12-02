@@ -1,6 +1,7 @@
-//! In-memory live-`TyCtxt` body-edit fast path for resident `jr-rustc` check sessions.
+//! In-memory live-`TyCtxt` body-edit fast path for resident `jr-rustc` sessions.
 //!
-//! After a clean metadata-only (`cargo check`) compilation, a resident worker can
+//! After a clean metadata-only check or eligible link-only binary/test compilation,
+//! a resident worker can
 //! park its live `TyCtxt` and retained `Resolver` inside `create_and_enter_global_ctxt`
 //! on a dedicated thread. When the next request arrives with the same compiler
 //! arguments, cwd, and verified external dependency manifest:
@@ -12,8 +13,11 @@
 //!    non-RPIT functions are re-parsed, re-resolved via the retained `Resolver`,
 //!    re-lowered for that single owner, and re-checked via `tcx.typeck(def_id)`
 //!    + `tcx.mir_borrowck(def_id)` in-memory (~15-40ms total).
-//! 5. Any edit outside an eligible function body (or using unsupported body
-//!    constructs such as macros/closures/nested items) shuts down the parked
+//! 5. Link-only sessions recollect the mono graph (including fresh plain closures),
+//!    recompile changed CGUs, and relink retained objects. A changed CGU name set
+//!    falls back to a full compile before any retained objects are overwritten.
+//! 6. Any edit outside an eligible function body (or using unsupported body
+//!    constructs such as macros/special closures/nested items) shuts down the parked
 //!    context cleanly and falls back to a full compile.
 
 use std::fs;
@@ -853,36 +857,76 @@ fn try_fast_recheck_once<'tcx>(
         }
     }
 
-    // 4. If parked for `--emit=link`, re-codegen only the affected CGU(s) and relink.
+    // 4. Refresh link-time reachability and re-codegen every affected CGU.
+    // New closure DefIds can change generic instantiations in other CGUs too.
+    // Keep suppression active through codegen and linking: the initial compile
+    // already persisted its dep graph, so repeated task nodes cannot be recorded.
     let mut relinked = false;
-    if let Some(ref mut ls) = link_state {
-        let mut dirty_cgus: Vec<rustc_span::Symbol> = Vec::new();
-        for edit in &edits {
-            let Some((fn_idx, _, _, _)) = edit.fn_edit else {
-                continue;
-            };
-            let def_id = index.files[edit.file_idx].fns[fn_idx].def_id;
-            let Some(&cgu_name) = ls.cgu_map.get(&def_id) else {
-                return RecheckOutcome::Fallback { reason: "fn-not-in-cgu" };
-            };
-            if !dirty_cgus.contains(&cgu_name) {
-                dirty_cgus.push(cgu_name);
+    let relink_result = rustc_middle::dep_graph::jr_with_dep_graph_suppressed(|| {
+        if let Some(ref mut ls) = link_state {
+            let edited: Vec<_> = edits
+                .iter()
+                .filter_map(|edit| {
+                    edit.fn_edit.map(|(fn_idx, _, _, _)| {
+                        index.files[edit.file_idx].fns[fn_idx].def_id
+                    })
+                })
+                .collect();
+            let old_cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
+            // SAFETY: The parked context is exclusively owned on this thread,
+            // with incremental recording suppressed for the entire operation.
+            let partitions = unsafe { tcx.jr_refresh_mono_partitions(&edited) };
+            let fresh_cgus = partitions.codegen_units;
+            // JoinedLinker currently retains a fixed module set. A changed set
+            // must fail open before writing any of those object files.
+            if old_cgus.len() != fresh_cgus.len()
+                || fresh_cgus.iter().any(|fresh| {
+                    !old_cgus.iter().any(|old| old.name() == fresh.name())
+                })
+            {
+                return Some(RecheckOutcome::Fallback { reason: "cgu-set-changed" });
             }
-        }
-        for cgu_name in dirty_cgus {
-            let Some(compiled) = ls.codegen_backend.jr_recompile_single_cgu(tcx, cgu_name) else {
-                return RecheckOutcome::Fallback { reason: "cgu-recompile-unsupported" };
-            };
-            if !ls.joined.jr_replace_module(cgu_name.as_str(), compiled) {
-                return RecheckOutcome::Fallback { reason: "cgu-not-found-in-modules" };
+            let mut dirty_cgus = Vec::new();
+            ls.cgu_map.clear();
+            for fresh in fresh_cgus {
+                let old = old_cgus.iter().find(|old| old.name() == fresh.name()).unwrap();
+                let graph_changed = old.items().len() != fresh.items().len()
+                    || fresh.items().iter().any(|(item, data)| old.items().get(item) != Some(data));
+                let mut body_changed = false;
+                for (item, _) in fresh.items() {
+                    if let rustc_middle::mono::MonoItem::Fn(instance) = item
+                        && let Some(id) = instance.def_id().as_local()
+                    {
+                        body_changed |= edited.contains(&id);
+                        if instance.args.is_empty() {
+                            ls.cgu_map.insert(id, fresh.name());
+                        }
+                    }
+                }
+                if graph_changed || body_changed {
+                    dirty_cgus.push(fresh.name());
+                }
             }
+            for cgu_name in dirty_cgus {
+                let Some(compiled) = ls.codegen_backend.jr_recompile_single_cgu(tcx, cgu_name)
+                else {
+                    return Some(RecheckOutcome::Fallback { reason: "cgu-recompile-unsupported" });
+                };
+                if !ls.joined.jr_replace_module(cgu_name.as_str(), compiled) {
+                    return Some(RecheckOutcome::Fallback { reason: "cgu-not-found-in-modules" });
+                }
+            }
+            ls.joined.jr_relink(tcx.sess, ls.codegen_backend);
+            if tcx.dcx().has_errors().is_some() {
+                tcx.dcx().print_error_count();
+                return Some(RecheckOutcome::Done { status: 1, reason: "body-relink-error" });
+            }
+            relinked = true;
         }
-        ls.joined.jr_relink(tcx.sess, ls.codegen_backend);
-        if tcx.dcx().has_errors().is_some() {
-            tcx.dcx().print_error_count();
-            return RecheckOutcome::Done { status: 1, reason: "body-relink-error" };
-        }
-        relinked = true;
+        None
+    });
+    if let Some(outcome) = relink_result {
+        return outcome;
     }
 
     // 5. All edited functions checked cleanly! Update our baseline index & touch `.rmeta`.

@@ -1,6 +1,8 @@
+use std::cell::UnsafeCell;
 use std::sync::OnceLock;
 
 use rustc_data_structures::sharded::ShardedHashMap;
+use rustc_data_structures::sync::{DynSend, DynSync};
 pub use rustc_data_structures::vec_cache::VecCache;
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_index::Idx;
@@ -104,8 +106,15 @@ where
 /// In-memory cache for queries whose key type only has one value (e.g. `()`).
 /// The cache therefore only needs to store one query return value.
 pub struct SingleCache<V> {
-    cache: OnceLock<(V, DepNodeIndex)>,
+    // Ordinary compilation remains write-once through OnceLock. UnsafeCell only
+    // permits the explicitly unsafe, exclusive parked-session replacement below.
+    // Cache clients receive copies, never references into this mutable slot.
+    cache: OnceLock<UnsafeCell<(V, DepNodeIndex)>>,
 }
+
+// SAFETY: OnceLock synchronizes ordinary initialization. The only later write
+// requires exclusive single-threaded resident access, including no live readers.
+unsafe impl<V: DynSend + DynSync> DynSync for SingleCache<V> {}
 
 impl<V> Default for SingleCache<V> {
     fn default() -> Self {
@@ -122,17 +131,31 @@ where
 
     #[inline(always)]
     fn lookup(&self, _key: &()) -> Option<(V, DepNodeIndex)> {
-        self.cache.get().copied()
+        self.cache.get().map(|slot| {
+            // SAFETY: Ordinary compilation cannot mutate an initialized slot.
+            // Resident replacement requires exclusive access by contract.
+            unsafe { *slot.get() }
+        })
     }
 
     #[inline]
     fn complete(&self, _key: (), value: V, index: DepNodeIndex) {
-        self.cache.set((value, index)).ok();
+        self.cache.set(UnsafeCell::new((value, index))).ok();
     }
 
     fn for_each(&self, f: &mut dyn FnMut(&Self::Key, &Self::Value, DepNodeIndex)) {
-        if let Some(value) = self.cache.get() {
-            f(&(), &value.0, value.1)
+        if let Some((value, index)) = self.lookup(&()) {
+            f(&(), &value, index)
+        }
+    }
+
+    unsafe fn jr_overwrite(&self, _key: (), value: V, index: DepNodeIndex) {
+        if let Some(slot) = self.cache.get() {
+            // SAFETY: The caller guarantees exclusive parked-session access.
+            // No references into the slot escape lookup or for_each.
+            unsafe { *slot.get() = (value, index) };
+        } else {
+            self.complete((), value, index);
         }
     }
 

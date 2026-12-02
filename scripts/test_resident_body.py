@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Native resident body-edit regression tests against an explicitly supplied compiler.
+
+JR_TEST_RESIDENT_RUSTC=/absolute/path/to/rustc python3 scripts/test_resident_body.py
+No Cargo invocation, installation, compiler promotion, or benchmark substitution.
+"""
+import array
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import tempfile
+import threading
+import unittest
+
+
+class Worker:
+    def __init__(self, compiler, directory, emit, codegen_units=1):
+        self.directory = Path(directory)
+        self.socket_path = self.directory / 'worker.sock'
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(str(self.socket_path))
+        self.listener.listen()
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(('JUSTRUST_', 'CARGO_', 'RUST'))
+               and k not in ('MAKEFLAGS', 'MFLAGS')}
+        env['JUSTRUST_RUSTC_RESIDENT_CARGO_FD'] = str(self.listener.fileno())
+        self.process = subprocess.Popen(
+            [compiler, '--jr-resident-cargo'], cwd=directory, env=env,
+            pass_fds=(self.listener.fileno(),), start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.args = ['--edition=2021', '--crate-name=probe', '--test',
+                     '--emit=' + emit, f'-Ccodegen-units={codegen_units}',
+                     '-Cincremental=' + str(self.directory / 'incremental'),
+                     'probe.rs', '-o', 'probe']
+        self.sequence = 0
+        self.emit = emit
+
+    def close(self):
+        if self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGTERM)
+        self.process.wait(timeout=10)
+        self.process.stderr.close()
+        self.listener.close()
+
+    def request(self, source):
+        (self.directory / 'probe.rs').write_text(source)
+        outputs = [bytearray(), bytearray()]
+        writers = []
+        threads = []
+        for output in outputs:
+            reader, writer = os.pipe()
+            writers.append(writer)
+
+            def drain(fd=reader, dest=output):
+                with os.fdopen(fd, 'rb') as stream:
+                    dest.extend(stream.read())
+
+            thread = threading.Thread(target=drain)
+            thread.start()
+            threads.append(thread)
+        try:
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.settimeout(60)
+                peer.connect(str(self.socket_path))
+                self.sequence += 1
+                payload = json.dumps({'id': self.sequence, 'args': self.args}).encode() + b'\n'
+                peer.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                          array.array('i', writers))])
+                for writer in writers:
+                    os.close(writer)
+                writers.clear()
+                ready = peer.recv(1)
+                if ready != b'R':
+                    raise AssertionError(f'resident admission refused: {ready!r}')
+                peer.sendall(b'C')
+                with peer.makefile('rb') as stream:
+                    result = json.loads(stream.readline())
+        finally:
+            for writer in writers:
+                os.close(writer)
+            for thread in threads:
+                thread.join(timeout=65)
+                if thread.is_alive():
+                    raise AssertionError('resident compiler kept output pipe open')
+        return result, b''.join(outputs).decode(errors='replace')
+
+    def run_binary(self, expected):
+        return subprocess.run([str(self.directory / 'probe'), '--nocapture'],
+                              env={**os.environ, 'JR_EXPECT': expected},
+                              capture_output=True, text=True, timeout=30)
+
+
+def source(value, closure):
+    body = (f'[(on, "{value}")].into_iter()'
+            '.filter_map(|(on, flag)| on.then_some(flag)).collect()'
+            if closure else f'if on {{ ["{value}"].into_iter().collect() }} else {{ Vec::new() }}')
+    return ("fn reexec_args_for(on: bool) -> Vec<&'static str> { " + body + ' }\n'
+            '#[test] fn semantic_result() {\n'
+            'let expected = std::env::var("JR_EXPECT").unwrap();\n'
+            'assert_eq!(reexec_args_for(true), [expected.as_str()]);\n'
+            'assert!(reexec_args_for(false).is_empty());\n}\n')
+
+
+@unittest.skipUnless(os.environ.get('JR_TEST_RESIDENT_RUSTC'),
+                     'set JR_TEST_RESIDENT_RUSTC to an already built compiler')
+class NativeBodyTests(unittest.TestCase):
+    def exercise(self, closure, emit, codegen_units=1):
+        compiler = str(Path(os.environ['JR_TEST_RESIDENT_RUSTC']).resolve(strict=True))
+        with tempfile.TemporaryDirectory(prefix='jr-body-') as directory:
+            worker = Worker(compiler, directory, emit, codegen_units)
+            self.addCleanup(worker.close)
+            initial, output = worker.request(source('--jarvis', closure))
+            self.assertEqual(initial['status'], 0, output)
+            self.assertEqual(initial.get('body_fastpath'), 'parked-initial', initial)
+            for value in ('--jervis', '--jorvis', '--jarvis'):
+                result, output = worker.request(source(value, closure))
+                self.assertEqual(result['status'], 0, output)
+                self.assertEqual(result.get('body_fastpath'),
+                                 'body-relink-ok' if emit == 'link' else 'body-recheck-ok',
+                                 (result, output))
+                if emit == 'link':
+                    run = worker.run_binary(value)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            invalid = source('--invalid', closure).replace('on.then_some(flag)', 'on.then_some(42)')
+            if not closure:
+                invalid = invalid.replace('["--invalid"]', '[42]')
+            result, output = worker.request(invalid)
+            self.assertNotEqual(result['status'], 0, result)
+            self.assertIn('error[E', output)
+            self.assertIn('probe.rs (resident #', output)
+            result, output = worker.request(source('--recovered', closure))
+            self.assertEqual(result['status'], 0, output)
+            self.assertEqual(result.get('body_fastpath'),
+                             'body-relink-ok' if emit == 'link' else 'body-recheck-ok',
+                             (result, output))
+            if emit == 'link':
+                run = worker.run_binary('--recovered')
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_link_repeated_plain_edits_and_error_recovery(self):
+        self.exercise(False, 'link')
+
+    def test_link_repeated_closure_edits_and_error_recovery(self):
+        self.exercise(True, 'link')
+
+    def test_link_closure_body_semantic_edit(self):
+        compiler = str(Path(os.environ['JR_TEST_RESIDENT_RUSTC']).resolve(strict=True))
+        with tempfile.TemporaryDirectory(prefix='jr-body-') as directory:
+            worker = Worker(compiler, directory, 'link')
+            self.addCleanup(worker.close)
+            result, output = worker.request(source('--initial', True))
+            self.assertEqual(result['status'], 0, output)
+            for value in ('--closure-edit-one', '--closure-edit-two'):
+                changed = source('--initial', True).replace(
+                    'on.then_some(flag)', f'on.then_some("{value}")')
+                result, output = worker.request(changed)
+                self.assertEqual(result['status'], 0, output)
+                self.assertEqual(result.get('body_fastpath'), 'body-relink-ok', (result, output))
+                run = worker.run_binary(value)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_link_multiple_cgus_repeated_closure_edits(self):
+        self.exercise(True, 'link', codegen_units=16)
+
+    def test_metadata_repeated_closure_edits_and_error_recovery(self):
+        self.exercise(True, 'metadata')
+
+
+if __name__ == '__main__':
+    unittest.main()

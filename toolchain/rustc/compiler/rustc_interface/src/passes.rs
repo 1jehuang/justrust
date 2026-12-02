@@ -884,6 +884,32 @@ pub fn jr_is_metadata_only_check(sess: &Session) -> bool {
         && !ot.contains_key(&OutputType::ThinLinkBitcode)
 }
 
+/// Link-only resident binaries need the resolver too, but must not be mistaken
+/// for metadata-only sessions by the driver's codegen/link parking branch.
+// This admission decision creates the resolver arenas before a TyCtxt exists.
+// It affects only retention, never semantic query results or crate-type selection.
+#[allow(rustc::bad_opt_access)]
+fn jr_should_retain_resolver(sess: &Session) -> bool {
+    if jr_is_metadata_only_check(sess) {
+        return true;
+    }
+    if !rustc_session::resident::is_process()
+        || matches!(
+            std::env::var_os("JUSTRUST_RESIDENT_BODY_FASTPATH")
+                .as_deref()
+                .and_then(|v| v.to_str()),
+            Some("0" | "off" | "false" | "no")
+        )
+    {
+        return false;
+    }
+    let ot = &sess.opts.output_types;
+    ot.contains_key(&OutputType::Exe)
+        && ot.keys().all(|kind| matches!(kind, OutputType::Exe | OutputType::DepInfo))
+        && (sess.opts.test
+            || sess.opts.crate_types.contains(&rustc_structures::CrateType::Executable))
+}
+
 pub use rustc_ast_lowering::jr_lower_single_owner;
 
 /// Runs `f` with the retained `Resolver` for the active resident check session.
@@ -1095,7 +1121,7 @@ pub fn create_and_enter_global_ctxt<T, F: for<'tcx> FnOnce(TyCtxt<'tcx>) -> T>(
     // the context is dropped before the resources and their backing arenas.
     let arena = WorkerLocal::new(|_| Arena::default());
     let hir_arena = WorkerLocal::new(|_| rustc_hir::Arena::default());
-    let resolver_arenas = if jr_is_metadata_only_check(&compiler.sess) {
+    let resolver_arenas = if jr_should_retain_resolver(&compiler.sess) {
         Some(WorkerLocal::new(|_| Resolver::arenas()))
     } else {
         None
