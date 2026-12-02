@@ -81,6 +81,38 @@ class Coalescing(unittest.TestCase):
         self.assertEqual(broken.read_text(), "not a valid BOLT profile\n")
         self.assertEqual(list(self.directory.glob(".merge-*")), [])
 
+    def test_exit_zero_truncation_warnings_preserve_every_input(self):
+        self.profile(3)
+        coalescer.coalesce(self.directory, MERGER)
+        accumulator = self.directory / "accumulated.fdata"
+        before = accumulator.read_bytes()
+        for fields in (2, 5, 9):
+            with self.subTest(fields=fields):
+                source = self.profile(7)
+                source.write_text(source.read_text() + " ".join(["1"] * fields) + "\n")
+                original = source.read_bytes()
+                native = subprocess.run([str(MERGER), str(source)], capture_output=True)
+                self.assertEqual(native.returncode, 0)
+                self.assertIn(b"ignoring malformed entry", native.stderr)
+                with self.assertRaisesRegex(RuntimeError, "untrusted merge-fdata diagnostic"):
+                    coalescer.coalesce(self.directory, MERGER)
+                self.assertEqual(source.read_bytes(), original)
+                self.assertEqual(accumulator.read_bytes(), before)
+                self.assertEqual(list(self.directory.glob(".merge-*")), [])
+                source.unlink()
+
+    def test_background_exit_zero_warning_fails_training(self):
+        source = self.profile(7)
+        source.write_text(source.read_text() + "1 foo\n")
+        original = source.read_bytes()
+        result = self.run_helper("import time; time.sleep(3)")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ignoring malformed entry with 2 fields", result.stderr)
+        self.assertIn("untrusted merge-fdata diagnostic", result.stderr)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertFalse((self.directory / "merged.fdata").exists())
+        self.assertFalse((self.directory / "accumulated.fdata").exists())
+
     def test_atomic_replace_failure_keeps_inputs(self):
         source = self.profile(9)
         with mock.patch.object(coalescer.os, "replace", side_effect=OSError("disk error")):

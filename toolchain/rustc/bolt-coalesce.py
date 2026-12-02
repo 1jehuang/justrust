@@ -11,6 +11,7 @@ import argparse
 import errno
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -54,8 +55,19 @@ def coalesce(directory, merger):
     fd, temporary = tempfile.mkstemp(prefix=".merge-", dir=directory)
     try:
         with os.fdopen(fd, "wb") as output:
-            subprocess.run([str(merger), *map(str, sources)], stdout=output,
-                           check=True)
+            result = subprocess.run(
+                [str(merger), *map(str, sources)], stdout=output,
+                stderr=subprocess.PIPE, text=True)
+            # merge-fdata can exit zero after silently dropping malformed lines.
+            # Replay diagnostics, then accept only its known success messages.
+            # Anything new must be investigated, never treated as lossless.
+            sys.stderr.write(result.stderr)
+            sys.stderr.flush()
+            result.check_returncode()
+            for line in result.stderr.splitlines():
+                if (line != "Using legacy profile format."
+                        and re.fullmatch(r"Profile from [0-9]+ files merged\.", line) is None):
+                    raise RuntimeError(f"untrusted merge-fdata diagnostic: {line}")
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, accumulator)
