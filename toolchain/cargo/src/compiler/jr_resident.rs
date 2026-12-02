@@ -53,7 +53,12 @@ mod linux {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    const JOBSERVER: &[&str] = &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS", "JUSTRUST_TEST_POOL"];
+    const JOBSERVER: &[&str] = &[
+        "CARGO_MAKEFLAGS",
+        "MAKEFLAGS",
+        "MFLAGS",
+        "JUSTRUST_TEST_POOL",
+    ];
     const RECORDING: &[&str] = &[
         "JUSTRUST_RUSTC_PHASE_LOG",
         "JUSTRUST_RUSTC_PHASES_FILE",
@@ -93,7 +98,19 @@ mod linux {
     }
 
     pub(super) fn candidate(cmd: &ProcessBuilder) -> bool {
-        resident_dir(cmd).is_some()
+        // Retain sessions only for selected packages or editable dependencies.
+        // Cargo disables incremental for immutable registry/git sources, even
+        // when CARGO_INCREMENTAL is set (Profiles::get_profile). Its explicit
+        // -C incremental therefore also admits hot path/workspace dependencies
+        // without parking one compiler per immutable crate during cold rebuilds.
+        // Do not use get_env for the primary marker: a parent build script may
+        // have exported it, which must not admit all nested Cargo dependencies.
+        (cmd.get_envs()
+            .get("CARGO_PRIMARY_PACKAGE")
+            .and_then(Option::as_deref)
+            == Some(OsStr::new("1"))
+            || has_incremental(cmd))
+            && resident_dir(cmd).is_some()
             && Path::new(cmd.get_program()).is_absolute()
             && cmd.is_jr_native_compiler()
             && cmd.is_unwrapped()
@@ -115,6 +132,25 @@ mod linux {
             )
     }
 
+    fn has_incremental(cmd: &ProcessBuilder) -> bool {
+        let mut codegen_value = false;
+        cmd.get_args().any(|arg| {
+            let Some(arg) = arg.to_str() else {
+                codegen_value = false;
+                return false;
+            };
+            let value = if codegen_value {
+                Some(arg)
+            } else {
+                arg.strip_prefix("-C")
+            };
+            codegen_value = arg == "-C";
+            value
+                .and_then(|value| value.strip_prefix("incremental="))
+                .is_some_and(|path| !path.is_empty())
+        })
+    }
+
     #[cfg(test)]
     fn args_allowed(args: &[String]) -> bool {
         args_allowed_with_external(args, false)
@@ -129,29 +165,28 @@ mod linux {
             matching.is_empty()
                 || (matching.len() == 1 && matching[0].as_str() == format!("{option}=1"))
         }) && !args.iter().any(|a| {
-                a.starts_with('@')
-                    || (!external && (a == "--extern" || a.starts_with("--extern=")))
-                    || a == "--target"
-                    || a.starts_with("--target=")
-                    || (a.starts_with("--jobs-backend") && a != "--jobs-backend=1")
-                    || (a.starts_with("--jobs-linker") && a != "--jobs-linker=1")
-                    || a == "--jobs"
-                    || a.starts_with("--jobs=")
-                    || a.starts_with("-j")
-                    || a == "--jobs-frontend"
-                    || a.starts_with("--jobs-frontend=")
-                    || a == "-"
-                    || a.starts_with("--jr-resident")
-                    || a.strip_prefix("-Z").is_some_and(|z| {
-                        z.starts_with("threads") || z.starts_with("codegen-backend")
-                    })
-                    || a.starts_with("threads=")
-                    || a.starts_with("codegen-backend=")
-                    || a == "--crate-type=proc-macro"
-                    || a == "proc-macro"
-                    || a == "--print"
-                    || a.starts_with("--print=")
-            })
+            a.starts_with('@')
+                || (!external && (a == "--extern" || a.starts_with("--extern=")))
+                || a == "--target"
+                || a.starts_with("--target=")
+                || (a.starts_with("--jobs-backend") && a != "--jobs-backend=1")
+                || (a.starts_with("--jobs-linker") && a != "--jobs-linker=1")
+                || a == "--jobs"
+                || a.starts_with("--jobs=")
+                || a.starts_with("-j")
+                || a == "--jobs-frontend"
+                || a.starts_with("--jobs-frontend=")
+                || a == "-"
+                || a.starts_with("--jr-resident")
+                || a.strip_prefix("-Z")
+                    .is_some_and(|z| z.starts_with("threads") || z.starts_with("codegen-backend"))
+                || a.starts_with("threads=")
+                || a.starts_with("codegen-backend=")
+                || a == "--crate-type=proc-macro"
+                || a == "proc-macro"
+                || a == "--print"
+                || a.starts_with("--print=")
+        })
     }
 
     struct Prepared {
@@ -631,13 +666,23 @@ mod linux {
     fn refusal_reason(code: u8) -> &'static str {
         match code {
             b'1' => "receive: invalid request framing or output descriptors",
-            b'2' => "decode_request: invalid or ineligible request, or initial external manifest verification failed",
-            b'3' => "frozen_mismatch: argv or external inputs differ from committed worker identity",
+            b'2' => {
+                "decode_request: invalid or ineligible request, or initial external manifest verification failed"
+            }
+            b'3' => {
+                "frozen_mismatch: argv or external inputs differ from committed worker identity"
+            }
             b'4' => "rss: worker memory unavailable or at retirement limit",
             b'5' => "owned_environment: unsupported owned compiler environment",
-            b'6' => "prepared_admission: compiler preparation failed or unsupported prepared configuration",
-            b'7' => "external_recapture_error: could not recapture actual inputs immediately before commit",
-            b'8' => "external_recapture_changed: actual inputs differ from request manifest immediately before commit",
+            b'6' => {
+                "prepared_admission: compiler preparation failed or unsupported prepared configuration"
+            }
+            b'7' => {
+                "external_recapture_error: could not recapture actual inputs immediately before commit"
+            }
+            b'8' => {
+                "external_recapture_changed: actual inputs differ from request manifest immediately before commit"
+            }
             b'F' => "legacy refusal (no stage supplied)",
             _ => "unknown precommit response",
         }
@@ -693,6 +738,7 @@ mod linux {
             let mut cmd = ProcessBuilder::new("/owned/bin/rustc");
             cmd.jr_native_compiler(true);
             cmd.env("JUSTRUST_CARGO_RESIDENT_DIR", "/private");
+            cmd.env("CARGO_PRIMARY_PACKAGE", "1");
             for name in RECORDING {
                 cmd.env_remove(name);
             }
@@ -921,6 +967,94 @@ mod linux {
         }
 
         #[test]
+        fn dependencies_never_prepare_resident_sessions() {
+            let mut cmd = test_command();
+            // Without incremental, registry, git, vendor and path dependency
+            // invocations all fall back. Selected packages remain eligible.
+            for source in [
+                "/cargo/registry/src/package/src/lib.rs",
+                "/cargo/git/checkouts/package/src/lib.rs",
+                "/workspace/vendor/package/src/lib.rs",
+                "/workspace/member/src/lib.rs",
+            ] {
+                for emit in ["--emit=dep-info,metadata", "--emit=dep-info,metadata,link"] {
+                    cmd.args_replace(&["--jobs-backend=1", "--jobs-linker=1", emit, source]);
+                    cmd.env("CARGO_PRIMARY_PACKAGE", "1");
+                    assert!(candidate(&cmd), "selected package: {source} {emit}");
+                    cmd.env_remove("CARGO_PRIMARY_PACKAGE");
+                    let env = cmd.get_effective_env();
+                    let args = cmd.get_args().cloned().collect::<Vec<_>>();
+                    assert!(!candidate(&cmd), "dependency: {source} {emit}");
+                    assert!(
+                        execute(&cmd, &mut |_| panic!("unexpected stdout"), &mut |_| {
+                            panic!("unexpected stderr")
+                        })
+                        .is_none()
+                    );
+                    assert_eq!(cmd.get_effective_env(), env);
+                    assert_eq!(cmd.get_args().cloned().collect::<Vec<_>>(), args);
+                }
+            }
+        }
+
+        #[test]
+        fn editable_dependency_keeps_resident_without_primary_marker() {
+            let mut cmd = test_command();
+            cmd.env_remove("CARGO_PRIMARY_PACKAGE");
+            // Cargo emits the split form for editable dependency units, even
+            // when only their dependent binary is selected on the command line.
+            for incremental in [
+                vec!["-C", "incremental=/workspace/target/debug/incremental"],
+                vec!["-Cincremental=/workspace/target/debug/incremental"],
+            ] {
+                cmd.args_replace(&["--crate-name", "editable_dependency", "src/lib.rs"]);
+                cmd.args(&incremental);
+                assert!(candidate(&cmd));
+            }
+            for unrelated in [
+                vec!["-C", "incremental="],
+                vec!["-Cincremental="],
+                vec!["--cfg", "incremental=/not/codegen"],
+                vec!["--out-dir", "/path/incremental=directory"],
+                vec!["-C", "opt-level=1"],
+            ] {
+                cmd.args_replace(&["src/lib.rs"]);
+                cmd.args(&unrelated);
+                assert!(!candidate(&cmd));
+            }
+        }
+
+        #[test]
+        fn inherited_primary_marker_does_not_admit_dependencies() {
+            const CHILD: &str = "JUSTRUST_TEST_RESIDENT_INHERITED_PRIMARY";
+            if std::env::var_os(CHILD).is_some() {
+                let mut cmd = ProcessBuilder::new("/owned/bin/rustc");
+                cmd.jr_native_compiler(true);
+                cmd.env("JUSTRUST_CARGO_RESIDENT_DIR", "/private");
+                cmd.args(&["--jobs-backend=1", "--jobs-linker=1", "main.rs"]);
+                assert_eq!(cmd.get_env("CARGO_PRIMARY_PACKAGE"), Some("1".into()));
+                assert!(!candidate(&cmd));
+                cmd.env("CARGO_PRIMARY_PACKAGE", "0");
+                assert!(!candidate(&cmd));
+                cmd.env("CARGO_PRIMARY_PACKAGE", "1");
+                assert!(candidate(&cmd));
+                return;
+            }
+            assert!(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "compiler::jr_resident::linux::tests::inherited_primary_marker_does_not_admit_dependencies",
+                    ])
+                    .env(CHILD, "1")
+                    .env("CARGO_PRIMARY_PACKAGE", "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        #[test]
         fn arbitrary_compiler_launchers_are_not_probed() {
             let mut cmd = test_command();
             assert!(candidate(&cmd));
@@ -990,14 +1124,17 @@ mod linux {
                 args.push(bad.into());
                 assert!(!args_allowed(&args), "{bad}");
             }
-            assert!(!args_allowed(&base[..1]));
+            // The default serial scheduler does not require explicit backend
+            // and linker flags. Conflicting or duplicate overrides are refused.
+            assert!(args_allowed(&base[..1]));
+            let mut duplicate = base.clone();
+            duplicate.push("--jobs-backend=1".into());
+            assert!(!args_allowed(&duplicate));
         }
         #[test]
         fn wrapper_is_never_unwrapped() {
-            let mut cmd = ProcessBuilder::new("/owned/bin/rustc");
-            cmd.jr_native_compiler(true);
-            cmd.env("JUSTRUST_CARGO_RESIDENT_DIR", "/private");
-            cmd.args(&["--jobs-backend=1", "--jobs-linker=1", "main.rs"]);
+            let cmd = test_command();
+            assert!(candidate(&cmd));
             let cmd = cmd.wrapped(Some("wrapper"));
             assert!(!candidate(&cmd));
         }
