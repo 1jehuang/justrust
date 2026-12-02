@@ -43,6 +43,7 @@ import uuid
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import readme_uv as uv  # noqa: E402
+from suite import upload_result  # noqa: E402
 
 ROOT = uv.scratch_root() / 'holistic'
 STOCK_CARGO = '/usr/bin/cargo'
@@ -597,6 +598,7 @@ def main() -> None:
     print(f"\nCategory geomeans: {s['category_geomean_speedup']}")
     print(f"Telemetry-weighted speedup: {s['telemetry_weighted_speedup']}x  |  Unweighted geomean: {s['unweighted_geomean_speedup']}x")
     print(f"Saved: {out_path}")
+    upload_result(out_path)
 
 
 if __name__ == '__main__':
