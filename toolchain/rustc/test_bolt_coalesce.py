@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Native merge-fdata regressions: python3 toolchain/rustc/test_bolt_coalesce.py."""
+
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("coalescer", ROOT / "bolt-coalesce.py")
+coalescer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(coalescer)
+MERGER = ROOT / "build/bolt/bin/merge-fdata"
+
+
+class Coalescing(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        if not MERGER.is_file():
+            self.fail(f"native merge-fdata required at {MERGER}")
+
+    def profile(self, count, pid=None):
+        if pid is None:
+            child = subprocess.Popen([sys.executable, "-c", "pass"])
+            child.wait()
+            pid = child.pid
+        path = self.directory / f"prof.{pid}.fdata"
+        path.write_text(f"1 foo 0 1 foo 4 0 {count}\n1 bar 0 1 bar 8 2 {count * 3}\n")
+        return path
+
+    def merged(self, inputs):
+        return subprocess.check_output([str(MERGER), *map(str, inputs)])
+
+    def run_helper(self, code, merger=MERGER):
+        return subprocess.run([
+            sys.executable, str(ROOT / "bolt-coalesce.py"),
+            "--profiles", str(self.directory), "--merge-fdata", str(merger),
+            "--", sys.executable, "-c", code,
+        ], capture_output=True, text=True, timeout=15)
+
+    def test_native_associative_counts_and_bounded_batches(self):
+        inputs = [self.profile(count) for count in range(1, 26)]
+        baseline = self.merged(inputs)
+        count = len(inputs)
+        self.assertTrue(coalescer.coalesce(self.directory, MERGER))
+        self.assertEqual(len(coalescer.profiles(self.directory)), count - coalescer.BATCH_SIZE)
+        while coalescer.coalesce(self.directory, MERGER):
+            pass
+        actual = self.merged([self.directory / "accumulated.fdata"])
+        self.assertEqual(sorted(actual.splitlines()), sorted(baseline.splitlines()))
+        self.assertIn(b"1 foo 0 1 foo 4 0 325", actual)
+        self.assertIn(b"1 bar 0 1 bar 8 50 975", actual)
+
+    def test_active_writer_untouched(self):
+        writer = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(lambda: (writer.terminate(), writer.wait()))
+        active = self.profile(99, writer.pid)
+        before = active.read_bytes()
+        self.profile(7)
+        self.assertTrue(coalescer.coalesce(self.directory, MERGER))
+        self.assertEqual(active.read_bytes(), before)
+        self.assertFalse(coalescer.coalesce(self.directory, MERGER))
+        self.assertNotIn(b"99", (self.directory / "accumulated.fdata").read_bytes())
+
+    def test_native_merge_failure_keeps_inputs_and_accumulator(self):
+        self.profile(3)
+        coalescer.coalesce(self.directory, MERGER)
+        accumulator = self.directory / "accumulated.fdata"
+        before = accumulator.read_bytes()
+        broken = self.profile(5)
+        broken.write_text("not a valid BOLT profile\n")
+        with self.assertRaises(subprocess.CalledProcessError):
+            coalescer.coalesce(self.directory, MERGER)
+        self.assertEqual(accumulator.read_bytes(), before)
+        self.assertEqual(broken.read_text(), "not a valid BOLT profile\n")
+        self.assertEqual(list(self.directory.glob(".merge-*")), [])
+
+    def test_atomic_replace_failure_keeps_inputs(self):
+        source = self.profile(9)
+        with mock.patch.object(coalescer.os, "replace", side_effect=OSError("disk error")):
+            with self.assertRaises(OSError):
+                coalescer.coalesce(self.directory, MERGER)
+        self.assertTrue(source.exists())
+        self.assertFalse((self.directory / "accumulated.fdata").exists())
+
+    def test_final_merge_includes_accumulator_and_final_profiles(self):
+        self.profile(3)
+        coalescer.coalesce(self.directory, MERGER)
+        code = ("import os,pathlib; "
+                f"d=pathlib.Path({str(self.directory)!r}); "
+                "(d / ('prof.%s.fdata' % os.getpid())).write_text('1 foo 0 1 foo 4 0 7\\n')")
+        result = self.run_helper(code)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 foo 0 1 foo 4 0 10", (self.directory / "merged.fdata").read_text())
+        self.assertEqual(coalescer.profiles(self.directory), [])
+
+    def test_streaming_coalesces_before_training_exits(self):
+        code = (
+            "import subprocess,sys,time,pathlib; "
+            f"d=pathlib.Path({str(self.directory)!r}); "
+            "writer=\"import os,pathlib; \" + "
+            "f\"d=pathlib.Path({str(d)!r}); \" + "
+            "\"(d / ('prof.%s.fdata' % os.getpid())).write_text('1 foo 0 1 foo 4 0 1\\\\n')\"; "
+            "[subprocess.run([sys.executable,'-c',writer],check=True) for _ in range(20)]; "
+            "time.sleep(2); "
+            "assert (d / 'accumulated.fdata').exists(), 'not coalesced during training'; "
+            "assert len(list(d.glob('prof.*.fdata'))) < 8, 'backlog not drained'"
+        )
+        result = self.run_helper(code)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 foo 0 1 foo 4 0 20", (self.directory / "merged.fdata").read_text())
+
+    def test_training_signal_status(self):
+        result = self.run_helper("import os,signal; os.kill(os.getpid(), signal.SIGTERM)")
+        self.assertEqual(result.returncode, 143, result.stderr)
+
+    def test_training_failure_status_and_diagnostics(self):
+        result = self.run_helper("import sys; print('training error', file=sys.stderr); sys.exit(37)")
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertIn("training error", result.stderr)
+        self.assertFalse((self.directory / "merged.fdata").exists())
+
+    def test_background_merge_failure_propagates_and_stops_training(self):
+        source = self.profile(1)
+        source.write_text("not a valid BOLT profile\n")
+        marker = self.directory / "should-not-finish"
+        result = self.run_helper(
+            f"import time,pathlib; time.sleep(3); pathlib.Path({str(marker)!r}).touch()")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("profile merge failed", result.stderr)
+        self.assertTrue(source.exists())
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.directory / "merged.fdata").exists())
+
+    def test_final_live_writer_fails_without_deleting(self):
+        source = self.profile(7, os.getpid())
+        result = self.run_helper("pass")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("live profile writers", result.stderr)
+        self.assertTrue(source.exists())
+        self.assertFalse((self.directory / "merged.fdata").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

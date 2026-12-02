@@ -49,9 +49,9 @@ echo "bolt: instrumenting $(basename "$driver")" >&2
   -o "$driver"
 
 echo "bolt: training" >&2
-JR_TRAIN_ONLY=1 JR_TRAIN_RUSTC=$out/bin/rustc ./pgo-train.sh
-"$bolt_dir/merge-fdata" "$prof"/prof.*.fdata > "$prof/merged.fdata"
-rm -f "$prof"/prof.*.fdata
+JR_TRAIN_ONLY=1 JR_TRAIN_RUSTC=$out/bin/rustc \
+  python3 "$root/bolt-coalesce.py" --profiles "$prof" \
+  --merge-fdata "$bolt_dir/merge-fdata" -- ./pgo-train.sh
 
 echo "bolt: optimizing" >&2
 "$bolt_dir/llvm-bolt" "$orig" -data "$prof/merged.fdata" -o "$driver" \
