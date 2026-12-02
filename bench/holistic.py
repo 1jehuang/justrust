@@ -219,6 +219,8 @@ def run_cmd(stack: str, cwd: Path, sub: str, args: list[str],
                 s = json.loads(summary_path.read_text())
                 rem = s.get('remote') or {}
                 rec['machine'] = rem.get('machine')
+                rec['toolchain'] = s.get('toolchain')
+                rec['client_version'] = s.get('client_version')
                 rec['host_wall'] = s.get('wall')
                 if rem.get('machine') != 'hosted':
                     rec['errors'].append(f"not hosted: machine={rem.get('machine')}")

@@ -1,3 +1,5 @@
+import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,6 +25,24 @@ class WarmAcceptanceTests(unittest.TestCase):
                             holistic.run_warm('warm-heavy', [('test', 'jcode', 'test', [], True)], ['remote'], 3)
                         self.assertEqual(run.call_count, 1)
                         inject.assert_not_called()
+
+    def test_hosted_sample_preserves_reported_toolchain_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            summary = root / '.justrust' / 'runs' / 'test-run' / 'summary.json'
+            summary.parent.mkdir(parents=True)
+            summary.write_text(json.dumps({
+                'remote': {'machine': 'hosted'}, 'wall': 0.2,
+                'toolchain': 'jr-tested-revision', 'client_version': '0.1.86',
+            }))
+            output = subprocess.CompletedProcess([], 0, 'justrust show test-run', '')
+            with patch.object(Path, 'home', return_value=root), \
+                 patch.object(holistic, 'power_state', return_value={}), \
+                 patch.object(holistic.sp, 'run', return_value=output):
+                sample = holistic.run_cmd('remote', root, 'check', [])
+            self.assertEqual(sample['toolchain'], 'jr-tested-revision')
+            self.assertEqual(sample['client_version'], '0.1.86')
+            self.assertEqual(sample['errors'], [])
 
     def test_saved_result_is_uploaded_to_private_records(self):
         with tempfile.TemporaryDirectory() as tmp:
