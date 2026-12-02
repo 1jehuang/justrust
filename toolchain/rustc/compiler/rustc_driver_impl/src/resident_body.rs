@@ -331,6 +331,9 @@ struct TrackedFile {
     len: u64,
     src: String,
     fns: Vec<EligibleFn>,
+    /// An attempted edit may have replaced retained HIR without validating it.
+    /// Reparse this owner even when the user restores the last-good source.
+    pending_body: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -400,6 +403,7 @@ impl CrateBodyIndex {
                 len,
                 src: (**src).clone(),
                 fns: Vec::new(),
+                pending_body: None,
             });
         }
 
@@ -629,6 +633,7 @@ fn try_fast_recheck_once<'tcx>(
     mut link_state: Option<&mut ParkedLinkState<'_>>,
 ) -> RecheckOutcome {
     tcx.dcx().jr_reset_for_resident_recheck();
+    let classify_cost = rustc_query_impl::provider_stats::phase("resident_body::classify");
 
     // 1. Stat all tracked local source files and classify edits.
     let mut edits: Vec<PendingFileEdit> = Vec::new();
@@ -636,7 +641,7 @@ fn try_fast_recheck_once<'tcx>(
         let Some((mtime, len)) = file_mtime_len(&file.path) else {
             return RecheckOutcome::Fallback { reason: "source-file-deleted" };
         };
-        if mtime == file.mtime && len == file.len {
+        if mtime == file.mtime && len == file.len && file.pending_body.is_none() {
             continue;
         }
         let Ok(new_src) = fs::read_to_string(&file.path) else {
@@ -651,13 +656,19 @@ fn try_fast_recheck_once<'tcx>(
                 diff_lo: 0,
                 old_diff_hi: 0,
                 delta: 0,
-                fn_edit: None,
+                fn_edit: file.pending_body.map(|fn_idx| {
+                    let f = &file.fns[fn_idx];
+                    (fn_idx, f.item_hi, f.body_hi, 0)
+                }),
             });
             continue;
         }
         let (diff_lo, old_diff_hi, _new_diff_hi) = minimal_diff_range(&file.src, &new_src);
         let delta = new_src.len() as isize - file.src.len() as isize;
         if tokens_semantically_equal(&file.src, &new_src) {
+            if file.pending_body.is_some() {
+                return RecheckOutcome::Fallback { reason: "recovery-with-trivia-edit" };
+            }
             edits.push(PendingFileEdit {
                 file_idx,
                 mtime,
@@ -679,6 +690,9 @@ fn try_fast_recheck_once<'tcx>(
             return RecheckOutcome::Fallback { reason: "non-body-edit" };
         };
 
+        if file.pending_body.is_some_and(|pending| pending != fn_idx) {
+            return RecheckOutcome::Fallback { reason: "recovery-owner-changed" };
+        }
         let new_item_hi = (f.item_hi as isize + delta) as usize;
         let new_body_hi = (f.body_hi as isize + delta) as usize;
         if new_item_hi > new_src.len()
@@ -720,11 +734,14 @@ fn try_fast_recheck_once<'tcx>(
         return RecheckOutcome::Done { status: 0, reason };
     }
 
+    drop(classify_cost);
+    let check_cost = rustc_query_impl::provider_stats::phase("resident_body::check");
     // 3. Re-parse, re-resolve, re-lower, and re-check each edited function body.
     for edit in &edits {
         let Some((fn_idx, _new_item_hi, new_body_hi, _delta)) = edit.fn_edit else {
             continue;
         };
+        index.files[edit.file_idx].pending_body = Some(fn_idx);
         let file = &index.files[edit.file_idx];
         let f = &file.fns[fn_idx];
         let fn_slice = &edit.new_src[f.item_lo..new_body_hi];
@@ -857,6 +874,7 @@ fn try_fast_recheck_once<'tcx>(
         }
     }
 
+    drop(check_cost);
     // 4. Refresh link-time reachability and re-codegen every affected CGU.
     // New closure DefIds can change generic instantiations in other CGUs too.
     // Keep suppression active through codegen and linking: the initial compile
@@ -864,6 +882,7 @@ fn try_fast_recheck_once<'tcx>(
     let mut relinked = false;
     let relink_result = rustc_middle::dep_graph::jr_with_dep_graph_suppressed(|| {
         if let Some(ref mut ls) = link_state {
+            let graph_cost = rustc_query_impl::provider_stats::phase("resident_body::mono_graph");
             let edited: Vec<_> = edits
                 .iter()
                 .filter_map(|edit| {
@@ -907,7 +926,10 @@ fn try_fast_recheck_once<'tcx>(
                     dirty_cgus.push(fresh.name());
                 }
             }
+            drop(graph_cost);
             for cgu_name in dirty_cgus {
+                let _codegen_cost =
+                    rustc_query_impl::provider_stats::phase("resident_body::codegen_unit");
                 let Some(compiled) = ls.codegen_backend.jr_recompile_single_cgu(tcx, cgu_name)
                 else {
                     return Some(RecheckOutcome::Fallback { reason: "cgu-recompile-unsupported" });
@@ -916,7 +938,9 @@ fn try_fast_recheck_once<'tcx>(
                     return Some(RecheckOutcome::Fallback { reason: "cgu-not-found-in-modules" });
                 }
             }
+            let link_cost = rustc_query_impl::provider_stats::phase("resident_body::link");
             ls.joined.jr_relink(tcx.sess, ls.codegen_backend);
+            drop(link_cost);
             if tcx.dcx().has_errors().is_some() {
                 tcx.dcx().print_error_count();
                 return Some(RecheckOutcome::Done { status: 1, reason: "body-relink-error" });
@@ -947,6 +971,7 @@ fn try_fast_recheck_once<'tcx>(
         file.mtime = edit.mtime;
         file.len = edit.len;
         file.src = edit.new_src;
+        file.pending_body = None;
     }
     for path in &index.rmeta_paths {
         touch_file_now(path);
