@@ -821,6 +821,21 @@ pub(crate) struct LocalKey {
     pub(crate) portable: bool,
 }
 
+/// `openssl-src` embeds `env!("CARGO_MANIFEST_DIR")` as the directory
+/// containing the OpenSSL sources it copies at runtime. rustc path remapping
+/// does not rewrite that string. Neither its rlib nor a build script linking
+/// it is portable across Cargo homes. Refuse these units before lookup, not
+/// just on store, since published and local caches already contain them.
+/// Keep the openssl-sys library cacheable: it links the built native archive
+/// (whose content participates in the key), not openssl-src's source loader.
+fn nonportable_openssl_unit(crate_name: &str, env: &[(String, String)]) -> bool {
+    env.iter().any(|(k, v)| {
+        k == "CARGO_PKG_NAME"
+            && (v == "openssl-src"
+                || (v == "openssl-sys" && crate_name.starts_with("build_script_")))
+    })
+}
+
 pub(crate) fn plan_with(
     real: &Path,
     args: &[OsString],
@@ -832,6 +847,9 @@ pub(crate) fn plan_with(
         .map(|a| a.to_str().map(str::to_owned))
         .collect::<Option<_>>()?;
     let s = shape_with(&args, local.is_some())?;
+    if nonportable_openssl_unit(&s.crate_name, env) {
+        return None;
+    }
     let cwd = match local.as_ref().and_then(|l| l.cwd.clone()) {
         Some(c) => c,
         None => std::env::current_dir().ok()?,
@@ -2152,6 +2170,71 @@ pub(crate) fn reflink_or_copy(src: &Path, dst: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonportable_openssl_cache_rejection_is_narrow() {
+        let env = |pkg: &str| vec![("CARGO_PKG_NAME".into(), pkg.into())];
+        assert!(nonportable_openssl_unit("openssl_src", &env("openssl-src")));
+        for script in ["build_script_build", "build_script_main"] {
+            assert!(nonportable_openssl_unit(script, &env("openssl-sys")));
+            assert!(!nonportable_openssl_unit(script, &env("libz-sys")));
+            assert!(!nonportable_openssl_unit(script, &env("openssl")));
+        }
+        assert!(!nonportable_openssl_unit(
+            "openssl_sys",
+            &env("openssl-sys")
+        ));
+        assert!(!nonportable_openssl_unit("openssl", &env("openssl")));
+        assert!(!nonportable_openssl_unit(
+            "openssl_src",
+            &env("openssl-src-helper")
+        ));
+        assert!(!nonportable_openssl_unit("build_script_main", &[]));
+    }
+
+    #[test]
+    fn nonportable_openssl_units_never_get_a_cache_plan() {
+        for (package, name, kind, out) in [
+            ("openssl-src", "openssl_src", "lib", "/t/debug/deps"),
+            (
+                "openssl-sys",
+                "build_script_build",
+                "bin",
+                "/t/debug/build/openssl-sys-abc",
+            ),
+            (
+                "openssl-sys",
+                "build_script_main",
+                "bin",
+                "/t/debug/build/openssl-sys/0123456789abcdef/out",
+            ),
+        ] {
+            let args = s(&[
+                "--crate-name",
+                name,
+                "src/lib.rs",
+                "--crate-type",
+                kind,
+                "--emit=dep-info,link",
+                "-Cextra-filename=-abc",
+                "--out-dir",
+                out,
+            ]);
+            assert!(
+                shape(&args).is_some(),
+                "{package} {name} must otherwise be cacheable"
+            );
+            let args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+            let env = vec![("CARGO_PKG_NAME".into(), package.into())];
+            // A control package obtains a plan from the same arguments and
+            // compiler. This proves refusal is our portability gate, not an
+            // unrelated compiler, linker, or argument validation failure.
+            let compiler = Path::new("rustc");
+            let control = vec![("CARGO_PKG_NAME".into(), "portable-control".into())];
+            assert!(plan(compiler, &args, &control).is_some());
+            assert!(plan(compiler, &args, &env).is_none());
+        }
+    }
 
     #[test]
     fn rustc_version_is_remembered_per_compiler_identity() {
