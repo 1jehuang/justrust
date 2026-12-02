@@ -196,6 +196,7 @@ def run_cmd(stack: str, cwd: Path, sub: str, args: list[str],
     t0 = time.monotonic()
     p = sp.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
     wall = time.monotonic() - t0
+    pw_after = power_state()
     out = p.stdout + '\n' + p.stderr
     # Extract the actual run_id recorded by justrust (`justrust show <id>`)
     actual_run_id = run_id
@@ -215,6 +216,7 @@ def run_cmd(stack: str, cwd: Path, sub: str, args: list[str],
         'exit': p.returncode,
         'run_id': actual_run_id if stack == 'remote' else None,
         'power': pw,
+        'power_after': pw_after,
         'passed': passed,
         'errors': [],
     }
@@ -399,6 +401,7 @@ def run_swarm4(stacks: list[str], rounds: int) -> list[dict]:
                         rec['agent'] = aname
                         sub_recs.append(strip_private(rec))
                 makespan = round(time.monotonic() - t0, 3)
+                pw_after = power_state()
             finally:
                 for path, orig in restores:
                     path.write_text(orig)
@@ -413,6 +416,7 @@ def run_swarm4(stacks: list[str], rounds: int) -> list[dict]:
                 'mean_agent_wall': mean_wait,
                 'agents': sub_recs,
                 'power': pw,
+                'power_after': pw_after,
                 'exit': 0 if not errs else 1,
                 'errors': errs,
             }
@@ -463,11 +467,47 @@ def run_warm(category: str, cases: list[tuple], stacks: list[str], rounds: int, 
     return samples
 
 
+def paired_rejections(samples: list[dict]) -> dict[int, list[str]]:
+    """Fail closed for comparisons, without suppressing single-stack diagnostics."""
+    groups: dict[tuple, list[tuple[int, dict]]] = {}
+    paired = {s['stack'] for s in samples} >= {'stock', 'remote'}
+    if not paired:
+        return {}
+    for i, sample in enumerate(samples):
+        key = (sample['category'], sample['scenario'], sample.get('round'))
+        groups.setdefault(key, []).append((i, sample))
+    rejected = {}
+    for (category, _scenario, _round), members in groups.items():
+        reasons = []
+        if sorted(s['stack'] for _, s in members) != ['remote', 'stock']:
+            reasons.append('pair requires exactly one stock and one remote sample')
+        for _, sample in members:
+            if sample.get('errors') or sample.get('exit', 0) != 0:
+                reasons.append('pair contains a failed sample')
+            # Swarm sub-runs must also stay on AC/performance throughout.
+            for run in [sample, *sample.get('agents', [])]:
+                for field in ('power', 'power_after'):
+                    power = run.get(field) or {}
+                    if power.get('ac') is not True or power.get('epp') != 'performance':
+                        reasons.append(f"{sample['stack']} {field} is not AC/performance")
+        if category in ('warm-heavy', 'warm-tiny', 'agent-paced'):
+            counts = [s.get('passed') for _, s in members]
+            if any(type(count) is not int or count < 0 for count in counts):
+                reasons.append('paired warm test counts missing or invalid')
+            elif len(set(counts)) != 1:
+                reasons.append('paired warm test counts differ')
+        if reasons:
+            for i, _ in members:
+                rejected[i] = list(dict.fromkeys(reasons))
+    return rejected
+
+
 def summarize(samples: list[dict]) -> dict:
     by_scen: dict[str, dict[str, list[float]]] = {}
     scen_cat: dict[str, str] = {}
-    for s in samples:
-        if s.get('errors') or s.get('exit', 0) != 0:
+    rejected = paired_rejections(samples)
+    for i, s in enumerate(samples):
+        if i in rejected or s.get('errors') or s.get('exit', 0) != 0:
             continue
         sc = s['scenario']
         scen_cat[sc] = s['category']
@@ -504,6 +544,7 @@ def summarize(samples: list[dict]) -> dict:
     all_vals = [r['speedup'] for r in rows.values() if r['speedup']]
     unweighted_gm = round(math.exp(sum(math.log(v) for v in all_vals) / len(all_vals)), 2) if all_vals else None
     return {
+        'rejected_samples': [{'index': i, 'reasons': reasons} for i, reasons in rejected.items()],
         'rows': rows,
         'category_geomean_speedup': cat_means,
         'telemetry_weighted_speedup': weighted_gm,
@@ -601,6 +642,8 @@ def main() -> None:
 
     s = doc['summary']
     print('\n================ HOLISTIC SUMMARY ================')
+    for rejection in s['rejected_samples']:
+        print(f"REJECTED sample {rejection['index']}: {'; '.join(rejection['reasons'])}")
     print(f"{'Category':12s} {'Scenario':18s} {'Stock':>8s} {'Hosted':>8s} {'Speedup':>8s}")
     for sc, r in s['rows'].items():
         st = f"{r['stock_median_s']:.2f}s" if r['stock_median_s'] is not None else '-'

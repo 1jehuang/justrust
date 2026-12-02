@@ -77,6 +77,96 @@ class WarmAcceptanceTests(unittest.TestCase):
                   'wall': 0.1, 'exit': 1, 'errors': []}
         self.assertEqual(holistic.summarize([sample])['rows'], {})
 
+    def pair(self, category='warm-heavy'):
+        return [dict(scenario='test', category=category, stack=stack, round=0,
+                     wall=wall, exit=0, errors=[], passed=3,
+                     power={'ac': True, 'epp': 'performance'},
+                     power_after={'ac': True, 'epp': 'performance'})
+                for stack, wall in [('stock', 2), ('remote', 1)]]
+
+    def test_valid_pair_is_accepted(self):
+        summary = holistic.summarize(self.pair())
+        self.assertEqual(summary['rows']['test']['speedup'], 2)
+        self.assertEqual(summary['rejected_samples'], [])
+
+    def test_warm_test_count_mismatch_rejects_both_sides(self):
+        for category in ('warm-heavy', 'warm-tiny', 'agent-paced'):
+            with self.subTest(category=category):
+                samples = self.pair(category)
+                samples[1]['passed'] = 4
+                summary = holistic.summarize(samples)
+                self.assertEqual(summary['rows'], {})
+                self.assertEqual(len(summary['rejected_samples']), 2)
+
+    def test_pair_requires_power_before_and_after_for_both_stacks(self):
+        for category in ('warm-heavy', 'cold-clone', 'worktree', 'swarm-4'):
+            for side in (0, 1):
+                for field in ('power', 'power_after'):
+                    for state in (None, {}, {'ac': False, 'epp': 'performance'},
+                                  {'ac': True, 'epp': 'balance_power'}):
+                        with self.subTest(category=category, side=side, field=field, state=state):
+                            samples = self.pair(category)
+                            samples[side][field] = state
+                            self.assertEqual(holistic.summarize(samples)['rows'], {})
+
+    def test_missing_test_counts_fail_closed_but_check_zero_is_valid(self):
+        samples = self.pair()
+        for sample in samples:
+            del sample['passed']
+        self.assertEqual(holistic.summarize(samples)['rows'], {})
+        for sample in samples:
+            sample['passed'] = 0
+        self.assertEqual(holistic.summarize(samples)['rows']['test']['speedup'], 2)
+
+    def test_hosted_only_battery_diagnostic_is_allowed(self):
+        sample = self.pair()[1]
+        sample['power'] = sample['power_after'] = {'ac': False, 'epp': 'power'}
+        summary = holistic.summarize([sample])
+        self.assertEqual(summary['rows']['test']['hosted_median_s'], 1)
+        self.assertIsNone(summary['rows']['test']['speedup'])
+
+    def test_failed_or_unmatched_pair_cannot_bias_medians(self):
+        for change in ({'round': 1}, {'exit': 1}, {'errors': ['bad marker']}):
+            with self.subTest(change=change):
+                samples = self.pair()
+                samples[1].update(change)
+                self.assertEqual(holistic.summarize(samples)['rows'], {})
+
+    def test_invalid_pair_does_not_discard_other_valid_round(self):
+        samples = self.pair() + self.pair()
+        for sample in samples[2:]:
+            sample['round'] = 1
+        samples[0]['passed'] = 10
+        summary = holistic.summarize(samples)
+        self.assertEqual(summary['rows']['test']['n_stock'], 1)
+        self.assertEqual(summary['rows']['test']['n_hosted'], 1)
+
+    def test_swarm_agent_power_transition_rejects_pair(self):
+        samples = self.pair('swarm-4')
+        samples[1]['agents'] = [{'power': {'ac': True, 'epp': 'performance'},
+                                 'power_after': {'ac': False, 'epp': 'performance'}}]
+        self.assertEqual(holistic.summarize(samples)['rows'], {})
+
+    def test_command_records_power_immediately_after_execution(self):
+        before = {'ac': True, 'epp': 'performance'}
+        after = {'ac': False, 'epp': 'power'}
+        events = []
+
+        def power():
+            events.append('power')
+            return before if len(events) == 1 else after
+
+        def run(*args, **kwargs):
+            events.append('run')
+            return subprocess.CompletedProcess([], 0, '', '')
+
+        with patch.object(holistic, 'power_state', side_effect=power), \
+             patch.object(holistic.sp, 'run', side_effect=run):
+            sample = holistic.run_cmd('stock', Path('.'), 'check', [])
+        self.assertEqual(events, ['power', 'run', 'power'])
+        self.assertEqual(sample['power'], before)
+        self.assertEqual(sample['power_after'], after)
+
 
 if __name__ == '__main__':
     unittest.main()
