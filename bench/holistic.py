@@ -14,6 +14,12 @@ runs (~386h total wait in ~/.justrust/index.jsonl) and production D1 telemetry:
                   check, full jcode-tui test suite).
   5. warm-tiny    Warm sub-second incremental edits (ripgrep ignore, uv-resolver).
 
+Warm and agent-paced edit timings measure resident steady state: both stacks first
+compile a real unique body-marker edit and verify compiler output and test success.
+That untimed prime establishes incremental artifacts and the hosted resident worker,
+not merely an artifact-fresh Cargo invocation. Initial compilation is still covered
+by cold-clone and fresh-target worktree scenarios, not included in warm timings.
+
 Every hosted sample verifies `where == hosted` (never local fallback).
 Every edit sample verifies rustc compiled the exact unique marker for that round.
 Every release sample verifies the binary exists locally and runs `--version`.
@@ -426,6 +432,7 @@ def run_swarm4(stacks: list[str], rounds: int) -> list[dict]:
 
 
 def run_warm(category: str, cases: list[tuple], stacks: list[str], rounds: int, think_gap_s: float = 0.0) -> list[dict]:
+    """Measure resident steady-state edits, not initial resident compilation."""
     samples = []
     for name, repo, sub, args, need_tests in cases:
         checkouts: dict[str, Path] = {}
@@ -436,13 +443,19 @@ def run_warm(category: str, cases: list[tuple], stacks: list[str], rounds: int, 
             checkouts[st] = co
             clear_interrupted_markers(co, repo)
             print(f'  [{category}] warming {st:6s} {name} ...', flush=True)
-            w = run_cmd(st, co, sub, args)
-            if w['exit'] != 0 or w['errors'] or (need_tests and w['passed'] == 0):
-                raise RuntimeError(
-                    f'{category}/{name}/{st}: warmup failed '
-                    f'(exit={w["exit"]}, passed={w["passed"]}, errors={w["errors"]}). '
-                    'No warm samples may be measured until warmup succeeds.'
-                )
+            marker = f'holistic_w_{uuid.uuid4().hex[:8]}'
+            path, orig = inject_marker(co, repo, marker)
+            try:
+                w = run_cmd(st, co, sub, args)
+                verify_marker(w, marker)
+                if w['exit'] != 0 or w['errors'] or (need_tests and w['passed'] == 0):
+                    raise RuntimeError(
+                        f'{category}/{name}/{st}: warmup failed '
+                        f'(exit={w["exit"]}, passed={w["passed"]}, errors={w["errors"]}). '
+                        'No warm samples may be measured until warmup succeeds.'
+                    )
+            finally:
+                path.write_text(orig)
         for r in range(rounds):
             order = stacks if r % 2 == 0 else list(reversed(stacks))
             for st in order:
@@ -459,7 +472,8 @@ def run_warm(category: str, cases: list[tuple], stacks: list[str], rounds: int, 
                         rec['errors'].append('0 tests passed')
                 finally:
                     path.write_text(orig)
-                rec.update({'category': category, 'scenario': name, 'round': r})
+                rec.update({'category': category, 'scenario': name, 'round': r,
+                            'measurement': 'resident-steady-state'})
                 if think_gap_s > 0:
                     rec['think_gap_s'] = think_gap_s
                 print(f"{rec['wall']:6.2f}s" + (f"  ERR={rec['errors']}" if rec['errors'] else ''))

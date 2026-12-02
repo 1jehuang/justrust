@@ -9,23 +9,71 @@ import holistic
 
 
 class WarmAcceptanceTests(unittest.TestCase):
-    def test_failed_warmup_never_starts_measurement(self):
-        for exit_code, errors, passed in [(1, [], 1), (0, ['missing summary'], 1), (0, [], 0)]:
+    def warm_checkout(self, root, stack='remote'):
+        checkout = root / 'warm-heavy' / f'{stack}-test'
+        checkout.mkdir(parents=True)
+        (checkout / 'Cargo.toml').write_text('')
+        path = checkout / holistic.REPOS['jcode']['edit_file']
+        path.parent.mkdir(parents=True)
+        original = holistic.REPOS['jcode']['edit_anchor'] + '    vec![]\n}\n'
+        path.write_text(original)
+        return path, original
+
+    def test_failed_warmup_never_starts_measurement_and_restores(self):
+        failures = [(1, [], 1), (0, ['missing summary'], 1), (0, [], 0),
+                    (0, [], 1)]  # Last case has no compiler marker.
+        for exit_code, errors, passed in failures:
             with self.subTest(exit=exit_code, errors=errors, passed=passed):
                 with tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
-                    checkout = root / 'warm-heavy' / 'remote-test'
-                    checkout.mkdir(parents=True)
-                    (checkout / 'Cargo.toml').write_text('')
-                    warmup = {'exit': exit_code, 'errors': errors, 'passed': passed}
+                    path, original = self.warm_checkout(root)
+                    warmup = {'stack': 'stock', 'exit': exit_code,
+                              'errors': list(errors), 'passed': passed, '_out': ''}
                     with patch.object(holistic, 'ROOT', root), \
-                         patch.object(holistic, 'run_cmd', return_value=warmup) as run, \
-                         patch.object(holistic, 'clear_interrupted_markers'), \
-                         patch.object(holistic, 'inject_marker') as inject:
+                         patch.object(holistic, 'run_cmd', return_value=warmup) as run:
                         with self.assertRaisesRegex(RuntimeError, 'warmup failed'):
                             holistic.run_warm('warm-heavy', [('test', 'jcode', 'test', [], True)], ['remote'], 3)
                         self.assertEqual(run.call_count, 1)
-                        inject.assert_not_called()
+                        self.assertEqual(path.read_text(), original)
+
+    def test_prime_exception_restores_backup(self):
+        for failure_point in ('run_cmd', 'verify_marker'):
+            with self.subTest(failure_point=failure_point), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path, original = self.warm_checkout(root)
+                with patch.object(holistic, 'ROOT', root), \
+                     patch.object(holistic, 'run_cmd', return_value={}), \
+                     patch.object(holistic, failure_point, side_effect=RuntimeError('prime error')):
+                    with self.assertRaisesRegex(RuntimeError, 'prime error'):
+                        holistic.run_warm('warm-heavy', [('test', 'jcode', 'test', [], True)], ['remote'], 1)
+                self.assertEqual(path.read_text(), original)
+
+    def test_both_stacks_prime_unique_dirty_edits_before_measurements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backups = dict(self.warm_checkout(root, st) for st in ('stock', 'remote'))
+            events = []
+            markers = []
+
+            def run(stack, checkout, sub, args):
+                text = (checkout / holistic.REPOS['jcode']['edit_file']).read_text()
+                marker = text.split('let ')[1].split(' =')[0]
+                self.assertEqual(text.count('let holistic_w_'), 1)
+                markers.append(marker)
+                events.append(stack)
+                return dict(stack=stack, exit=0, errors=[], passed=3,
+                            _out=marker, wall=1)
+
+            with patch.object(holistic, 'ROOT', root), \
+                 patch.object(holistic, 'run_cmd', side_effect=run):
+                samples = holistic.run_warm('warm-heavy', [('test', 'jcode', 'test', [], True)],
+                                             ['stock', 'remote'], 1)
+            self.assertEqual(events, ['stock', 'remote', 'stock', 'remote'])
+            self.assertEqual(len(set(markers)), 4)
+            self.assertEqual(len(samples), 2)
+            self.assertTrue(all(s['measurement'] == 'resident-steady-state' for s in samples))
+            for path, original in backups.items():
+                self.assertEqual(path.read_text(), original)
 
     def test_interrupted_markers_are_removed_without_other_source_edits(self):
         with tempfile.TemporaryDirectory() as tmp:
