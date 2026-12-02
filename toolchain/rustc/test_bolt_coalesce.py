@@ -42,7 +42,8 @@ class Coalescing(unittest.TestCase):
             sys.executable, str(ROOT / "bolt-coalesce.py"),
             "--profiles", str(self.directory), "--merge-fdata", str(merger),
             "--", sys.executable, "-c", code,
-        ], capture_output=True, text=True, timeout=15)
+        ], capture_output=True, text=True, timeout=30,
+            env=dict(os.environ, JR_TRAIN_RUSTC=sys.executable))
 
     def test_native_associative_counts_and_bounded_batches(self):
         inputs = [self.profile(count) for count in range(1, 26)]
@@ -148,12 +149,13 @@ class Coalescing(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("1 foo 0 1 foo 4 0 20", (self.directory / "merged.fdata").read_text())
 
-    def test_burst_admission_bounds_backlog_until_slow_merge_commits(self):
+    def test_direct_rustc_probe_burst_bounds_backlog_until_slow_merge_commits(self):
         slow = self.directory / "slow merger"
         slow.write_text("#!/bin/sh\nsleep 0.08\nexec " + str(MERGER) + ' "$@"\n')
         slow.chmod(0o700)
-        # Twenty-four callers are queued simultaneously. Each real compiler
-        # asserts that no previous writer's profile remains before it starts.
+        # Twenty-four direct $RUSTC probes are queued simultaneously, bypassing
+        # Cargo wrappers exactly as autocfg/rustc_version build scripts do. Each
+        # compiler asserts that no previous writer's profile remains at startup.
         compiler = (
             "import os,pathlib; "
             f"d=pathlib.Path({str(self.directory)!r}); "
@@ -162,16 +164,50 @@ class Coalescing(unittest.TestCase):
         )
         code = (
             "import os,subprocess,sys; "
-            f"cmd=[os.environ['RUSTC_WRAPPER'],sys.executable,'-c',{compiler!r}]; "
+            "assert os.environ['RUSTC'] == os.environ['JR_TRAIN_RUSTC']; "
+            "assert os.environ['JUSTRUST_CARGO_RESIDENT'] == '0'; "
+            "assert 'JUSTRUST_CARGO_RESIDENT_DIR' not in os.environ; "
+            f"cmd=[os.environ['RUSTC'],'-c',{compiler!r}]; "
             "children=[subprocess.Popen(cmd) for _ in range(24)]; "
             "statuses=[child.wait() for child in children]; "
             "assert statuses == [0]*24, statuses"
         )
-        result = self.run_helper(code, merger=slow)
+        with mock.patch.dict(os.environ, {"JUSTRUST_CARGO_RESIDENT": "1",
+                                          "JUSTRUST_CARGO_RESIDENT_DIR": "/must-not-reuse"}):
+            result = self.run_helper(code, merger=slow)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("1 foo 0 1 foo 4 0 24", (self.directory / "merged.fdata").read_text())
         self.assertEqual(coalescer.profiles(self.directory), [])
         self.assertEqual(list(self.directory.glob(".admission-*")), [])
+
+    def test_direct_rustc_preserves_arguments_output_status_and_jobserver(self):
+        compiler = (
+            "import os,pathlib,sys; "
+            "assert sys.argv[1] == 'argument with spaces'; "
+            "os.fstat(int(sys.argv[2])); "
+            f"d=pathlib.Path({str(self.directory)!r}); "
+            "(d / ('prof.%s.fdata' % os.getpid())).write_text('1 foo 0 1 foo 4 0 9\\n'); "
+            "print('compiler stdout'); print('compiler stderr',file=sys.stderr); sys.exit(37)"
+        )
+        code = f"""
+import os, subprocess
+# pgo-train.sh resets RUSTC from JR_TRAIN_RUSTC, so exercise that boundary too.
+os.environ['RUSTC'] = os.environ['JR_TRAIN_RUSTC']
+read_fd, write_fd = os.pipe()
+try:
+    result = subprocess.run([os.environ['RUSTC'], '-c', {compiler!r},
+                             'argument with spaces', str(read_fd)],
+                            pass_fds=(read_fd,), capture_output=True, text=True)
+    assert result.returncode == 37, result
+    assert result.stdout == 'compiler stdout\\n', result.stdout
+    assert result.stderr == 'compiler stderr\\n', result.stderr
+finally:
+    os.close(read_fd)
+    os.close(write_fd)
+"""
+        result = self.run_helper(code)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 foo 0 1 foo 4 0 9", (self.directory / "merged.fdata").read_text())
 
     def test_admission_preserves_cargo_jobserver_descriptors(self):
         read_fd, write_fd = os.pipe()

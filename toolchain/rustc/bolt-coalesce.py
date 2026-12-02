@@ -3,9 +3,10 @@
 
 Only ESRCH proves a PID completed. Live PIDs (including reused PIDs), zombies,
 and permission errors are left alone. One supervisor owns the accumulator.
-A training-only rustc admission gate holds one slot until its completed profile
-is committed. Storage is bounded by one writer/profile plus the accumulator and
-its atomic replacement, not a poll interval or the length of training.
+A training-only rustc proxy holds one admission slot until its completed profile
+is committed. Cargo units and direct $RUSTC probes share that slot. Their backlog
+is one admitted invocation plus the accumulator and its atomic replacement. This
+is not a bound on arbitrary instrumented children forked internally by rustc.
 """
 
 import argparse
@@ -144,18 +145,27 @@ def writer(directory, lock, command):
 
 
 def train(directory, merger, command):
-    # A private wrapper is scoped to this training process tree. Arbitrary
-    # inherited wrappers may fork instead of exec, invalidating PID ownership.
+    # Put admission at RUSTC, not RUSTC_WRAPPER: build scripts invoke $RUSTC
+    # directly for autocfg/rustc_version probes. pgo-train.sh selects its compiler
+    # from JR_TRAIN_RUSTC, then exports RUSTC, so replace both with the same proxy.
+    # Arbitrary inherited wrappers may fork instead of exec, invalidating PID
+    # ownership, or retain compilers instead of allowing their profiles to flush.
     for name in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
         if os.environ.get(name):
             raise RuntimeError(f"BOLT admission requires no inherited {name}")
+    compiler = os.environ.get("JR_TRAIN_RUSTC") or os.environ.get("RUSTC") or "rustc"
     with tempfile.TemporaryDirectory(prefix=".admission-", dir=directory) as gate:
-        wrapper = Path(gate) / "rustc-wrapper"
+        proxy = Path(gate) / "rustc"
         launch = [sys.executable, str(Path(__file__).resolve()), "--writer",
-                  str(directory.resolve()), str(Path(gate) / "slot"), "--"]
-        wrapper.write_text("#!/bin/sh\nexec " + shlex.join(launch) + ' "$@"\n')
-        wrapper.chmod(0o700)
-        environment = dict(os.environ, RUSTC_WRAPPER=str(wrapper.resolve()))
+                  str(directory.resolve()), str(Path(gate) / "slot"), "--", compiler]
+        proxy.write_text("#!/bin/sh\nexec " + shlex.join(launch) + ' "$@"\n')
+        proxy.chmod(0o700)
+        environment = dict(os.environ, RUSTC=str(proxy.resolve()),
+                           JR_TRAIN_RUSTC=str(proxy.resolve()), JUSTRUST_CARGO_RESIDENT="0")
+        # An explicit resident directory overrides the native Cargo kill switch.
+        # Training needs every compiler to exit and emit its profile, never to
+        # reuse an external daemon or its cached response.
+        environment.pop("JUSTRUST_CARGO_RESIDENT_DIR", None)
         return supervise(directory, merger, command, environment)
 
 
