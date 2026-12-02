@@ -18,7 +18,7 @@ import unittest
 
 
 class Worker:
-    def __init__(self, compiler, directory, emit, codegen_units=1):
+    def __init__(self, compiler, directory, emit, codegen_units=1, query_cost=False):
         self.directory = Path(directory)
         self.socket_path = self.directory / 'worker.sock'
         self.listener = socket.socket(socket.AF_UNIX)
@@ -28,6 +28,8 @@ class Worker:
                if not k.startswith(('JUSTRUST_', 'CARGO_', 'RUST'))
                and k not in ('MAKEFLAGS', 'MFLAGS')}
         env['JUSTRUST_RUSTC_RESIDENT_CARGO_FD'] = str(self.listener.fileno())
+        if query_cost:
+            env['JUSTRUST_CARGO_RESIDENT_QUERY_COST'] = '1'
         self.process = subprocess.Popen(
             [compiler, '--jr-resident-cargo'], cwd=directory, env=env,
             pass_fds=(self.listener.fileno(),), start_new_session=True,
@@ -95,9 +97,10 @@ class Worker:
                     raise AssertionError('resident compiler kept output pipe open')
         return result, b''.join(outputs).decode(errors='replace')
 
-    def run_binary(self, expected):
+    def run_binary(self, expected, secondary='--other-initial'):
         return subprocess.run([str(self.directory / 'probe'), '--nocapture'],
-                              env={**os.environ, 'JR_EXPECT': expected},
+                              env={**os.environ, 'JR_EXPECT': expected,
+                                   'JR_SECONDARY_EXPECT': secondary},
                               capture_output=True, text=True, timeout=30)
 
 
@@ -160,12 +163,31 @@ class NativeBodyTests(unittest.TestCase):
     def test_link_multiple_cgus_semantic_edit_and_restart(self):
         self.exercise_semantic_edit_and_restart(16)
 
-    def exercise_semantic_edit_and_restart(self, codegen_units):
+    def test_link_query_cost_recovery_and_restart(self):
+        self.exercise_semantic_edit_and_restart(1, query_cost=True)
+
+    def assert_resident_phases(self, result):
+        cost = result.get('query_cost')
+        self.assertIsInstance(cost, dict, result)
+        self.assertIs(cost.get('enabled'), True, cost)
+        phases = {row['name']: row for row in cost.get('phases', [])}
+        for suffix in ('classify', 'check', 'mono_graph', 'codegen_unit', 'link'):
+            name = 'resident_body::' + suffix
+            self.assertIn(name, phases, cost)
+            self.assertGreater(phases[name]['count'], 0, phases[name])
+            self.assertGreater(phases[name]['nanos'], 0, phases[name])
+
+    def exercise_semantic_edit_and_restart(self, codegen_units, query_cost=False):
         compiler = str(Path(os.environ['JR_TEST_RESIDENT_RUSTC']).resolve(strict=True))
         with tempfile.TemporaryDirectory(prefix='jr-body-') as directory:
-            worker = Worker(compiler, directory, 'link', codegen_units)
+            worker = Worker(compiler, directory, 'link', codegen_units, query_cost=query_cost)
             self.addCleanup(worker.close)
-            initial_source = source('--initial', True)
+            initial_source = source('--initial', True).replace(
+                'assert!(reexec_args_for(false).is_empty());',
+                'assert!(reexec_args_for(false).is_empty());\n'
+                'assert_eq!(independent_result(), std::env::var("JR_SECONDARY_EXPECT").unwrap());')
+            initial_source += ('\nfn independent_result() -> &\'static str '
+                               '{ "--other-initial" }\n')
             Path(directory, 'probe.rs').write_text(initial_source)
             # Seed a finalized cache before parking. Terminating a parked
             # compiler need not finalize its new incremental session, so an
@@ -194,6 +216,8 @@ class NativeBodyTests(unittest.TestCase):
                 result, output = worker.request(changed)
                 self.assertEqual(result['status'], 0, output)
                 self.assertEqual(result.get('body_fastpath'), 'body-relink-ok', (result, output))
+                if query_cost:
+                    self.assert_resident_phases(result)
                 run = worker.run_binary(value)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 assert_baseline_unchanged()
@@ -202,26 +226,45 @@ class NativeBodyTests(unittest.TestCase):
                 self.assertNotEqual(result['status'], 0, result)
                 self.assertIn('error[E', output)
                 assert_baseline_unchanged()
+            # Restore precisely the last successful source, not a new valid
+            # body. Failed checking may have left live queries poisoned even
+            # though the disk contents now match the last-good source index.
             result, output = worker.request(changed)
             self.assertEqual(result['status'], 0, output)
             self.assertEqual(result.get('body_fastpath'), 'body-relink-ok', (result, output))
+            if query_cost:
+                self.assert_resident_phases(result)
+            run = worker.run_binary(value)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            assert_baseline_unchanged()
+            # An edit to an independent eligible function must also succeed:
+            # it must not encounter stale errors from the recovered closure.
+            changed = changed.replace('"--other-initial"', '"--other-edited"')
+            result, output = worker.request(changed)
+            self.assertEqual(result['status'], 0, output)
+            self.assertEqual(result.get('body_fastpath'), 'body-relink-ok', (result, output))
+            if query_cost:
+                self.assert_resident_phases(result)
+            run = worker.run_binary(value, '--other-edited')
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             assert_baseline_unchanged()
             worker.close()
             # A fresh ordinary compiler must safely reuse the same incremental
             # cache, both for the edited source and the original green graph.
-            for text, expected in ((changed, value), (initial_source, '--initial')):
+            for text, expected, secondary in ((changed, value, '--other-edited'),
+                                              (initial_source, '--initial', '--other-initial')):
                 Path(directory, 'probe.rs').write_text(text)
                 compiled = subprocess.run([compiler, *worker.args], cwd=directory,
                                           env=worker.env, capture_output=True,
                                           text=True, timeout=120)
                 self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
-                run = worker.run_binary(expected)
+                run = worker.run_binary(expected, secondary)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            restarted = Worker(compiler, directory, 'link', codegen_units)
+            restarted = Worker(compiler, directory, 'link', codegen_units, query_cost=query_cost)
             self.addCleanup(restarted.close)
             result, output = restarted.request(changed)
             self.assertEqual(result['status'], 0, output)
-            run = restarted.run_binary(value)
+            run = restarted.run_binary(value, '--other-edited')
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_link_multiple_cgus_repeated_closure_edits(self):
