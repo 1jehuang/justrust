@@ -18,7 +18,8 @@ import unittest
 
 
 class Worker:
-    def __init__(self, compiler, directory, emit, codegen_units=1, query_cost=False):
+    def __init__(self, compiler, directory, emit, codegen_units=1, query_cost=False,
+                 rss_limit_mb=None):
         self.directory = Path(directory)
         self.socket_path = self.directory / 'worker.sock'
         self.listener = socket.socket(socket.AF_UNIX)
@@ -30,6 +31,8 @@ class Worker:
         env['JUSTRUST_RUSTC_RESIDENT_CARGO_FD'] = str(self.listener.fileno())
         if query_cost:
             env['JUSTRUST_CARGO_RESIDENT_QUERY_COST'] = '1'
+        if rss_limit_mb is not None:
+            env['JUSTRUST_CARGO_RESIDENT_RSS_LIMIT_MB'] = str(rss_limit_mb)
         self.process = subprocess.Popen(
             [compiler, '--jr-resident-cargo'], cwd=directory, env=env,
             pass_fds=(self.listener.fileno(),), start_new_session=True,
@@ -150,6 +153,17 @@ class NativeBodyTests(unittest.TestCase):
             if emit == 'link':
                 run = worker.run_binary('--recovered')
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_default_and_explicit_rss_budgets_are_reported(self):
+        compiler = str(Path(os.environ['JR_TEST_RESIDENT_RUSTC']).resolve(strict=True))
+        for limit_mb in (None, 512):
+            with self.subTest(limit_mb=limit_mb), tempfile.TemporaryDirectory(prefix='jr-body-') as directory:
+                worker = Worker(compiler, directory, 'link', rss_limit_mb=limit_mb)
+                self.addCleanup(worker.close)
+                result, output = worker.request(source('--budget', False))
+                self.assertEqual(result['status'], 0, output)
+                self.assertEqual(result['rss_limit_bytes'], (4096 if limit_mb is None else limit_mb) * 1024**2)
+                self.assertFalse(result['retire'], result)
 
     def test_link_repeated_plain_edits_and_error_recovery(self):
         self.exercise(False, 'link')

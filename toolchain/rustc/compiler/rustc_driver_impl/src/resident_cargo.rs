@@ -18,7 +18,10 @@ use input_watch::InputWatch;
 
 const MAX_REQUEST: usize = 1024 * 1024;
 const IDLE_MS: i32 = 60_000;
-const DEFAULT_RSS_LIMIT: usize = 2 * 1024 * 1024 * 1024;
+// Linked workspace test crates retain 2.4-2.7 GiB after parking. A 2 GiB
+// ceiling retired every measured jcode-tui worker before its next body edit.
+// Keep a finite per-worker bound and the existing explicit lower-limit override.
+const DEFAULT_RSS_LIMIT: usize = (2 * 1024 * 1024 * 1024usize).saturating_mul(2);
 const MAX_REVISIONS: usize = 64;
 
 // Single-byte precommit refusals. Keep in sync with Cargo's refusal_reason.
@@ -587,6 +590,7 @@ fn decoder_selection_is_strict_and_default_off() {
 fn rss_limit_and_max_revisions_are_bounded() {
     use std::ffi::OsStr;
     assert_eq!(rss_limit(None), Ok(DEFAULT_RSS_LIMIT));
+    assert_eq!(DEFAULT_RSS_LIMIT, (2 * 1024 * 1024 * 1024usize).saturating_mul(2));
     assert_eq!(rss_limit(Some(OsStr::new("512"))), Ok(512 * 1024 * 1024));
     for invalid in ["", "0", "-1", "abc", "999999999999999999"] {
         assert!(rss_limit(Some(OsStr::new(invalid))).is_err(), "{invalid}");
@@ -1045,7 +1049,8 @@ fn serve_requests(
             "input_watch_changed":watch_changed,
             "external_verify_nanos":external_verify_nanos,
             "elapsed_seconds":start.elapsed().as_secs_f64(),"resident_hits":hits,
-            "resident_misses":misses,"resident_entries":entries,"rss_bytes":rss,"retire":retire,
+            "resident_misses":misses,"resident_entries":entries,"rss_bytes":rss,
+            "rss_limit_bytes":rss_limit_bytes,"retire":retire,
             "frontend":{"graph_hits":graph.hits,"graph_misses":graph.misses,"graph_bytes":graph.retained_bytes,
                 "archive_hits":archive.hits,"archive_misses":archive.misses,"archive_bytes":archive.current_bytes,
                 "value_loads":archive.value_loads,"typeck_loads":archive.typeck_loads,"mir_loads":archive.mir_loads}});
