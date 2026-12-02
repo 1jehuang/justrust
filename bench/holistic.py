@@ -156,6 +156,15 @@ def inject_marker(checkout: Path, repo_name: str, marker: str) -> tuple[Path, st
     return path, orig
 
 
+def clear_interrupted_markers(checkout: Path, repo_name: str) -> None:
+    """Remove only our injected statements left by a killed benchmark process."""
+    path = checkout / REPOS[repo_name]['edit_file']
+    original = path.read_text()
+    clean = re.sub(r'^[ \t]*let holistic_w_[0-9a-f]{8} = 0usize;[ \t]*\n', '', original, flags=re.M)
+    if clean != original:
+        path.write_text(clean)
+
+
 def stock_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith('JUSTRUST_')}
     env['RUSTC'] = '/usr/bin/rustc'
@@ -421,6 +430,7 @@ def run_warm(category: str, cases: list[tuple], stacks: list[str], rounds: int, 
             if not (co / 'Cargo.toml').exists():
                 make_git_clone(repo, co)
             checkouts[st] = co
+            clear_interrupted_markers(co, repo)
             print(f'  [{category}] warming {st:6s} {name} ...', flush=True)
             w = run_cmd(st, co, sub, args)
             if w['exit'] != 0 or w['errors'] or (need_tests and w['passed'] == 0):

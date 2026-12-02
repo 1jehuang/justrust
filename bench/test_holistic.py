@@ -20,11 +20,25 @@ class WarmAcceptanceTests(unittest.TestCase):
                     warmup = {'exit': exit_code, 'errors': errors, 'passed': passed}
                     with patch.object(holistic, 'ROOT', root), \
                          patch.object(holistic, 'run_cmd', return_value=warmup) as run, \
+                         patch.object(holistic, 'clear_interrupted_markers'), \
                          patch.object(holistic, 'inject_marker') as inject:
                         with self.assertRaisesRegex(RuntimeError, 'warmup failed'):
                             holistic.run_warm('warm-heavy', [('test', 'jcode', 'test', [], True)], ['remote'], 3)
                         self.assertEqual(run.call_count, 1)
                         inject.assert_not_called()
+
+    def test_interrupted_markers_are_removed_without_other_source_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / holistic.REPOS['jcode']['edit_file']
+            path.parent.mkdir(parents=True)
+            clean = 'fn test() {\n    let user_variable = 0usize;\n}\n'
+            path.write_text(clean.replace('fn test() {\n', 'fn test() {\n    let holistic_w_deadbeef = 0usize;\n'))
+            holistic.clear_interrupted_markers(root, 'jcode')
+            self.assertEqual(path.read_text(), clean)
+            before = path.stat().st_mtime_ns
+            holistic.clear_interrupted_markers(root, 'jcode')
+            self.assertEqual(path.stat().st_mtime_ns, before)
 
     def test_hosted_sample_preserves_reported_toolchain_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
