@@ -108,6 +108,39 @@ pub fn parse(text: &str) -> Option<ResidentReport> {
     (!r.crates.is_empty()).then_some(r)
 }
 
+/// Daemon markers that only the justrust process itself reads.
+const DAEMON_MARKERS: &[&str] = &[
+    "JUSTRUST_BUILDD_CHILD",
+    "JUSTRUST_BUILDD_GUESS",
+    "JUSTRUST_BUILDD_STAMP",
+];
+
+/// Make a prebuild's Cargo environment match the agent request it copies, so
+/// both reach one resident session instead of two.
+pub fn share_session_env(cmd: &mut std::process::Command) {
+    for (k, v) in session_env_changes(|k| std::env::var(k).ok()) {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+}
+
+fn session_env_changes(
+    get: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, Option<String>)> {
+    let mut out: Vec<_> = DAEMON_MARKERS.iter().map(|k| (*k, None)).collect();
+    // The daemon drops JCODE_SESSION_ID from a guess; the slot keeps it.
+    if get("JCODE_SESSION_ID").is_none()
+        && let Some(s) = get("JUSTRUST_SLOT_SESSION")
+        && !s.is_empty()
+        && !s.starts_with("sid-")
+    {
+        out.push(("JCODE_SESSION_ID", Some(s)));
+    }
+    out
+}
+
 /// The lines appended since `offset`.
 pub fn read_since(path: &Path, offset: u64) -> Option<ResidentReport> {
     let mut f = std::fs::File::open(path).ok()?;
@@ -173,6 +206,27 @@ not json
         assert!(shown.contains("2 fast-path hit"), "{shown}");
         assert!(shown.contains("non-body-edit"), "{shown}");
         assert!(parse("").is_none());
+    }
+
+    #[test]
+    fn prebuild_env_matches_agent_request() {
+        let guess = |k: &str| match k {
+            "JUSTRUST_SLOT_SESSION" => Some("s1".to_owned()),
+            "JUSTRUST_BUILDD_GUESS" => Some("1".to_owned()),
+            _ => None,
+        };
+        let agent = |k: &str| match k {
+            "JUSTRUST_SLOT_SESSION" | "JCODE_SESSION_ID" => Some("s1".to_owned()),
+            _ => None,
+        };
+        let g = session_env_changes(guess);
+        assert!(g.contains(&("JCODE_SESSION_ID", Some("s1".into()))));
+        assert!(g.contains(&("JUSTRUST_BUILDD_GUESS", None)));
+        assert!(
+            !session_env_changes(agent)
+                .iter()
+                .any(|(k, _)| *k == "JCODE_SESSION_ID")
+        );
     }
 
     #[test]

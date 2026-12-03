@@ -948,6 +948,11 @@ fn record(
             None => crate::resident_trace::path(Path::new(&dir), Path::new(&meta.cwd)),
         };
         cmd.env(crate::resident_trace::TRACE_ENV, &path);
+        // A prebuild and the request it copies must reach the same parked
+        // compiler: its whole environment is the session key. Only this
+        // process reads the daemon markers, and the daemon drops the session
+        // id from a guess.
+        crate::resident_trace::share_session_env(&mut cmd);
         let offset = crate::resident_trace::start(&path);
         *RESIDENT_TRACE.lock().unwrap() = Some((path, offset));
     }
