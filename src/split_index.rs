@@ -656,7 +656,7 @@ mod tests {
     #[ignore]
     fn attach_cost() {
         let mut s = Summary {
-            cwd: "/home/jeremy/jcode".into(),
+            cwd: "/home/user/jcode".into(),
             ..Default::default()
         };
         s.rebuild_reasons.push(RebuildReason {

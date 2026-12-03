@@ -4,8 +4,7 @@
 //! (`upload_run`), cut to what analysis needs: home paths rewritten to `~`,
 //! the first error cut to one line, the slowest units and passes only,
 //! floats rounded, and `machine`, `repo`, `kind` added. `justrust export`
-//! and committing `data/runs/` are retired; that directory is a frozen
-//! archive of runs cited by older docs.
+//! is retired in favor of the record store.
 
 use anyhow::{Result, bail};
 use serde_json::{Map, Value};
@@ -19,7 +18,7 @@ const ERROR_CHARS: usize = 200;
 /// `justrust export` is retired: runs go to the account record store.
 pub fn command() -> Result<()> {
     bail!(
-        "`justrust export` is retired. Every recorded build is uploaded automatically to the account-private record store: use `justrust records list` and `justrust records show run <id>`. data/runs/ is a frozen archive."
+        "`justrust export` is retired. Every recorded build is uploaded automatically to the account-private record store: use `justrust records list` and `justrust records show run <id>`."
     )
 }
 
