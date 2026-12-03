@@ -240,7 +240,7 @@ fn resident_dir_has_warm_socket(dir: &Path, now: f64) -> bool {
         };
         if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
             let age = now - dur.as_secs_f64();
-            if age >= -5.0 && age <= RESIDENT_SOCKET_MAX_AGE_SECS {
+            if (-5.0..=RESIDENT_SOCKET_MAX_AGE_SECS).contains(&age) {
                 return true;
             }
         }
@@ -337,15 +337,14 @@ fn is_unsafe_build_file(name: &str, path: &Path) -> bool {
     ) {
         return true;
     }
-    if name == "config.toml" || name == "config" {
-        if path
+    if (name == "config.toml" || name == "config")
+        && path
             .parent()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             == Some(".cargo")
-        {
-            return true;
-        }
+    {
+        return true;
     }
     false
 }

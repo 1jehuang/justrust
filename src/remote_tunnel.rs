@@ -331,15 +331,12 @@ fn pump(mut socket: Socket, raw: TcpStream) -> Result<()> {
 
 /// The `ProxyCommand` value that runs this binary as the relay client, or
 /// `None` when the executable path cannot be expressed.
-pub fn proxy_command(windows_worker: bool) -> Option<String> {
-    proxy_command_platform(if windows_worker { "windows" } else { "linux" })
-}
-
 pub fn proxy_command_platform(platform: &str) -> Option<String> {
     let exe = crate::procfs::running_executable_path().ok()?;
     proxy_command_for_platform(exe.to_str()?, platform)
 }
 
+#[cfg(test)]
 fn proxy_command_for(exe: &str, windows_worker: bool) -> Option<String> {
     proxy_command_for_platform(exe, if windows_worker { "windows" } else { "linux" })
 }

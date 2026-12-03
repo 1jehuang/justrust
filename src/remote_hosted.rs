@@ -265,10 +265,6 @@ impl Creds {
 
     /// The 443 relay to this account's own build machine (`remote_tunnel`).
     /// The server chooses the destination from the key, never the client.
-    pub(crate) fn tunnel_request(&self, windows: bool) -> (String, tungstenite::http::HeaderValue) {
-        self.tunnel_request_platform(if windows { "windows" } else { "linux" })
-    }
-
     pub(crate) fn tunnel_request_platform(
         &self,
         platform: &str,
@@ -1942,6 +1938,7 @@ fn parse_ready(b: &Value) -> Result<Ready> {
     parse_ready_for(b, false)
 }
 
+#[cfg(test)]
 fn parse_ready_for(b: &Value, windows: bool) -> Result<Ready> {
     parse_ready_for_platform(b, if windows { "windows" } else { "linux" })
 }
