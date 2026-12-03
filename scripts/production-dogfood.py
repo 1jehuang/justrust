@@ -7,6 +7,7 @@ fleet selection. Run after release CI publishes the intended production tag.
 import argparse
 import hashlib
 import io
+import sys
 import json
 import os
 from pathlib import Path
@@ -35,10 +36,16 @@ def production_env():
 
 def run(*args, cwd=None):
     result = subprocess.run(args, cwd=cwd, env=production_env(),
-                            text=True, stdout=subprocess.PIPE)
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # Replay stderr live-ish: callers often tail the output, so a failure's
+    # cause must be printed last, right before the traceback.
     if result.returncode:
         print(result.stdout, end="", flush=True)
+        print(result.stderr, end="", file=sys.stderr, flush=True)
+        print(f"production-dogfood: {' '.join(map(str, args))} exited "
+              f"{result.returncode}; stderr above", file=sys.stderr, flush=True)
         result.check_returncode()
+    print(result.stderr, end="", file=sys.stderr, flush=True)
     return result.stdout
 
 

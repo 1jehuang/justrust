@@ -24,6 +24,13 @@ pub use imp::{
 
 /// Installed memory in MiB, for sizing builds: MemTotal, or more if a
 /// balloon is currently holding part of it (Linux memory blocks).
+/// Smallest cgroup v2 `memory.max - memory.current` above this process,
+/// or `None` when no ancestor sets a limit (or not Linux).
+pub fn cgroup_headroom_mb() -> Option<u64> {
+    let c = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    crate::verify::cgroup_headroom_mb_from(&c, &|p| std::fs::read_to_string(p).ok())
+}
+
 pub fn installed_mb() -> Option<u64> {
     let total = meminfo()?.total_mb;
     #[cfg(target_os = "linux")]

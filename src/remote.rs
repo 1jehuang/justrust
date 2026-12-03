@@ -97,6 +97,10 @@ pub struct Probe {
     /// The VM's own memory (`mem_total_gb`) is the hard tenant limit.
     #[serde(default)]
     pub mem_limit_gb: Option<f64>,
+    /// Memory the host's virtio balloon currently holds back from the VM.
+    /// Not returned on demand (no deflate-on-OOM): it is outside the limit.
+    #[serde(default)]
+    pub balloon_gb: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -857,6 +861,7 @@ if [ "$(uname -s)" = Linux ]; then
     [ "$d" = /sys/fs/cgroup ] && break; d=${d%/*}
   done
   [ -n "$lim" ] && printf 'mem-limit\t%s\n' "$lim"
+  bp=$(sed -n 's/^nr_balloon_pages //p' /proc/vmstat 2>/dev/null); [ -n "$bp" ] && printf 'balloon\t%s\n' "$((bp * 4096))"
 fi
 if [ -r /etc/os-release ]; then v os "$(. /etc/os-release; echo "$PRETTY_NAME")"
 else v os "$(sw_vers -productName 2>/dev/null) $(sw_vers -productVersion 2>/dev/null)"; fi
@@ -990,6 +995,9 @@ fn parse_tagged(p: &mut Probe, lines: &[&str]) {
             ["virt", v] => {
                 p.virt = Some(v.chars().filter(|c| !c.is_control()).take(64).collect())
                     .filter(|v: &String| !v.trim().is_empty());
+            }
+            ["balloon", b] => {
+                p.balloon_gb = b.parse::<f64>().ok().map(|b| b / (1u64 << 30) as f64);
             }
             ["mem-limit", b] => {
                 p.mem_limit_gb = b.parse::<f64>().ok().map(|b| b / (1u64 << 30) as f64);
@@ -1224,6 +1232,9 @@ fn memory_line(p: &Probe, used: f64, total: f64) -> String {
     let mut line = format!("memory {used:.1} / {total:.1} GiB");
     if p.pool_slot {
         line.push_str(" (this slot's VM limit, not the pool host's RAM)");
+    }
+    if let Some(b) = p.balloon_gb.filter(|b| *b >= 0.05) {
+        let _ = write!(line, ", {b:.1} GiB more held by the host balloon");
     }
     if let Some(l) = p.mem_limit_gb.filter(|l| *l < total) {
         let _ = write!(line, ", cgroup limit {l:.1} GiB");
@@ -2225,7 +2236,8 @@ mod tests {
                    build-disk\t/work\t792856576\t125829120\n\
                    pool-slot\t1\n\
                    virt\tCloud Hypervisor\n\
-                   mem-limit\t17179869184\n";
+                   mem-limit\t17179869184\n\
+                   balloon\t25232932864\n";
         let mut p = Probe::default();
         fill_probe(
             &mut p,
@@ -2238,6 +2250,7 @@ mod tests {
         assert!(p.pool_slot);
         assert_eq!(p.virt.as_deref(), Some("Cloud Hypervisor"));
         assert_eq!(p.mem_limit_gb, Some(16.0));
+        assert_eq!(p.balloon_gb.map(f64::round), Some(24.0));
         let b = p.build_disk.clone().unwrap();
         assert_eq!(b.mount, "/work");
         assert_eq!(b.free_gb.round(), 120.0);
@@ -2278,6 +2291,7 @@ mod tests {
             t.contains("memory 2.1 / 28.9 GiB (this slot's VM limit"),
             "{t}"
         );
+        assert!(t.contains("23.5 GiB more held by the host balloon"), "{t}");
         assert!(t.contains("cgroup limit 16.0 GiB"), "{t}");
         assert!(
             t.contains("disk 84% used, 120 of 756 GiB free on /work (build roots)"),

@@ -358,6 +358,24 @@ pub fn sweep_tmp(dir: &Path, max_age: Duration, now: SystemTime, probe: &dyn Pro
 /// random token, so nothing ever reuses an abandoned one.
 pub const MIRROR_NAMESPACE_MAX_AGE: Duration = Duration::from_secs(3 * 24 * 3600);
 
+static OWN_NAMESPACE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The namespace this agent serves: in-use checks skip this process, so it
+/// must never collect its own mirror.
+pub fn own_namespace(dir: &Path) {
+    let _ = OWN_NAMESPACE.set(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+}
+
+/// Whether this process serves a hosted mirror namespace under `base`.
+/// Only such an agent collects sibling namespaces: a CLI `gc` or a test
+/// agent with a private prefix must not prune the machine's mirrors.
+pub fn serves_namespace_in(base: &Path) -> bool {
+    let base = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    OWN_NAMESPACE
+        .get()
+        .is_some_and(|own| own.parent() == Some(base.as_path()))
+}
+
 fn is_namespace_token(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -387,11 +405,15 @@ fn namespace_last_change(dir: &Path) -> u64 {
 }
 
 /// Remove abandoned hosted mirror namespaces under `dir`: only 32-hex-digit
-/// token dirs owned by this user, idle for `max_age`, that no process uses.
-/// Returns (removed, bytes).
+/// token dirs owned by this user that no process uses (a serving agent pins
+/// its namespace open). Those idle for `max_age` always go; under disk
+/// pressure (`need` bytes short) ones idle for `pressure_idle` go too,
+/// least recently changed first, until `need` is met. Returns (removed, bytes).
 pub fn sweep_mirror_namespaces(
     dir: &Path,
     max_age: Duration,
+    need: u64,
+    pressure_idle: Duration,
     now: SystemTime,
     probe: &dyn Probe,
 ) -> (usize, u64) {
@@ -401,7 +423,7 @@ pub fn sweep_mirror_namespaces(
         return (0, 0);
     };
     let now_s = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let (mut removed, mut bytes) = (0, 0);
+    let mut idle: Vec<(u64, PathBuf)> = Vec::new();
     for e in rd.flatten() {
         let name = e.file_name();
         if !name.to_str().is_some_and(is_namespace_token) {
@@ -414,9 +436,26 @@ pub fn sweep_mirror_namespaces(
         if !m.is_dir() || m.file_type().is_symlink() || m.uid() != uid {
             continue;
         }
-        if namespace_last_change(&path).saturating_add(max_age.as_secs()) > now_s
-            || probe.in_use_by_other(&path)
+        let last = namespace_last_change(&path);
+        if last.saturating_add(pressure_idle.min(max_age).as_secs()) <= now_s {
+            idle.push((last, path));
+        }
+    }
+    idle.sort();
+    let (mut removed, mut bytes) = (0, 0);
+    for (last, path) in idle {
+        let abandoned = last.saturating_add(max_age.as_secs()) <= now_s;
+        if !abandoned && bytes >= need {
+            continue;
+        }
+        if OWN_NAMESPACE
+            .get()
+            .is_some_and(|own| path.canonicalize().map_or(true, |p| p == *own))
         {
+            continue;
+        }
+        // Re-check right before deleting: a daemon may have reconnected.
+        if namespace_last_change(&path) != last || probe.in_use_by_other(&path) {
             continue;
         }
         let size = probe.size(&path);
@@ -733,12 +772,46 @@ mod tests {
             .set_modified(now)
             .unwrap();
         let probe = P(secs(now), vec![base.join(&busy).join("home/u/proj")]);
-        let (n, _) = sweep_mirror_namespaces(&base, MIRROR_NAMESPACE_MAX_AGE, now, &probe);
+        let (n, _) =
+            sweep_mirror_namespaces(&base, MIRROR_NAMESPACE_MAX_AGE, 0, ORPHAN_IDLE, now, &probe);
         assert_eq!(n, 1);
         assert!(!base.join(&gone).exists());
         assert!(base.join(&busy).exists());
         assert!(base.join(&fresh_inside).exists());
         assert!(base.join("not-a-token").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn mirror_namespace_pressure_evicts_least_recent_idle_first() {
+        let base = super::super::tests::scratch("orphan-ns-lru");
+        let now = SystemTime::now();
+        let tok = |c: char| std::iter::repeat_n(c, 32).collect::<String>();
+        // Ages in hours: oldest, middle, recent (inside the idle window).
+        for (c, hours) in [('1', 30), ('2', 20), ('3', 1)] {
+            let d = base.join(tok(c));
+            std::fs::create_dir(&d).unwrap();
+            let t = now - Duration::from_secs(hours * 3600);
+            std::fs::File::open(&d).unwrap().set_modified(t).unwrap();
+        }
+        let probe = P(secs(now), vec![]);
+        // P sizes every namespace at 10 bytes: needing 5 frees only the oldest.
+        let (n, bytes) =
+            sweep_mirror_namespaces(&base, MIRROR_NAMESPACE_MAX_AGE, 5, ORPHAN_IDLE, now, &probe);
+        assert_eq!((n, bytes), (1, 10));
+        assert!(!base.join(tok('1')).exists());
+        assert!(base.join(tok('2')).exists());
+        // A large deficit still never touches the recently changed one.
+        let (n, _) = sweep_mirror_namespaces(
+            &base,
+            MIRROR_NAMESPACE_MAX_AGE,
+            u64::MAX,
+            ORPHAN_IDLE,
+            now,
+            &probe,
+        );
+        assert_eq!(n, 1);
+        assert!(base.join(tok('3')).exists());
         std::fs::remove_dir_all(&base).unwrap();
     }
 

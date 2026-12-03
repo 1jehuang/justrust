@@ -157,20 +157,22 @@ pub fn memory_jobs(requested: usize, avail_gib: u64, per_job_gib: u64) -> usize 
 /// On a hosted pool slot the VM's installed memory is the tenant limit.
 fn mem_available_gib() -> Option<u64> {
     let m = crate::procfs::meminfo()?;
-    let installed = crate::procfs::installed_mb().unwrap_or(m.total_mb);
-    let cg = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|c| cgroup_headroom_mb(&c, &|p| std::fs::read_to_string(p).ok()));
-    Some(usable_mb(m.total_mb, m.available_mb, installed, cg) / 1024)
+    Some(usable_mb(m.available_mb, crate::procfs::cgroup_headroom_mb()) / 1024)
 }
 
-pub fn usable_mb(total: u64, available: u64, installed: u64, cgroup: Option<u64>) -> u64 {
-    let vm = available.saturating_add(installed.saturating_sub(total));
-    cgroup.map_or(vm, |c| vm.min(c))
+/// Memory a new job can actually get now. Hosted pool slots run a virtio
+/// balloon without deflate-on-OOM: an inflated balloon is removed from
+/// MemTotal/MemAvailable and is not returned on demand, so it must not be
+/// counted (a slot measured 5.4 of 28.9 GiB with 23.5 GiB ballooned).
+pub fn usable_mb(available: u64, cgroup: Option<u64>) -> u64 {
+    cgroup.map_or(available, |c| available.min(c))
 }
 
 /// Smallest `memory.max - memory.current` from our cgroup v2 up to the root.
-pub fn cgroup_headroom_mb(proc_cgroup: &str, read: &dyn Fn(&str) -> Option<String>) -> Option<u64> {
+pub fn cgroup_headroom_mb_from(
+    proc_cgroup: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<u64> {
     let rel = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
     let mut dir = format!("/sys/fs/cgroup{}", rel.trim_end_matches('/'));
     let mut best: Option<u64> = None;
@@ -459,13 +461,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn usable_memory_counts_balloon_and_tightest_cgroup() {
+    fn usable_memory_excludes_balloon_and_honours_tightest_cgroup() {
         // Pool slot: 29 GiB VM, 27 GiB available, no balloon, no cgroup cap.
-        assert_eq!(usable_mb(29_577, 27_400, 29_577, None), 27_400);
-        // Idle slot ballooned to 5.5 GiB of 29.5 installed: deflates on demand.
-        assert_eq!(usable_mb(5_513, 4_400, 29_577, None), 28_464);
+        assert_eq!(usable_mb(27_400, None), 27_400);
+        // Ballooned slot: only what MemAvailable reports (no deflate-on-OOM).
+        assert_eq!(usable_mb(4_400, None), 4_400);
         // A cgroup cap below the VM wins.
-        assert_eq!(usable_mb(29_577, 27_400, 29_577, Some(8_192)), 8_192);
+        assert_eq!(usable_mb(27_400, Some(8_192)), 8_192);
         let files = std::collections::HashMap::from([
             ("/sys/fs/cgroup/tenant.slice/memory.max", "17179869184\n"),
             ("/sys/fs/cgroup/tenant.slice/memory.current", "1073741824\n"),
@@ -473,14 +475,14 @@ mod tests {
         ]);
         let read = |p: &str| files.get(p).map(|s| s.to_string());
         assert_eq!(
-            cgroup_headroom_mb("0::/tenant.slice/run.scope\n", &read),
+            cgroup_headroom_mb_from("0::/tenant.slice/run.scope\n", &read),
             Some(15 * 1024)
         );
         assert_eq!(
-            cgroup_headroom_mb("0::/system.slice/ssh.service\n", &read),
+            cgroup_headroom_mb_from("0::/system.slice/ssh.service\n", &read),
             None
         );
-        assert_eq!(cgroup_headroom_mb("", &read), None);
+        assert_eq!(cgroup_headroom_mb_from("", &read), None);
     }
     #[test]
     fn help_is_detected_before_double_dash_only() {

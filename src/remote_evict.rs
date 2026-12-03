@@ -951,7 +951,7 @@ fn collect_with<R: std::ops::Deref<Target = Registry>>(
 pub fn command(apply: bool, prefix: &str) -> anyhow::Result<()> {
     let registry = Registry::open(prefix)?;
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
-    sweep_sent(!apply, &mut |line| eprintln!("{line}"));
+    sweep_sent(!apply, true, &mut |line| eprintln!("{line}"));
     let (roots, skipped) = registry.snapshot()?;
     eprintln!(
         "evict: native {} registered={} rejected_receipts={} prefix={prefix:?}; unregistered cargo build dirs idle {}s are a second pass",
@@ -1013,7 +1013,9 @@ pub fn command(apply: bool, prefix: &str) -> anyhow::Result<()> {
 /// Drop artifact-download delta bases, old run logs, stale build `/tmp`
 /// entries, and unreferenced `jr-*` toolchains on hosted machines.
 #[cfg(unix)]
-pub fn sweep_sent(dry: bool, log: &mut dyn FnMut(String)) {
+/// `cli`: an explicit `remote gc` (prunes namespaces synchronously when
+/// applying); otherwise only a hosted mirror agent prunes, in the background.
+pub fn sweep_sent(dry: bool, cli: bool, log: &mut dyn FnMut(String)) {
     let Ok(home) = crate::paths::home() else {
         return;
     };
@@ -1051,17 +1053,10 @@ pub fn sweep_sent(dry: bool, log: &mut dyn FnMut(String)) {
     if tmps > 0 {
         log(format!("evict: pruned {tmps} stale build temp entries"));
     }
-    if let Some(user_home) = dirs::home_dir() {
-        let (n, bytes) = orphans::sweep_mirror_namespaces(
-            &user_home.join(".justrust-mirror"),
-            orphans::MIRROR_NAMESPACE_MAX_AGE,
-            now,
-            &System,
-        );
-        if n > 0 {
-            log(format!(
-                "evict: pruned {n} abandoned hosted mirror namespaces ({bytes} bytes)"
-            ));
+    if let Some(base) = dirs::home_dir().map(|h| h.join(".justrust-mirror")) {
+        // `remote gc --apply` (dry == false, not an agent) may also prune.
+        if orphans::serves_namespace_in(&base) || (cli && !dry) {
+            spawn_namespace_sweep(base, now);
         }
     }
     let tcs = orphans::sweep_toolchains(&home, orphans::TOOLCHAIN_MAX_AGE, now, &System);
@@ -1069,6 +1064,39 @@ pub fn sweep_sent(dry: bool, log: &mut dyn FnMut(String)) {
         log(format!(
             "evict: pruned {tcs} stale unreferenced jr-* toolchains"
         ));
+    }
+}
+
+/// Mirror namespaces can hold hundreds of GiB: deleting them must never
+/// block a build request, so one sweep at a time runs in the background.
+#[cfg(unix)]
+fn spawn_namespace_sweep(base: PathBuf, now: SystemTime) {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let background = orphans::serves_namespace_in(&base);
+    let run = move || {
+        let need = System
+            .disk(&base)
+            .map_or(0, |(free, total)| deficit(free, total));
+        let (n, bytes) = orphans::sweep_mirror_namespaces(
+            &base,
+            orphans::MIRROR_NAMESPACE_MAX_AGE,
+            need,
+            orphans::ORPHAN_IDLE,
+            now,
+            &System,
+        );
+        if n > 0 {
+            eprintln!("evict: pruned {n} abandoned hosted mirror namespaces ({bytes} bytes)");
+        }
+        RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    };
+    if background {
+        std::thread::spawn(run);
+    } else {
+        run();
     }
 }
 

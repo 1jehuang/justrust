@@ -574,7 +574,10 @@ mod linux {
     impl Probe for Machine {
         fn meminfo(&mut self) -> Option<(u64, u64)> {
             let m = crate::procfs::meminfo()?;
-            (m.total_mb > 0).then_some((m.total_mb, m.available_mb))
+            // A tenant cgroup cap tighter than the VM is the real limit.
+            let available =
+                crate::verify::usable_mb(m.available_mb, crate::procfs::cgroup_headroom_mb());
+            (m.total_mb > 0).then_some((m.total_mb, available))
         }
 
         fn realized(&mut self, holders: &[Holder]) -> Vec<Option<u64>> {

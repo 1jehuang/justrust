@@ -110,7 +110,9 @@ fn evict_now(roots: &crate::remote_evict::Shared) {
     use crate::remote_evict as ev;
     let Some(home) = dirs::home_dir() else { return };
     if ev::Mode::from_env() == ev::Mode::On {
-        ev::sweep_sent(false, &mut |line| eprintln!("justrust agent: {line}"));
+        ev::sweep_sent(false, false, &mut |line| {
+            eprintln!("justrust agent: {line}")
+        });
     }
     ev::collect_shared(
         roots,
@@ -319,9 +321,17 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
     // Mirrored roots and their builds, for low-disk `target/` eviction.
     // An explicitly prefixed agent owns this mirror namespace. Create its
     // directory before opening the canonical durable scope, including first boot.
-    if !prefix.is_empty() {
+    // Hold it open while serving: namespace GC skips any directory a live
+    // process has open, so a connected daemon's mirror is never collected.
+    let _namespace_pin = if prefix.is_empty() {
+        None
+    } else {
         std::fs::create_dir_all(&prefix)?;
-    }
+        let _ =
+            std::fs::File::open(&prefix).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        crate::remote_evict::orphans::own_namespace(Path::new(&prefix));
+        std::fs::File::open(&prefix).ok()
+    };
     let registry = crate::remote_evict::Registry::open(&prefix).unwrap_or_else(|e| {
         eprintln!("justrust agent: target GC disabled: cannot load private registry: {e}");
         crate::remote_evict::Registry::disabled(e.to_string())
