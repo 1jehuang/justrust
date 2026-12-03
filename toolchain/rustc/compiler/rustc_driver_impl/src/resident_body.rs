@@ -909,8 +909,24 @@ fn try_fast_recheck_once<'tcx>(
             ls.cgu_map.clear();
             for fresh in fresh_cgus {
                 let old = old_cgus.iter().find(|old| old.name() == fresh.name()).unwrap();
+                // `size_estimate` only steers partitioning, which the name
+                // comparison above already pinned. It never changes the
+                // object a CGU compiles to, so a body edit that grows one
+                // function must not dirty every CGU that holds a copy of it.
+                let same = |a: &rustc_middle::mono::MonoItemData,
+                            b: &rustc_middle::mono::MonoItemData| {
+                    a.inlined == b.inlined
+                        && a.linkage == b.linkage
+                        && a.visibility == b.visibility
+                };
                 let graph_changed = old.items().len() != fresh.items().len()
-                    || fresh.items().iter().any(|(item, data)| old.items().get(item) != Some(data));
+                    || fresh
+                        .items()
+                        .iter()
+                        .any(|(item, data)| old.items().get(item).is_none_or(|o| !same(o, data)));
+                if graph_changed {
+                    drop(rustc_query_impl::provider_stats::phase("resident_body::dirty_graph"));
+                }
                 let mut body_changed = false;
                 for (item, _) in fresh.items() {
                     if let rustc_middle::mono::MonoItem::Fn(instance) = item
@@ -921,6 +937,9 @@ fn try_fast_recheck_once<'tcx>(
                             ls.cgu_map.insert(id, fresh.name());
                         }
                     }
+                }
+                if body_changed {
+                    drop(rustc_query_impl::provider_stats::phase("resident_body::dirty_body"));
                 }
                 if graph_changed || body_changed {
                     dirty_cgus.push(fresh.name());
