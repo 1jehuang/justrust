@@ -64,6 +64,7 @@ mod remote;
 #[cfg(unix)]
 mod remote_agent;
 mod remote_windows;
+mod resident_trace;
 mod reuse;
 mod stock_verify;
 mod test_reuse;

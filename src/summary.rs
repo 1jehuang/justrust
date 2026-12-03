@@ -88,6 +88,9 @@ pub struct Summary {
     /// The build daemon's prebuild that compiled this run's units first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prebuild: Option<PrebuildReuse>,
+    /// Resident compiler tier per crate (`resident_trace`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident: Option<crate::resident_trace::ResidentReport>,
     /// Who held the file locks this run waited for (`locks_waited`), seen in
     /// `/proc/locks` while it was blocked: `pid N (command line[, run ID])`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -108,6 +111,9 @@ pub struct PrebuildReuse {
     #[serde(default)]
     pub recorded: bool,
     /// rustc invocations the prebuild ran, and how many were workspace crates.
+    /// The prebuild's resident compiler tiers: it did this run's compiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident: Option<crate::resident_trace::ResidentReport>,
     #[serde(default)]
     pub compiled: usize,
     #[serde(default)]
@@ -1603,6 +1609,7 @@ pub fn build(
         e2e: None,
         theoretical_floor,
         prebuild: None,
+        resident: None,
         lock_holders: Vec::new(),
     }
 }
@@ -1869,6 +1876,7 @@ impl Summary {
             reuse.compile_secs = p.phases.compile;
             reuse.rustc_wall_sum = p.units.rustc_wall_sum;
             reuse.wall = p.wall;
+            reuse.resident = p.resident.clone();
             self.estimate_as_built_by(p);
         }
         self.prebuild = Some(reuse);

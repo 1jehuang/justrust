@@ -621,6 +621,16 @@ pub fn render(s: &Summary, dir: &std::path::Path) -> String {
             String::new()
         }
     );
+    if let Some(r) = &s.resident {
+        let _ = writeln!(o, "{}", r.render());
+    } else if let Some(r) = s.prebuild.as_ref().and_then(|p| p.resident.as_ref()) {
+        let _ = writeln!(
+            o,
+            "{} (in prebuild {})",
+            r.render(),
+            s.prebuild.as_ref().unwrap().run_id
+        );
+    }
     let reuse = crate::reuse::render_run(&crate::summary::load_units(dir));
     if u.compiled > 0 {
         let _ = writeln!(

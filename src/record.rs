@@ -938,6 +938,19 @@ fn record(
         &run_dir,
         id,
     );
+    // Which resident tier each crate landed in. The path is constant per
+    // workspace: it is part of the resident session key.
+    if let Some(dir) = std::env::var_os("JUSTRUST_CARGO_RESIDENT_DIR")
+        && recording_rustc == real_rustc.as_path()
+    {
+        let path = match std::env::var_os(crate::resident_trace::TRACE_ENV) {
+            Some(p) => PathBuf::from(p),
+            None => crate::resident_trace::path(Path::new(&dir), Path::new(&meta.cwd)),
+        };
+        cmd.env(crate::resident_trace::TRACE_ENV, &path);
+        let offset = crate::resident_trace::start(&path);
+        *RESIDENT_TRACE.lock().unwrap() = Some((path, offset));
+    }
     unify_features(&mut cmd);
     if opts.agent && std::env::var_os("CARGO_TERM_VERBOSE").is_none() {
         // Makes cargo say why each unit was rebuilt ("Dirty foo: the file
@@ -1215,6 +1228,9 @@ fn finish(
     s.sched = sched;
     s.savings = crate::savings::from_dir(run_dir);
     s.lock_holders = std::mem::take(&mut *LOCK_HOLDERS.lock().unwrap());
+    if let Some((path, offset)) = RESIDENT_TRACE.lock().unwrap().take() {
+        s.resident = crate::resident_trace::read_since(&path, offset);
+    }
     if let Some((pre_id, waited)) = crate::buildd::waited_prebuild() {
         // Its record is next to this run's: it exited before this run began.
         let pre = run_dir
@@ -1492,6 +1508,8 @@ fn push_line(lines: &Mutex<OutputCapture>, t: f64, stream: &str, raw: &[u8]) {
 
 /// Who held the locks this run waited for ([`procfs::lock_holders_blocking_us`]).
 static LOCK_HOLDERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// This run's resident trace file and the offset its lines start at.
+static RESIDENT_TRACE: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
 
 /// Cargo said it is blocked on a file lock: look at who holds it, off the
 /// output thread. Cargo prints before it blocks, and the holder can change

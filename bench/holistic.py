@@ -239,6 +239,7 @@ def run_cmd(stack: str, cwd: Path, sub: str, args: list[str],
                 rec['toolchain'] = s.get('toolchain')
                 rec['client_version'] = s.get('client_version')
                 rec['host_wall'] = s.get('wall')
+                rec['resident'] = resident_tier(s)
                 if rem.get('machine') != 'hosted':
                     rec['errors'].append(f"not hosted: machine={rem.get('machine')}")
                 e2e = s.get('e2e') or {}
@@ -253,6 +254,22 @@ def run_cmd(stack: str, cwd: Path, sub: str, args: list[str],
             rec['errors'].append('missing summary.json')
     rec['_out'] = out
     return rec
+
+
+def resident_tier(s: dict) -> dict | None:
+    """Resident compiler tiers of the crates this sample compiled, or of the
+    prebuild that compiled them for it."""
+    r = s.get('resident')
+    via = 'run'
+    if not r:
+        r = (s.get('prebuild') or {}).get('resident')
+        via = 'prebuild'
+    if not r:
+        return None
+    return {'via': via, 'hits': r.get('hits', 0), 'cold': r.get('cold', 0),
+            'fallbacks': r.get('fallbacks', 0), 'errors': r.get('errors', 0),
+            'reasons': sorted({c.get('reason') for c in r.get('crates', [])
+                               if c.get('tier') != 'cold'})}
 
 
 def verify_marker(rec: dict, marker: str) -> None:
