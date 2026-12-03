@@ -144,6 +144,19 @@ fn links(args: &[OsString]) -> bool {
             .any(|t| matches!(t.as_str(), "bin" | "dylib" | "cdylib" | "proc-macro"))
 }
 
+/// The env var jr-rustc reads to put justrust's `ld` dispatcher first on the
+/// cc driver's `-B` search path (native linker selection, no shim needed).
+pub const LINKER_DIR_ENV: &str = "JUSTRUST_LINKER_DIR";
+
+/// `-B` dir for jr-rustc when units bypass the shim (resident compilers).
+/// `None` when wild is disabled or not installed: link as configured.
+pub fn native_dir() -> Option<PathBuf> {
+    if !enabled() || installed().is_none() || !cfg!(target_os = "linux") {
+        return None;
+    }
+    ensure_ld_dir().ok()
+}
+
 fn ensure_ld_dir() -> Result<PathBuf> {
     let dir = ld_dir()?;
     let exe = std::env::current_exe()?.canonicalize()?;

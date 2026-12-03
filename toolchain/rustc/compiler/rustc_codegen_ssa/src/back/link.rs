@@ -2420,6 +2420,24 @@ fn add_pre_link_args(cmd: &mut dyn Linker, sess: &Session, flavor: LinkerFlavor)
     }
 
     cmd.verbatim_args(&sess.opts.unstable_opts.pre_link_args);
+    jr_linker_dir(cmd, sess, flavor);
+}
+
+/// justrust: native linker selection. `JUSTRUST_LINKER_DIR` names a directory
+/// of `ld*` entry points (justrust's wild dispatcher, which falls back to the
+/// requested linker on failure). The cc driver searches `-B` dirs in order,
+/// so it must come before the self-contained `gcc-ld` dir rustc adds later.
+/// Read from the process environment: untracked, so it never changes
+/// incremental or Cargo fingerprints, and resident compilers get it for free.
+fn jr_linker_dir(cmd: &mut dyn Linker, sess: &Session, flavor: LinkerFlavor) {
+    if !matches!(flavor, LinkerFlavor::Gnu(Cc::Yes, _)) || sess.target.os != Os::Linux {
+        return;
+    }
+    if let Some(dir) = std::env::var_os("JUSTRUST_LINKER_DIR").filter(|d| !d.is_empty()) {
+        let mut arg = std::ffi::OsString::from("-B");
+        arg.push(dir);
+        cmd.verbatim_arg(arg);
+    }
 }
 
 /// Add a link script embedded in the target, if applicable.

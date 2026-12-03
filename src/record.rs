@@ -953,6 +953,13 @@ fn record(
         // process reads the daemon markers, and the daemon drops the session
         // id from a guess.
         crate::resident_trace::share_session_env(&mut cmd);
+        // Resident units skip the shim, so jr-rustc selects wild natively
+        // (25% faster jcode-tui test relinks, 3.8s -> 2.85s per edit).
+        if std::env::var_os(crate::linker::LINKER_DIR_ENV).is_none()
+            && let Some(dir) = crate::linker::native_dir()
+        {
+            cmd.env(crate::linker::LINKER_DIR_ENV, dir);
+        }
         let offset = crate::resident_trace::start(&path);
         *RESIDENT_TRACE.lock().unwrap() = Some((path, offset));
     }
