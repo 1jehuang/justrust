@@ -254,8 +254,13 @@ impl Store {
 
     pub fn state(&self, root: &Path) -> io::Result<RootState> {
         let (_, file, last_build_end) = self.read_root(root)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        // The marker's mtime is the build start: a day-old one was abandoned.
+        let marked = file.metadata()?.mode() & 0o100 != 0;
         Ok(RootState {
-            leases: u32::from(file.metadata()?.mode() & 0o100 != 0),
+            leases: u32::from(marked && super::durable_lease_live(last_build_end, now)),
             last_build_end,
         })
     }

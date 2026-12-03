@@ -61,6 +61,13 @@ fn age(store: &Store, root: &Path) {
         .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(100))
         .unwrap();
 }
+/// Past the build grace but well inside the stale-lease window.
+fn age_hours(store: &Store, root: &Path, hours: u64) {
+    File::open(store.path(root))
+        .unwrap()
+        .set_modified(SystemTime::now() - std::time::Duration::from_secs(hours * 3600))
+        .unwrap();
+}
 fn collect(registry: &ev::Registry, mode: ev::Mode) -> (u64, Vec<String>) {
     let mut lines = Vec::new();
     let bytes = ev::collect(
@@ -117,7 +124,7 @@ fn restart_retains_unclean_lease_until_successful_idle_completion() {
     ev::Registry::enroll(&first, &root).unwrap();
     let lock = ev::build_lock(&root).unwrap();
     first.lock().unwrap().begin(&root).unwrap();
-    age(&f.store(), &root);
+    age_hours(&f.store(), &root, 3);
     drop(first);
     let mut next = ev::Registry::from_store(f.store()).unwrap();
     assert_eq!(collect(&next, ev::Mode::On).0, 0);
@@ -140,7 +147,7 @@ fn delayed_idle_finish_refreshes_grace_before_clearing_marker() {
     let store = f.store();
     store.register(&root).unwrap();
     store.begin(&root).unwrap();
-    age(&store, &root);
+    age_hours(&store, &root, 3);
     assert_eq!(store.state(&root).unwrap().leases, 1);
     let before = ev::System.now();
     store.finish(&root, 100).unwrap();
@@ -514,4 +521,36 @@ fn register_refreshes_valid_receipt_with_stale_inode_but_rejects_tampered() {
     receipt.scope = "foreign-principal".into();
     std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
     assert!(store.register(&root).is_err());
+}
+
+#[test]
+fn abandoned_durable_lease_expires_but_a_fresh_one_protects() {
+    if ev::lock_tests::isolated_lock_test(
+        "remote_evict::durable::tests::abandoned_durable_lease_expires_but_a_fresh_one_protects",
+    ) {
+        return;
+    }
+    let f = Fixture::new();
+    let root = f.root("crashed");
+    let store = f.store();
+    store.register(&root).unwrap();
+    store.begin(&root).unwrap();
+    assert_eq!(store.state(&root).unwrap().leases, 1);
+    // The build was killed a day ago and never finished.
+    let marker = std::fs::File::options()
+        .write(true)
+        .open(store.path(&root))
+        .unwrap();
+    let old = SystemTime::now() - ev::STALE_LEASE - std::time::Duration::from_secs(60);
+    marker.set_modified(old).unwrap();
+    assert_eq!(store.state(&root).unwrap().leases, 0);
+    let registry = ev::Registry::from_store(f.store()).unwrap();
+    // A build that holds the root lock still blocks eviction of the target.
+    let lock = ev::build_lock(&root).unwrap();
+    assert_eq!(collect(&registry, ev::Mode::On).0, 0);
+    assert!(root.join("target").exists());
+    drop(lock);
+    assert!(collect(&registry, ev::Mode::On).0 >= 4096);
+    assert!(!root.join("target").exists());
+    assert!(root.join("Cargo.toml").exists());
 }

@@ -47,6 +47,18 @@ pub const LOW_BYTES: u64 = 50 << 30;
 pub const HIGH_FRACTION: f64 = 0.45;
 /// A root built more recently than this is never evicted.
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(2 * 3600);
+/// A durable lease marker (written at build start) this old was left by a
+/// crashed or killed build: the durable store stops reporting it as a lease.
+/// In-memory leases of this agent's running builds always count, and
+/// eviction still takes the exclusive root lock first, so a live build in any
+/// agent (which holds it shared) is never touched.
+pub const STALE_LEASE: Duration = Duration::from_secs(24 * 3600);
+
+/// A durable marker started at `began` still protects the root at `now`.
+pub fn durable_lease_live(began: u64, now: u64) -> bool {
+    began.saturating_add(STALE_LEASE.as_secs()) > now
+}
+
 /// Below this, refuse to start a build (after an eviction attempt).
 pub const FLOOR_BYTES: u64 = 5 << 30;
 
@@ -106,17 +118,61 @@ pub enum Skip {
     InUse,
 }
 
+/// `root` is inside a cache or private tree. `.cargo`, `.rustup`, `.git`
+/// and `target` never hold an evictable root. `.justrust` is private except
+/// as a mirrored client home's work tree,
+/// `<...>/{home,Users}/<user>/.justrust/<dir>/<...>`, when that home is not
+/// this agent's own.
+pub fn private_tree(root: &Path, agent_home: Option<&Path>) -> bool {
+    let names: Vec<&str> = root
+        .components()
+        .map(|c| c.as_os_str().to_str().unwrap_or("\u{0}"))
+        .collect();
+    let agent_home = agent_home.and_then(|h| std::fs::metadata(h).ok());
+    for (i, name) in names.iter().enumerate() {
+        match *name {
+            ".cargo" | ".rustup" | ".git" | "target" | "\u{0}" => return true,
+            ".justrust" => {
+                // Compare by inode: hosted bind-mounts /work/home onto /home.
+                let mirrored_client = i >= 2
+                    && matches!(names[i - 2], "home" | "Users")
+                    && names.len() >= i + 3
+                    && agent_home.as_ref().is_some_and(|h| {
+                        let owner: PathBuf = root.components().take(i).collect();
+                        std::fs::metadata(owner).is_ok_and(|o| !same_file(&o, h))
+                    });
+                if !mirrored_client {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+/// Without inode identity, never treat a `.justrust` tree as a client's.
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    true
+}
+
 /// `<root>/target` if it is safe to delete, else why not.
 pub fn target_of(root: &Path) -> Result<PathBuf, Skip> {
     // Source activity receipts protect builds even in benchmark workspaces
     // below .justrust. Recording activity must not grant eviction authority
     // over private/cache trees, including receipts written by another agent.
-    if root.components().any(|c| {
-        matches!(
-            c.as_os_str().to_str(),
-            Some(".justrust" | ".cargo" | ".git" | "target")
-        )
-    }) {
+    // A client's `~/.justrust/<work>/...` mirrored here under another user's
+    // home is ordinary mirrored source, not this machine's cache.
+    if private_tree(root, dirs::home_dir().as_deref())
+        || std::env::var_os("JUSTRUST_HOME").is_some_and(|j| root.starts_with(j))
+    {
         return Err(Skip::Unsafe("root is inside a private/cache tree".into()));
     }
     let root_meta = std::fs::symlink_metadata(root).map_err(|_| Skip::Missing)?;
@@ -1475,5 +1531,41 @@ mod tests {
             Some(PathBuf::from("/w/a/nested"))
         );
         assert_eq!(reg.root_of(Path::new("/w/other")), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod private_tree_tests {
+    use super::private_tree;
+    use std::path::Path;
+
+    #[test]
+    fn client_justrust_work_mirrors_are_evictable_but_agent_caches_are_not() {
+        let base = std::env::temp_dir().join(format!("jr-private-tree-{}", std::process::id()));
+        let agent = base.join("home/ubuntu");
+        let client = base.join("home/jeremy");
+        for d in [&agent, &client] {
+            std::fs::create_dir_all(d.join(".justrust")).unwrap();
+        }
+        let a = Some(agent.as_path());
+        // A client's release-test checkout mirrored under its own home path.
+        assert!(!private_tree(
+            &client.join(".justrust/release-tests/run-1/source"),
+            a
+        ));
+        // This agent's own state, caches, and anything not under a home.
+        assert!(private_tree(&agent.join(".justrust/bench/work/x"), a));
+        assert!(private_tree(&client.join(".justrust/cache"), a));
+        assert!(private_tree(Path::new("/tmp/x/.justrust/a/b"), a));
+        assert!(private_tree(&client.join(".justrust/a/b"), None));
+        for p in [
+            "/home/jeremy/.cargo/registry/src/x",
+            "/home/jeremy/p/.git/x",
+            "/home/jeremy/p/target/x",
+        ] {
+            assert!(private_tree(Path::new(p), a), "{p}");
+        }
+        assert!(!private_tree(&client.join("rust-kernel"), a));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
