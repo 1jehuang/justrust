@@ -575,8 +575,8 @@ mod linux {
         fn meminfo(&mut self) -> Option<(u64, u64)> {
             let m = crate::procfs::meminfo()?;
             // A tenant cgroup cap tighter than the VM is the real limit.
-            let available =
-                crate::verify::usable_mb(m.available_mb, crate::procfs::cgroup_headroom_mb());
+            let available = crate::procfs::cgroup_headroom_mb()
+                .map_or(m.available_mb, |c| m.available_mb.min(c));
             (m.total_mb > 0).then_some((m.total_mb, available))
         }
 

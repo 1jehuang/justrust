@@ -97,8 +97,8 @@ pub struct Probe {
     /// The VM's own memory (`mem_total_gb`) is the hard tenant limit.
     #[serde(default)]
     pub mem_limit_gb: Option<f64>,
-    /// Memory the host's virtio balloon currently holds back from the VM.
-    /// Not returned on demand (no deflate-on-OOM): it is outside the limit.
+    /// Memory the host's virtio balloon currently holds back from an idle
+    /// slot. The pool host returns it as soon as the slot starts working.
     #[serde(default)]
     pub balloon_gb: Option<f64>,
 }
@@ -1234,7 +1234,10 @@ fn memory_line(p: &Probe, used: f64, total: f64) -> String {
         line.push_str(" (this slot's VM limit, not the pool host's RAM)");
     }
     if let Some(b) = p.balloon_gb.filter(|b| *b >= 0.05) {
-        let _ = write!(line, ", {b:.1} GiB more held by the host balloon");
+        let _ = write!(
+            line,
+            ", {b:.1} GiB more held by the host balloon while idle, returned when a build starts"
+        );
     }
     if let Some(l) = p.mem_limit_gb.filter(|l| *l < total) {
         let _ = write!(line, ", cgroup limit {l:.1} GiB");

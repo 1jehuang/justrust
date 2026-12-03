@@ -157,15 +157,25 @@ pub fn memory_jobs(requested: usize, avail_gib: u64, per_job_gib: u64) -> usize 
 /// On a hosted pool slot the VM's installed memory is the tenant limit.
 fn mem_available_gib() -> Option<u64> {
     let m = crate::procfs::meminfo()?;
-    Some(usable_mb(m.available_mb, crate::procfs::cgroup_headroom_mb()) / 1024)
+    let installed = crate::procfs::installed_mb().unwrap_or(m.total_mb);
+    Some(
+        usable_mb(
+            m.total_mb,
+            m.available_mb,
+            installed,
+            crate::procfs::cgroup_headroom_mb(),
+        ) / 1024,
+    )
 }
 
-/// Memory a new job can actually get now. Hosted pool slots run a virtio
-/// balloon without deflate-on-OOM: an inflated balloon is removed from
-/// MemTotal/MemAvailable and is not returned on demand, so it must not be
-/// counted (a slot measured 5.4 of 28.9 GiB with 23.5 GiB ballooned).
-pub fn usable_mb(available: u64, cgroup: Option<u64>) -> u64 {
-    cgroup.map_or(available, |c| available.min(c))
+/// Memory one-shot job sizing may plan for. On hosted pool slots an idle
+/// slot's balloon is inflated (`installed - MemTotal`) and the host deflates
+/// it within ~0.1 s of the slot using CPU, so verify counts it; the live
+/// admission governor (memgov) only ever admits what MemAvailable shows now.
+/// A cgroup cap below the VM always wins.
+pub fn usable_mb(total: u64, available: u64, installed: u64, cgroup: Option<u64>) -> u64 {
+    let vm = available.saturating_add(installed.saturating_sub(total));
+    cgroup.map_or(vm, |c| vm.min(c))
 }
 
 /// Smallest `memory.max - memory.current` from our cgroup v2 up to the root.
@@ -461,13 +471,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn usable_memory_excludes_balloon_and_honours_tightest_cgroup() {
+    fn usable_memory_counts_balloon_and_tightest_cgroup() {
         // Pool slot: 29 GiB VM, 27 GiB available, no balloon, no cgroup cap.
-        assert_eq!(usable_mb(27_400, None), 27_400);
-        // Ballooned slot: only what MemAvailable reports (no deflate-on-OOM).
-        assert_eq!(usable_mb(4_400, None), 4_400);
+        assert_eq!(usable_mb(29_577, 27_400, 29_577, None), 27_400);
+        // Idle slot ballooned to 5.5 GiB of 29.5: deflates once work starts.
+        assert_eq!(usable_mb(5_513, 4_400, 29_577, None), 28_464);
         // A cgroup cap below the VM wins.
-        assert_eq!(usable_mb(27_400, Some(8_192)), 8_192);
+        assert_eq!(usable_mb(29_577, 27_400, 29_577, Some(8_192)), 8_192);
         let files = std::collections::HashMap::from([
             ("/sys/fs/cgroup/tenant.slice/memory.max", "17179869184\n"),
             ("/sys/fs/cgroup/tenant.slice/memory.current", "1073741824\n"),
