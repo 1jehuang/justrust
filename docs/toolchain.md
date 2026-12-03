@@ -123,7 +123,7 @@ win on the historical reference loop (`bench/edit-loop.sh` and Desktop).
    build-script cache loses its heuristics. Remote artifact cache.
    *In progress*: the four vendored-C build scripts on Desktop are keyed
    by the C toolchain instead of the host package db and replay from the
-   prebuilt store (FINDINGS 37). Next layers in `docs/c-sysroot.md`.
+   prebuilt store (FINDINGS 37).
 4. **jr-rustc fork.** A resident compiler process per crate that keeps the
    query cache in memory between edits (no dep-graph load/persist, no
    re-expansion of untouched items), early diagnostics streamed to the
