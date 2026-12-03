@@ -25,3 +25,4 @@ toolchain/rustc/**/*.snap.new
 /build/
 /toolchain/resident-inputs/target/
 rustc-ice-*.txt
+/toolchain/resident-inputs/Cargo.lock
