@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::remote_backend::Target;
 use crate::remote_build::PinnedSessionExecutable;
@@ -955,6 +955,55 @@ impl RecoveryBudget {
     }
 }
 
+/// Hosted keys are accepted for only 60 s after connect (docs/remote.md):
+/// after that only the ControlMaster carries authentication.
+const KEY_TTL: Duration = Duration::from_secs(45);
+
+/// A reattach opens a fresh TCP connection (bypassing a possibly wedged
+/// master), but that needs a key the machine still accepts. Hosted keys
+/// expire 60 s after their connect, so a session older than that reattached
+/// with "Permission denied (publickey)" three times and died, and the sync
+/// daemon's next barrier failed with "remote machine did not acknowledge the
+/// sync". With several agents building at once the shared master is dropped
+/// often, so this hit nearly every reattach. An expired key is renewed
+/// first (`reauth`, under the hosted lock), and the renewed master is used.
+fn reattach_command(
+    target: &Target,
+    now: SystemTime,
+    reauth: impl FnOnce(&Target) -> Option<Target>,
+) -> Command {
+    if target.native.is_some() {
+        return target.command();
+    }
+    let fresh_key = target.identity_file().is_none_or(|key| {
+        std::fs::metadata(key)
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| now.duration_since(at).unwrap_or_default() < KEY_TTL)
+    });
+    if fresh_key {
+        return target.fresh_command();
+    }
+    match reauth(target) {
+        Some(renewed) if renewed.dest == target.dest => renewed.command(),
+        _ => target.fresh_command(),
+    }
+}
+
+/// Renew hosted credentials for a reattach. Only for a hosted target.
+fn hosted_reauth(target: &Target) -> Option<Target> {
+    let hosted = crate::remote_hosted::dir().ok()?;
+    if target.identity_file()?.parent()? != hosted {
+        return None;
+    }
+    match crate::remote_hosted::ensure_ready() {
+        Ok(t) => Some(t),
+        Err(e) => {
+            eprintln!("hosted: credential renewal for reattach failed: {e:#}");
+            None
+        }
+    }
+}
+
 fn bridge(target: Target, prefix: String, executable: PinnedSessionExecutable) -> Result<()> {
     check_prefix(&prefix)?;
     executable.validate()?;
@@ -1030,7 +1079,7 @@ fn bridge(target: Target, prefix: String, executable: PinnedSessionExecutable) -
         create = false;
         let script = session_script(mode, &session, &prefix, &executable);
         let mut cmd = if is_reattach {
-            target.fresh_command()
+            reattach_command(&target, SystemTime::now(), hosted_reauth)
         } else {
             target.command()
         };

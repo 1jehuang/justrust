@@ -2456,10 +2456,11 @@ impl Lock {
 }
 
 fn new_key(d: &Path) -> Result<String> {
-    let k = d.join("id_ed25519");
+    // Generate beside the live key and rename over it: a concurrent ssh
+    // (another agent's reattach) must never see the key file missing.
+    let k = d.join("id_ed25519.new");
     let _ = std::fs::remove_file(&k);
-    let _ = std::fs::remove_file(d.join("id_ed25519.pub"));
-    let _ = std::fs::remove_file(d.join("id_ed25519-cert.pub"));
+    let _ = std::fs::remove_file(d.join("id_ed25519.new.pub"));
     let out = Command::new("ssh-keygen")
         .args([
             "-q",
@@ -2482,6 +2483,9 @@ fn new_key(d: &Path) -> Result<String> {
         );
     }
     set_mode(&k, 0o600);
+    let _ = std::fs::remove_file(d.join("id_ed25519-cert.pub"));
+    std::fs::rename(d.join("id_ed25519.new.pub"), d.join("id_ed25519.pub"))?;
+    std::fs::rename(&k, d.join("id_ed25519"))?;
     Ok(std::fs::read_to_string(d.join("id_ed25519.pub"))?
         .trim()
         .to_string())
@@ -2869,6 +2873,46 @@ pub fn check_use() -> Result<Me> {
 
 #[cfg(test)]
 mod tests {
+    /// Concurrent hosted connects (several agents' builds at once) rotate the
+    /// key while another process's reattach reads it. The key must never be
+    /// missing or half written in between.
+    #[test]
+    fn concurrent_key_rotation_never_exposes_a_missing_key() {
+        if std::process::Command::new("ssh-keygen")
+            .arg("-?")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("jr-key-rotate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).unwrap();
+        super::new_key(&d).unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (d, done) = (d.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0;
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    let key = std::fs::read_to_string(d.join("id_ed25519")).unwrap();
+                    assert!(key.contains("END OPENSSH PRIVATE KEY"), "{key:?}");
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        // Serialized like real refreshes (the hosted lock), racing the reader.
+        for _ in 0..5 {
+            let _lock = super::Lock::take(&d).unwrap();
+            let pubkey = super::new_key(&d).unwrap();
+            assert!(pubkey.starts_with("ssh-ed25519 "));
+        }
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(reader.join().unwrap() > 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn connect_timeout_bounds_windows_and_preserves_linux() {
         assert_eq!(

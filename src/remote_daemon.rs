@@ -3422,9 +3422,10 @@ fn barrier(d: &Daemon, st: &mut Sync, link: &Link, run_roots: Option<&[PathBuf]>
         r.barriers.insert(id, tx);
     }
     link.send(&Msg::Barrier { id }, &[])?;
-    let ack = rx
-        .recv_timeout(BARRIER_TIMEOUT)
-        .map_err(|_| anyhow::anyhow!("remote machine did not acknowledge the sync"))?;
+    let ack = rx.recv_timeout(BARRIER_TIMEOUT).map_err(|_| {
+        link.routes.lock().unwrap().barriers.remove(&id);
+        anyhow::anyhow!("remote machine did not acknowledge the sync")
+    })?;
     check_sync_failures(st, &ack, run_roots)
 }
 

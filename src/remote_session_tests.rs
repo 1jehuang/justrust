@@ -665,3 +665,63 @@ fn recovery_schedule_never_catches_up_or_extends_grace_after_slow_failure() {
     assert_eq!(budget.retry(&error, late), None);
     assert_eq!(budget.deadline(), Some(start + GRACE));
 }
+
+fn keyed_target(key: &std::path::Path) -> Target {
+    Target {
+        dest: "ubuntu@203.0.113.7".into(),
+        opts: vec![
+            "-i".into(),
+            key.display().to_string(),
+            "-o".into(),
+            "ControlMaster=auto".into(),
+            "-o".into(),
+            "ControlPath=/h/cm-%C".into(),
+        ],
+        native: None,
+    }
+}
+
+fn args(cmd: &Command) -> Vec<String> {
+    cmd.get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Regression: a reattach more than 60 s after the hosted connect used the
+/// expired key on a fresh connection ("Permission denied (publickey)" x3),
+/// killing the session and failing the daemon's barrier with "remote machine
+/// did not acknowledge the sync".
+#[test]
+fn reattach_with_expired_hosted_key_renews_credentials_first() {
+    let dir = std::env::temp_dir().join(format!(
+        "jr-reattach-key-{}-{}",
+        std::process::id(),
+        token().unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let key = dir.join("id_ed25519");
+    std::fs::write(&key, "k").unwrap();
+    let target = keyed_target(&key);
+    let later = SystemTime::now() + Duration::from_secs(120);
+    let mut asked = 0;
+    let cmd = reattach_command(&target, later, |_| {
+        asked += 1;
+        Some(target.clone())
+    });
+    assert_eq!(asked, 1);
+    // The renewed target's master carries the new authentication.
+    assert!(args(&cmd).contains(&"ControlMaster=auto".to_string()));
+
+    // A key still inside its window reattaches fresh without renewing.
+    let cmd = reattach_command(&target, SystemTime::now(), |_| panic!("no renewal"));
+    assert!(args(&cmd).contains(&"ControlMaster=no".to_string()));
+
+    // A renewal that landed on another machine is not the original session.
+    let cmd = reattach_command(&target, later, |_| {
+        let mut other = target.clone();
+        other.dest = "ubuntu@198.51.100.1".into();
+        Some(other)
+    });
+    assert!(args(&cmd).contains(&"ControlMaster=no".to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

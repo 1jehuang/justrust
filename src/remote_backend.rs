@@ -218,6 +218,14 @@ impl Target {
         c
     }
 
+    /// The `-i` identity file, if any.
+    pub fn identity_file(&self) -> Option<&std::path::Path> {
+        self.opts
+            .windows(2)
+            .find(|w| w[0] == "-i")
+            .map(|w| std::path::Path::new(&w[1]))
+    }
+
     /// `ssh <opts>` for `rsync -e`.
     pub fn rsync_shell(&self) -> String {
         if let Some(endpoint) = &self.native {
