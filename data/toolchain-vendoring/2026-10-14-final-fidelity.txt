@@ -1,5 +1,5 @@
 Final source-vendoring fidelity audit, October 14, 2026
-Audited frozen commit: 6d898a9ea8ab2f2bfb3cac67736b33baf89dce3d
+Audited frozen commit: e32ae55ff3cb64312413670b43a40bcb690d9342
 Verification-only worker. No source edits, staging, commits, original-repository
 changes, compiler activation, or dependency materialization during this audit.
 

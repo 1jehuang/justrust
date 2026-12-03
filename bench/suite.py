@@ -259,7 +259,7 @@ OPTIONAL_SNAPSHOTS = {
         "cwd": "retry-contention",
     },
     "public-cache-cap": {
-        "repos": {"justrust": (ROOT, "96f0e239bc105f798b0e8001fb63f3ddad66a2e7")},
+        "repos": {"justrust": (ROOT, "e1b2469e2a1d64a4e53349857e92bf87c9fdee95")},
         "cwd": "justrust",
     },
     "retry-storm": {
@@ -271,7 +271,7 @@ OPTIONAL_SNAPSHOTS = {
         "repos": {
             "justrust-clean-room": (
                 HOME / "justrust-clean-room",
-                "c7bda805f8886369571bc41e3309f4fd36c0bebb",
+                "dee90b1ffa583d172b908d913721f4e173a677a3",
             ),
         },
         "cwd": "justrust-clean-room",

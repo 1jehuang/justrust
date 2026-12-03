@@ -1,5 +1,5 @@
 Post-mapping complete final-result acceptance
-Final result: f01b651dbea1392fa74f8e5479307b7b968b670c
+Final result: fdee4b3b4e3e3dbd68e038b93a29392479d6dd49
 All requirements were already mapped in docs/toolchain-vendoring-verification.md at this commit BEFORE these commands ran. No src/toolchain/manifests/bench-factor implementation differences from originally tested6d898a9ea.
 Fresh final snapshots were materialized in scratch with fixed f01 Git index and object alternates, so Git-dependent structure checks and normal hosted fixture mirroring use actual final source entries. Live concurrent execution-graph edits were not tested or changed.
 Root971786tmh8: structure/materializer10, fmt, hosted check,439tests(3ignored), strictclippy, installed CLI default, final snapshot diff all passed.
@@ -13,7 +13,7 @@ Earlier noGit hosted Cargo mirror limitation remains documented; this final inde
   "actual_and_final_snapshot_native_identity": "910e39a6c3ef8b6fe54663a4f513213687b9bf4b",
   "directories": 1075,
   "files_or_symlinks": 5591,
-  "final_result": "f01b651dbea1392fa74f8e5479307b7b968b670c",
+  "final_result": "fdee4b3b4e3e3dbd68e038b93a29392479d6dd49",
   "gitlinks": 0,
   "inherited_policy_names": 0,
   "matched_selected_entries": 6666,

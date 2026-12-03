@@ -1,5 +1,5 @@
 Final root acceptance, October 14, 2026
-Frozen source commit:6d898a9ea8ab2f2bfb3cac67736b33baf89dce3d
+Frozen source commit:e32ae55ff3cb64312413670b43a40bcb690d9342
 R1 Source/materializer suite:10 passed on Git working tree, task644232apfg.
 R2 Final archived client: cargo fmt --check, hosted check,439 tests(3ignored), strict all-target clippy passed, task246011zqwl. Actual root crates recompiled in archive, independent of concurrent lib.rs/execution-graph work.
 R3 Installed public CLI: justrust toolchain jr-install --help displays ~/justrust/toolchain/rustc/build/host/stage2. Root tests check default and explicit override. No installation or compiler activation performed.

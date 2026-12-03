@@ -1539,7 +1539,7 @@ compiler/default/permissions/tenant changes or performance promotion were made.
 ## 2026-10-14: native rollout uses a frozen installation source
 
 The native-platform client was validated from the exact committed main snapshot
-`cbeea7d74f122d31d8d40854d9c744bcde6edfc1`, rather than installing unrelated
+`b69b412cd33fbdc37e6d3801ea8c3c4d3ec0833a`, rather than installing unrelated
 in-progress remote sync edits. Local run `20261013-211836511-1314515` passed
 395 tests (zero failed, three ignored, ten binaries) in 37.6 seconds. Its
 slowest test, `depcache_prebuilt::tests::public_publish_fetch_allows_bundle_above_worker_cap`,
@@ -6885,7 +6885,7 @@ claim. Local `check` (`20261013-032741214-3434033`), the override regression
 `cargo install --path . --locked`; all cited build summaries are exported.
 
 At 10:41 UTC, post-repair CI run `38383928546` for source commit
-`e41edabfa6ef688b29d44b9c3b70cb983112d657` completed successfully on all
+`5b8b28599ebe7fd38539139f553051f0e2169c91` completed successfully on all
 five jobs: Linux, arm64 macOS, Intel macOS, Windows and MSRV. Both native
 Mac jobs passed lint, tests, smoke, integration and release execution.
 Linux additionally passed package validation. This checks the committed
@@ -8943,7 +8943,7 @@ which motivated the longer signal. Do not combine the two fixture versions.
 This is deliberately a synthetic failure-confirmation test, not evidence that
 all builds or all rewrite tests became faster.
 
-The real pinned rewrite snapshot is `c7bda805f8886369571bc41e3309f4fd36c0bebb`.
+The real pinned rewrite snapshot is `dee90b1ffa583d172b908d913721f4e173a677a3`.
 It differs from the active dirty checkout that produced 120 failures: the pinned
 snapshot has three failing tests. Its full library suite is therefore a
 real-workload correctness/regression check, not a reproduction of that failure

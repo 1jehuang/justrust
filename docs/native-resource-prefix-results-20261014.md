@@ -20,7 +20,7 @@ Producer section 13 and consumer section 13 pin the exact schema and supersede e
 
 ## Gate chronology and provenance
 
-The immutable `native-resource-authority-baseline-20261014/baseline.json` has checked SHA256 `b12a64c3cf13427f881230cac6b77fe8e2659f607f878cefe04974f59f769452`. It records source commit `629274c73d830676bb0d6a814ae98fd1e5237a17`, compiler SHA256 `f31f9744df6448383327439ad6875bc09531d3b4030cf5b8e934bb80dc1d56c6`, launcher SHA256 `95466164bba3372fee62e475ca1e20164f10d6ac23e3568a371f7e0fc636beba`, and actual selected-six task `856279423o`: six tests, zero failures, 4.754 seconds, matching private metadata. This baseline lacks resource implementation. It cannot certify the new ledger or attachment chain.
+The immutable `native-resource-authority-baseline-20261014/baseline.json` has checked SHA256 `b12a64c3cf13427f881230cac6b77fe8e2659f607f878cefe04974f59f769452`. It records source commit `33a7eb5ccffc71c3c9ab40878e72448408089102`, compiler SHA256 `f31f9744df6448383327439ad6875bc09531d3b4030cf5b8e934bb80dc1d56c6`, launcher SHA256 `95466164bba3372fee62e475ca1e20164f10d6ac23e3568a371f7e0fc636beba`, and actual selected-six task `856279423o`: six tests, zero failures, 4.754 seconds, matching private metadata. This baseline lacks resource implementation. It cannot certify the new ledger or attachment chain.
 
 Historical chronology follows. Each failed/intermediate entry describes that attempt only; final current results are in the next section. Main reported on 2026-10-14:
 

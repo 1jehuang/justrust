@@ -7,8 +7,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-BASE = '4f130cf20aa90de08dc3bcd56da7fd9771dc762f'
-DONOR = 'd332efc26be88a051461b3685e5631aadf8e6d6a'
+BASE = '0d5396478f940d5351b71efc17fcff14cc0903c2'
+DONOR = '6135c601c48f8e096046449e88d96f41a0499d8e'
 FILE = 'toolchain/rustc/compiler/rustc_monomorphize/src/partitioning.rs'
 ROOT = Path(__file__).resolve().parents[1]
 

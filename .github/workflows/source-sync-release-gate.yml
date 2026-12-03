@@ -11,11 +11,11 @@ on:
       baseline_ref:
         description: "Pre-identity/queue stable commit (full immutable SHA)"
         required: true
-        default: f273df4428faf905ec97c735a4ef1b60d59bbb21
+        default: cc19ee2b52e842c6fa379ad7bcb743e736c180ec
       candidate_ref:
         description: "Validated alpha29 stable commit (full immutable SHA)"
         required: true
-        default: 9411dc0c8df5456a1ec6fa4791bd26f6328fcde1
+        default: 77dc4d901b05303fb3dfa35a804b496128ef4c0c
 
 permissions:
   contents: read
@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  HOSTED_CLIENT_REV: c026ee88f391bcf74239efbc061bcca43640c17f
+  HOSTED_CLIENT_REV: b6bda68e7bed8f1ed8f88bc934e4239cd9872813
   RUSTUP_TOOLCHAIN: 1.99.0
   JUSTRUST_NO_UPDATE: "1"
 

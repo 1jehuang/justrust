@@ -1,5 +1,5 @@
 Frozen Cargo acceptance receipt, 2026-10-14
-Requested source: 6d898a9ea8ab2f2bfb3cac67736b33baf89dce3d
+Requested source: e32ae55ff3cb64312413670b43a40bcb690d9342
 Worker: session_dog_1791984196124_c382ca33251215c9
 No source edits, resets, fixture moves, commits, or activation performed.
 Paths are redacted. <archive-root> is an isolated full git archive in scratch.
@@ -14,7 +14,7 @@ Snapshot integrity and caveat
   match frozen expected identity. Initial passing checks are not frozen acceptance.
 - Frozen source extracted with:
   archive=$(mktemp -d "$JCODE_SCRATCH_DIR/final-cargo-6d898a9ea.XXXXXX")
-  git archive 6d898a9ea8ab2f2bfb3cac67736b33baf89dce3d | tar -x -C "$archive"
+  git archive e32ae55ff3cb64312413670b43a40bcb690d9342 | tar -x -C "$archive"
 - Full archive preserves monorepo sources.json, rustc monorepo marker, policies,
   config/manifests, and test fixtures. No nested .git exists.
 - Read-only verification after build matched ALL3084 Cargo blob hashes against

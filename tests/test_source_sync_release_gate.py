@@ -116,7 +116,7 @@ class SourceSyncReleaseGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             result = self.shell(
                 f"root={shlex.quote(str(ROOT))}\n"
-                f"export_source f273df4428faf905ec97c735a4ef1b60d59bbb21 {shlex.quote(temporary)}"
+                f"export_source cc19ee2b52e842c6fa379ad7bcb743e736c180ec {shlex.quote(temporary)}"
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             tree = Path(temporary)

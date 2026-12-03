@@ -1,6 +1,6 @@
 # Final vendoring requirement-to-result verification
 
-Source under test: `6d898a9ea8ab2f2bfb3cac67736b33baf89dce3d`, October 14, 2026.
+Source under test: `e32ae55ff3cb64312413670b43a40bcb690d9342`, October 14, 2026.
 This verifies the completed migration, not concurrent execution-graph work.
 Compiler sources stayed unchanged. Client and Cargo acceptance used clean Git
 archives after another session began editing their working-tree sources.
