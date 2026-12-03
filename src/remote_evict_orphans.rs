@@ -353,6 +353,81 @@ pub fn sweep_tmp(dir: &Path, max_age: Duration, now: SystemTime, probe: &dyn Pro
     removed
 }
 
+/// A hosted mirror namespace (`~/.justrust-mirror/<token>`) with no change
+/// this long belongs to a sync daemon that is gone: each daemon picks a fresh
+/// random token, so nothing ever reuses an abandoned one.
+pub const MIRROR_NAMESPACE_MAX_AGE: Duration = Duration::from_secs(3 * 24 * 3600);
+
+fn is_namespace_token(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Newest change in a namespace: the dir (touched on every daemon connect),
+/// its mirrored home paths, and each root's top level and build dir.
+fn namespace_last_change(dir: &Path) -> u64 {
+    fn walk(p: &Path, depth: usize, newest: &mut u64) {
+        *newest = (*newest).max(mtime(p));
+        if depth == 0 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(p) else { return };
+        for e in rd.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                walk(&e.path(), depth - 1, newest);
+            } else if let Ok(m) = e.metadata() {
+                *newest = (*newest).max(m.modified().ok().map_or(0, |t| {
+                    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+                }));
+            }
+        }
+    }
+    let mut newest = 0;
+    walk(dir, 6, &mut newest);
+    newest
+}
+
+/// Remove abandoned hosted mirror namespaces under `dir`: only 32-hex-digit
+/// token dirs owned by this user, idle for `max_age`, that no process uses.
+/// Returns (removed, bytes).
+pub fn sweep_mirror_namespaces(
+    dir: &Path,
+    max_age: Duration,
+    now: SystemTime,
+    probe: &dyn Probe,
+) -> (usize, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::geteuid() };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let now_s = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (mut removed, mut bytes) = (0, 0);
+    for e in rd.flatten() {
+        let name = e.file_name();
+        if !name.to_str().is_some_and(is_namespace_token) {
+            continue;
+        }
+        let path = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !m.is_dir() || m.file_type().is_symlink() || m.uid() != uid {
+            continue;
+        }
+        if namespace_last_change(&path).saturating_add(max_age.as_secs()) > now_s
+            || probe.in_use_by_other(&path)
+        {
+            continue;
+        }
+        let size = probe.size(&path);
+        if std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+            bytes += size;
+        }
+    }
+    (removed, bytes)
+}
+
 /// Extract referenced toolchain IDs from `.slots.json` and `toolchain-policy.json`.
 /// Returns `None` if `.slots.json` exists but cannot be parsed (fail closed).
 fn protected_toolchains(justrust_home: &Path) -> Option<std::collections::HashSet<String>> {
@@ -629,6 +704,41 @@ mod tests {
         assert!(!base.join("r-old-2").exists());
         assert!(base.join("r-keep-old").exists());
         assert!(base.join("r-new").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn mirror_namespace_sweep_removes_only_abandoned_unused_tokens() {
+        let base = super::super::tests::scratch("orphan-ns");
+        let now = SystemTime::now();
+        let old = now - MIRROR_NAMESPACE_MAX_AGE - Duration::from_secs(3600);
+        let tok = |c: char| std::iter::repeat_n(c, 32).collect::<String>();
+        let (gone, busy, fresh_inside) = (tok('a'), tok('b'), tok('c'));
+        for name in [&gone, &busy, &fresh_inside, &"not-a-token".to_string()] {
+            let f = base.join(name).join("home/u/proj/src/lib.rs");
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, "x").unwrap();
+            let mut p = f.as_path();
+            loop {
+                std::fs::File::open(p).unwrap().set_modified(old).unwrap();
+                if p == base.join(name) {
+                    break;
+                }
+                p = p.parent().unwrap();
+            }
+        }
+        // A sync daemon just pushed a source file deep inside.
+        std::fs::File::open(base.join(&fresh_inside).join("home/u/proj/src/lib.rs"))
+            .unwrap()
+            .set_modified(now)
+            .unwrap();
+        let probe = P(secs(now), vec![base.join(&busy).join("home/u/proj")]);
+        let (n, _) = sweep_mirror_namespaces(&base, MIRROR_NAMESPACE_MAX_AGE, now, &probe);
+        assert_eq!(n, 1);
+        assert!(!base.join(&gone).exists());
+        assert!(base.join(&busy).exists());
+        assert!(base.join(&fresh_inside).exists());
+        assert!(base.join("not-a-token").exists());
         std::fs::remove_dir_all(&base).unwrap();
     }
 

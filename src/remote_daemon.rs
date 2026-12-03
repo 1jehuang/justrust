@@ -2111,7 +2111,7 @@ fn save_active_prefix(prefix: &str) {
 /// Checkpoints cannot exclude another writer after a build has started.
 fn hosted_mirror_script(namespace: &str) -> String {
     format!(
-        "mkdir -p ~/.justrust-mirror/{namespace} && cd ~/.justrust-mirror/{namespace} && pwd -P"
+        "mkdir -p ~/.justrust-mirror/{namespace} && cd ~/.justrust-mirror/{namespace} && touch . && pwd -P"
     )
 }
 

@@ -1051,6 +1051,19 @@ pub fn sweep_sent(dry: bool, log: &mut dyn FnMut(String)) {
     if tmps > 0 {
         log(format!("evict: pruned {tmps} stale build temp entries"));
     }
+    if let Some(user_home) = dirs::home_dir() {
+        let (n, bytes) = orphans::sweep_mirror_namespaces(
+            &user_home.join(".justrust-mirror"),
+            orphans::MIRROR_NAMESPACE_MAX_AGE,
+            now,
+            &System,
+        );
+        if n > 0 {
+            log(format!(
+                "evict: pruned {n} abandoned hosted mirror namespaces ({bytes} bytes)"
+            ));
+        }
+    }
     let tcs = orphans::sweep_toolchains(&home, orphans::TOOLCHAIN_MAX_AGE, now, &System);
     if tcs > 0 {
         log(format!(
