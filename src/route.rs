@@ -169,7 +169,8 @@ fn unsupported_hosted_target(args: &[OsString], env_target: Option<OsString>) ->
                         crate::msvc_tools::supported(t)
                             || crate::arm64_tools::supported(t)
                             || (crate::ios_tools::supported(t) && ios_sdk_selected())
-                            || (t == crate::remote_windows::MACOS_TARGET && macos_platform_selected())
+                            || (t == crate::remote_windows::MACOS_TARGET
+                                && macos_platform_selected())
                     })
                     && routable_build(&strings))
                 && !(windows_compile && target == crate::cross_tools::WINDOWS_GNU)
