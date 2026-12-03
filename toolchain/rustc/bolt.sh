@@ -43,6 +43,19 @@ driver=$(ls "$out"/lib/librustc_driver-*.so)
 orig=$prof/librustc_driver.orig.so
 cp "$driver" "$orig"
 
+# JR_BOLT_PROFILE: a YAML profile written by an earlier run (-w below).
+# Training an instrumented compiler takes ~1h50m on hosted; a cached
+# profile applied with stale matching (block hashes, not raw offsets)
+# takes minutes, like the cached PGO profile (JR_PGO_PROFILE).
+if [ -n "${JR_BOLT_PROFILE:-}" ] && [ -s "$JR_BOLT_PROFILE" ]; then
+  echo "bolt: optimizing with cached profile $JR_BOLT_PROFILE" >&2
+  "$bolt_dir/llvm-bolt" "$orig" -data "$JR_BOLT_PROFILE" --infer-stale-profile \
+    -o "$driver" "${opt_flags[@]}" 2> "$prof/bolt.log"
+  rm -f "$orig"
+  echo "bolt: done -> $out/bin/rustc" >&2
+  exit 0
+fi
+
 echo "bolt: instrumenting $(basename "$driver")" >&2
 "$bolt_dir/llvm-bolt" -instrument "$orig" \
   --instrumentation-file="$prof/prof" --instrumentation-file-append-pid \
@@ -55,6 +68,6 @@ JR_TRAIN_ONLY=1 JR_TRAIN_RUSTC=$out/bin/rustc \
 
 echo "bolt: optimizing" >&2
 "$bolt_dir/llvm-bolt" "$orig" -data "$prof/merged.fdata" -o "$driver" \
-  "${opt_flags[@]}" 2> "$prof/bolt.log"
+  "${opt_flags[@]}" -w "$prof/profile.yaml" 2> "$prof/bolt.log"
 rm -f "$orig"
 echo "bolt: done -> $out/bin/rustc" >&2
