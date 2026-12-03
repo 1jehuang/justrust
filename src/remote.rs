@@ -83,6 +83,36 @@ pub struct Probe {
     pub agent_binary_changed_at: Option<u64>,
     #[serde(default)]
     pub versions: Vec<Version>,
+    /// The filesystem holding the build roots (`$HOME`), which on hosted is
+    /// a separate data disk (`/work`), not `/`.
+    #[serde(default)]
+    pub build_disk: Option<BuildDisk>,
+    /// Hypervisor product (`Cloud Hypervisor`, `Amazon EC2`), from DMI.
+    #[serde(default)]
+    pub virt: Option<String>,
+    /// The machine is a slot microVM on a shared pool host.
+    #[serde(default)]
+    pub pool_slot: bool,
+    /// Tightest cgroup v2 `memory.max` above the session, in GiB, when set.
+    /// The VM's own memory (`mem_total_gb`) is the hard tenant limit.
+    #[serde(default)]
+    pub mem_limit_gb: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct BuildDisk {
+    pub mount: String,
+    pub total_gb: f64,
+    pub free_gb: f64,
+}
+
+impl BuildDisk {
+    pub fn used_pct(&self) -> f64 {
+        if self.total_gb <= 0.0 {
+            return 0.0;
+        }
+        100.0 * (1.0 - self.free_gb / self.total_gb)
+    }
 }
 
 /// One named version reported by a build machine (`rustc`, `wild`, `os`).
@@ -426,8 +456,20 @@ fn collect_hosted(probe: bool) -> Status {
         out.spot = p.spot;
         out.public_ip = h.address.clone();
     }
+    out.state = hosted_state(&out.state, &h, out.probe.as_ref());
     out.hosted = Some(h);
     out
+}
+
+/// The host endpoint reports only dedicated EC2 instances: a pool slot has
+/// none, so it says `absent` while a session is open on that slot.
+fn hosted_state(api: &str, h: &crate::remote_hosted::HostedStatus, p: Option<&Probe>) -> String {
+    let pooled = h.pool.is_some() || p.is_some_and(|p| p.ok && p.pool_slot);
+    if api == "absent" && h.connected && pooled {
+        "running".into()
+    } else {
+        api.into()
+    }
 }
 
 fn collect_aws(probe: bool) -> Status {
@@ -736,7 +778,7 @@ if [ "$os" = "Darwin" ]; then
       used=(a+w+c)*p;
       printf "%.2f %.2f\n", t/1073741824, used/1073741824
     }'
-  df -k / 2>/dev/null | tail -1 | awk '{gsub(/%/,"",$5); print $5}'
+  df -Pk "$HOME" 2>/dev/null | tail -1 | awk '{gsub(/%/,"",$5); print $5}'
   (rustc --version 2>/dev/null || echo none)
   echo ready
   echo -
@@ -752,7 +794,7 @@ else
   nproc
   cut -d' ' -f1 /proc/loadavg
   awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}END{printf "%.2f %.2f\n", t/1048576, (t-a)/1048576}' /proc/meminfo
-  df --output=pcent / | tail -1 | tr -dc 0-9; echo
+  df --output=pcent "$HOME" | tail -1 | tr -dc 0-9; echo
   (~/.cargo/bin/rustc --version 2>/dev/null || rustc --version 2>/dev/null || echo none)
   test -f /var/lib/justrust/ready -o -f /opt/jcode-build/ready && echo ready || echo setup
   if [ -f /var/lib/justrust/idle-left ]; then cat /var/lib/justrust/idle-left
@@ -802,6 +844,17 @@ fi
 for t in cc clang mold ld.lld ld; do
   command -v $t >/dev/null 2>&1 && v $t "$($t --version 2>/dev/null | head -1)"
 done
+df -Pk "$HOME" 2>/dev/null | awk 'NR==2{printf "build-disk\t%s\t%s\t%s\n",$6,$2,$4}'
+if [ "$(uname -s)" = Linux ]; then
+  grep -qw pool-slot /proc/cmdline 2>/dev/null && printf 'pool-slot\t1\n'
+  vt=$(cat /sys/class/dmi/id/product_name 2>/dev/null); [ -n "$vt" ] && printf 'virt\t%s\n' "$vt"
+  cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null); d="/sys/fs/cgroup$cg"; lim=
+  while [ -n "$cg" ] && [ "${#d}" -ge 14 ]; do
+    if [ -r "$d/memory.max" ]; then x=$(cat "$d/memory.max"); case "$x" in ''|max) ;; *) if [ -z "$lim" ] || [ "$x" -lt "$lim" ]; then lim=$x; fi;; esac; fi
+    [ "$d" = /sys/fs/cgroup ] && break; d=${d%/*}
+  done
+  [ -n "$lim" ] && printf 'mem-limit\t%s\n' "$lim"
+fi
 if [ -r /etc/os-release ]; then v os "$(. /etc/os-release; echo "$PRETTY_NAME")"
 else v os "$(sw_vers -productName 2>/dev/null) $(sw_vers -productVersion 2>/dev/null)"; fi
 v kernel "$(uname -r)"
@@ -904,9 +957,42 @@ fn fill_probe(p: &mut Probe, res: Result<std::process::Output>) {
                 .skip(13)
                 .find_map(|line| line.strip_prefix("agent-mtime\t")?.parse().ok());
             p.versions = l.iter().skip(13).filter_map(|l| version_line(l)).collect();
+            parse_tagged(p, &l);
         }
         Ok(o) => p.error = Some(first_line(&String::from_utf8_lossy(&o.stderr))),
         Err(e) => p.error = Some(first_line(&e.to_string())),
+    }
+}
+
+/// Tagged probe lines after the fixed ones: build disk, VM kind, limits.
+fn parse_tagged(p: &mut Probe, lines: &[&str]) {
+    const KIB_PER_GIB: f64 = 1024.0 * 1024.0;
+    for line in lines.iter().skip(13) {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f.as_slice() {
+            ["build-disk", mount, total, free] => {
+                if let (Ok(t), Ok(fr)) = (total.parse::<f64>(), free.parse::<f64>()) {
+                    p.build_disk = Some(BuildDisk {
+                        mount: mount
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(256)
+                            .collect(),
+                        total_gb: t / KIB_PER_GIB,
+                        free_gb: fr / KIB_PER_GIB,
+                    });
+                }
+            }
+            ["pool-slot", "1"] => p.pool_slot = true,
+            ["virt", v] => {
+                p.virt = Some(v.chars().filter(|c| !c.is_control()).take(64).collect())
+                    .filter(|v: &String| !v.trim().is_empty());
+            }
+            ["mem-limit", b] => {
+                p.mem_limit_gb = b.parse::<f64>().ok().map(|b| b / (1u64 << 30) as f64);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1001,6 +1087,27 @@ fn render_hosted(o: &mut String, s: &Status) {
     }
     if let Some(a) = &s.host {
         let _ = writeln!(o, "  address: {a}");
+    }
+    let pool_vm = s.probe.as_ref().is_some_and(|p| p.pool_slot);
+    if h.pool.is_some() || pool_vm {
+        let vm = s
+            .probe
+            .as_ref()
+            .and_then(|p| p.virt.as_deref())
+            .map(|v| format!(", {v} microVM"))
+            .unwrap_or_else(|| ", microVM".into());
+        match &h.pool {
+            Some(p) => {
+                let _ = writeln!(
+                    o,
+                    "  machine: shared pool slot {} on host {} ({} vCPU billed share{vm})",
+                    p.slot, p.host_id, p.vcpus
+                );
+            }
+            None => {
+                let _ = writeln!(o, "  machine: shared pool slot{vm}");
+            }
+        }
     }
     if let Some(t) = &s.instance_type {
         let _ = writeln!(
@@ -1108,6 +1215,19 @@ fn render_aws_header(o: &mut String, s: &Status) {
     }
 }
 
+/// Used and usable memory. On a pool slot the VM size is the tenant limit
+/// (fixed by the hypervisor); a cgroup cap below it is shown too.
+fn memory_line(p: &Probe, used: f64, total: f64) -> String {
+    let mut line = format!("memory {used:.1} / {total:.1} GiB");
+    if p.pool_slot {
+        line.push_str(" (this slot's VM limit, not the pool host's RAM)");
+    }
+    if let Some(l) = p.mem_limit_gb.filter(|l| *l < total) {
+        let _ = write!(line, ", cgroup limit {l:.1} GiB");
+    }
+    line
+}
+
 fn render_probe(o: &mut String, s: &Status, p: &Probe) {
     {
         if p.ok {
@@ -1118,9 +1238,18 @@ fn render_probe(o: &mut String, s: &Status, p: &Probe) {
                 let _ = writeln!(o, "  {c} cores, load {l:.2}");
             }
             if let (Some(u), Some(t)) = (p.mem_used_gb, p.mem_total_gb) {
-                let _ = writeln!(o, "  memory {u:.1} / {t:.1} GiB");
+                let _ = writeln!(o, "  {}", memory_line(p, u, t));
             }
-            if let Some(d) = p.disk_used_pct {
+            if let Some(b) = &p.build_disk {
+                let _ = writeln!(
+                    o,
+                    "  disk {:.0}% used, {:.0} of {:.0} GiB free on {} (build roots)",
+                    b.used_pct(),
+                    b.free_gb,
+                    b.total_gb,
+                    b.mount
+                );
+            } else if let Some(d) = p.disk_used_pct {
                 let _ = writeln!(o, "  disk {d:.0}% used");
             }
             match p.temp_c {
@@ -2083,6 +2212,91 @@ mod tests {
             ..s
         };
         assert!(render_text(&s).contains("machine: c7i.8xlarge in us-west-2\n"));
+    }
+
+    #[test]
+    fn pool_slot_probe_reports_vm_limit_build_disk_and_running_state() {
+        // Real hosted pool slot output (2026-12-03): no IMDS, /work data disk.
+        let out = "96\n8.0\n28.88 2.10\n86\nrustc 1.99.1\nready\n-\n11700\n-\n\n\n\nLinux x86_64\n\
+                   v\tos\tUbuntu 24.04 LTS\n\
+                   build-disk\t/work\t792856576\t125829120\n\
+                   pool-slot\t1\n\
+                   virt\tCloud Hypervisor\n\
+                   mem-limit\t17179869184\n";
+        let mut p = Probe::default();
+        fill_probe(
+            &mut p,
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::default(),
+                stdout: out.into(),
+                stderr: vec![],
+            }),
+        );
+        assert!(p.pool_slot);
+        assert_eq!(p.virt.as_deref(), Some("Cloud Hypervisor"));
+        assert_eq!(p.mem_limit_gb, Some(16.0));
+        let b = p.build_disk.clone().unwrap();
+        assert_eq!(b.mount, "/work");
+        assert_eq!(b.free_gb.round(), 120.0);
+        assert_eq!(b.used_pct().round(), 84.0);
+        assert_eq!(p.instance_type, None);
+
+        let mut h = crate::remote_hosted::HostedStatus {
+            connected: true,
+            ..Default::default()
+        };
+        assert_eq!(hosted_state("absent", &h, Some(&p)), "running");
+        assert_eq!(hosted_state("absent", &h, None), "absent");
+        h.pool = Some(crate::remote_hosted::PoolSlot {
+            host_id: "i-0957661b96bb76672".into(),
+            slot: 3,
+            vcpus: 16,
+        });
+        assert_eq!(hosted_state("absent", &h, None), "running");
+        h.connected = false;
+        assert_eq!(hosted_state("absent", &h, Some(&p)), "absent");
+        h.connected = true;
+
+        let s = Status {
+            configured: true,
+            backend: "hosted".into(),
+            state: "running".into(),
+            probe: Some(p),
+            hosted: Some(h),
+            ..Default::default()
+        };
+        let t = render_text(&s);
+        assert!(t.contains("machine running"), "{t}");
+        assert!(
+            t.contains("machine: shared pool slot 3 on host i-0957661b96bb76672 (16 vCPU billed share, Cloud Hypervisor microVM)"),
+            "{t}"
+        );
+        assert!(
+            t.contains("memory 2.1 / 28.9 GiB (this slot's VM limit"),
+            "{t}"
+        );
+        assert!(t.contains("cgroup limit 16.0 GiB"), "{t}");
+        assert!(
+            t.contains("disk 84% used, 120 of 756 GiB free on /work (build roots)"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn pool_slot_parse_rejects_malformed_values() {
+        let ok = serde_json::json!({"host_id": "i-0abc", "slot": 2, "vcpus": 16});
+        assert_eq!(
+            crate::remote_hosted::PoolSlot::parse(&ok).map(|p| (p.slot, p.vcpus)),
+            Some((2, 16))
+        );
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!({"host_id": "i-0\u{1b}[2J", "slot": 2, "vcpus": 16}),
+            serde_json::json!({"host_id": "i-0abc", "slot": 0, "vcpus": 16}),
+            serde_json::json!({"host_id": "i-0abc", "slot": 2}),
+        ] {
+            assert_eq!(crate::remote_hosted::PoolSlot::parse(&bad), None, "{bad}");
+        }
     }
 
     #[test]

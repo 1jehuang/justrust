@@ -151,16 +151,47 @@ pub fn memory_jobs(requested: usize, avail_gib: u64, per_job_gib: u64) -> usize 
     requested.max(1).min(fit)
 }
 
+/// Memory a new harness can use, in GiB: `MemAvailable`, plus what a hosted
+/// balloon holds of installed memory (an idle slot deflates on demand),
+/// capped by the tightest cgroup `memory.max - memory.current` above us.
+/// On a hosted pool slot the VM's installed memory is the tenant limit.
 fn mem_available_gib() -> Option<u64> {
-    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = s
-        .lines()
-        .find(|l| l.starts_with("MemAvailable:"))?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()?;
-    Some(kb / (1024 * 1024))
+    let m = crate::procfs::meminfo()?;
+    let installed = crate::procfs::installed_mb().unwrap_or(m.total_mb);
+    let cg = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|c| cgroup_headroom_mb(&c, &|p| std::fs::read_to_string(p).ok()));
+    Some(usable_mb(m.total_mb, m.available_mb, installed, cg) / 1024)
+}
+
+pub fn usable_mb(total: u64, available: u64, installed: u64, cgroup: Option<u64>) -> u64 {
+    let vm = available.saturating_add(installed.saturating_sub(total));
+    cgroup.map_or(vm, |c| vm.min(c))
+}
+
+/// Smallest `memory.max - memory.current` from our cgroup v2 up to the root.
+pub fn cgroup_headroom_mb(proc_cgroup: &str, read: &dyn Fn(&str) -> Option<String>) -> Option<u64> {
+    let rel = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
+    let mut dir = format!("/sys/fs/cgroup{}", rel.trim_end_matches('/'));
+    let mut best: Option<u64> = None;
+    loop {
+        let max = read(&format!("{dir}/memory.max")).and_then(|s| s.trim().parse::<u64>().ok());
+        if let Some(max) = max {
+            let cur = read(&format!("{dir}/memory.current"))
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let room = max.saturating_sub(cur) >> 20;
+            best = Some(best.map_or(room, |b| b.min(room)));
+        }
+        if dir == "/sys/fs/cgroup" {
+            break;
+        }
+        match dir.rfind('/') {
+            Some(i) if i >= "/sys/fs/cgroup".len() => dir.truncate(i),
+            _ => break,
+        }
+    }
+    best
 }
 
 /// Split out `-j N` / `--jobs N` / `--jobs=N` / `-jN` before `--`.
@@ -427,6 +458,30 @@ fn run_local(args: Vec<String>) -> Result<i32> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn usable_memory_counts_balloon_and_tightest_cgroup() {
+        // Pool slot: 29 GiB VM, 27 GiB available, no balloon, no cgroup cap.
+        assert_eq!(usable_mb(29_577, 27_400, 29_577, None), 27_400);
+        // Idle slot ballooned to 5.5 GiB of 29.5 installed: deflates on demand.
+        assert_eq!(usable_mb(5_513, 4_400, 29_577, None), 28_464);
+        // A cgroup cap below the VM wins.
+        assert_eq!(usable_mb(29_577, 27_400, 29_577, Some(8_192)), 8_192);
+        let files = std::collections::HashMap::from([
+            ("/sys/fs/cgroup/tenant.slice/memory.max", "17179869184\n"),
+            ("/sys/fs/cgroup/tenant.slice/memory.current", "1073741824\n"),
+            ("/sys/fs/cgroup/tenant.slice/run.scope/memory.max", "max\n"),
+        ]);
+        let read = |p: &str| files.get(p).map(|s| s.to_string());
+        assert_eq!(
+            cgroup_headroom_mb("0::/tenant.slice/run.scope\n", &read),
+            Some(15 * 1024)
+        );
+        assert_eq!(
+            cgroup_headroom_mb("0::/system.slice/ssh.service\n", &read),
+            None
+        );
+        assert_eq!(cgroup_headroom_mb("", &read), None);
+    }
     #[test]
     fn help_is_detected_before_double_dash_only() {
         assert!(wants_help(&["--help".into()]));

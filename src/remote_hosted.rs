@@ -11,6 +11,7 @@
 //!   id_ed25519(.pub)  fresh key per connect, valid for 60 s on the server
 //!   known_hosts       exactly the host keys the API returned
 //!   state.json        {address, user, port, ready_at}
+//!   pool.json         {host_id, slot, vcpus} when the session is a pool slot
 //!   cm-%C             ssh ControlMaster, kept 10 minutes after last use
 //! ```
 //!
@@ -1639,6 +1640,9 @@ pub struct HostedStatus {
     /// A live local SSH master or authenticated native daemon link.
     pub connected: bool,
     pub error: Option<String>,
+    /// The pool slot of the current session (local state, not the API).
+    #[serde(default)]
+    pub pool: Option<PoolSlot>,
 }
 
 const STATUS_TTL_S: u64 = 30;
@@ -1671,6 +1675,7 @@ pub fn status_cached(refresh: bool) -> HostedStatus {
     };
     s.connected = transport_alive();
     s.address = load_state().map(|st| st.address);
+    s.pool = load_pool();
     s
 }
 
@@ -1687,6 +1692,7 @@ pub fn status() -> HostedStatus {
         at: now(),
         connected: transport_alive(),
         address: load_state().map(|st| st.address),
+        pool: load_pool(),
         ..Default::default()
     };
     let r = (|| -> Result<()> {
@@ -1767,6 +1773,44 @@ pub struct Ready {
     pub ssh_certificate: Option<String>,
     pub native: Option<NativeOffer>,
     pub native_only: Option<NativeOnlyOffer>,
+    /// The shared-pool slot serving this session (`pool` in the connect
+    /// answer). Pool sessions have no dedicated EC2 instance, so the host
+    /// status endpoint reports `absent` for them.
+    pub pool: Option<PoolSlot>,
+}
+
+/// A slot on a shared pool host: a microVM, not a dedicated instance.
+/// `vcpus` is the billed share; the guest may see more CPUs and borrow idle
+/// host cores.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoolSlot {
+    pub host_id: String,
+    pub slot: u32,
+    pub vcpus: u32,
+}
+
+impl PoolSlot {
+    /// Only well-formed values: never echo arbitrary server text to a terminal.
+    pub fn parse(v: &serde_json::Value) -> Option<PoolSlot> {
+        let host_id = v["host_id"].as_str()?;
+        let ok = host_id.len() <= 64
+            && !host_id.is_empty()
+            && host_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-');
+        let small = |x: &serde_json::Value| x.as_u64().filter(|n| (1..=4096).contains(n));
+        Some(PoolSlot {
+            host_id: ok.then(|| host_id.to_string())?,
+            slot: small(&v["slot"])? as u32,
+            vcpus: small(&v["vcpus"])? as u32,
+        })
+    }
+}
+
+/// The pool slot recorded at the last connect, if the session is pooled.
+pub fn load_pool() -> Option<PoolSlot> {
+    let b = std::fs::read(dir().ok()?.join("pool.json")).ok()?;
+    serde_json::from_slice(&b).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1986,6 +2030,7 @@ fn parse_ready_for_platform(b: &Value, expected: &str) -> Result<Ready> {
         ssh_certificate: b["ssh_certificate"].as_str().map(str::to_owned),
         credits: Credits::from(&b["credits"]),
         builds: Builds::from(&b["builds"]),
+        pool: PoolSlot::parse(&b["pool"]),
         fleet_version: b["fleet_version"]
             .as_str()
             .filter(|v| {
@@ -2668,6 +2713,7 @@ fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target>
             }
             // A stale master for another address must not shadow the new one.
             let _ = std::fs::remove_file(d.join("state.json"));
+            let _ = std::fs::remove_file(d.join("pool.json"));
             let _ = std::fs::remove_file(d.join("status.json"));
             let direct = target(&d, &r.user, &r.address, r.port);
             let native = if native_mode == Some(false) {
@@ -2738,6 +2784,12 @@ fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target>
                 tunnel,
             };
             write_private(&d.join("state.json"), &serde_json::to_vec_pretty(&st)?)?;
+            match &r.pool {
+                Some(p) => write_private(&d.join("pool.json"), &serde_json::to_vec(p)?)?,
+                None => {
+                    let _ = std::fs::remove_file(d.join("pool.json"));
+                }
+            }
             let _ = std::fs::remove_file(d.join("fleet-version"));
             if let Some(v) = &r.fleet_version {
                 let _ = std::fs::write(d.join("fleet-version"), v);
