@@ -20,8 +20,11 @@ Runs on hosted builds by default; --local runs on this machine. Paths are
 relative to the current directory (the workspace is synced to hosted).
 Other arguments go to tlc2.TLC (-deadlock, -depth, -dump, ...).
 
-Unless given, -workers is the CPU count and the JVM heap (-Xmx) is 75% of the
-usable memory, capped at 29 GiB (the hosted slot limit). Override with
+Unless given, -workers is the CPU count and the JVM memory budget is 75% of
+the usable memory, capped at 29 GiB (the hosted slot limit): a third is heap
+(-Xmx), two thirds direct memory for TLC's off-heap fingerprint set (the
+JVM's default direct limit equals -Xmx, which doubled the footprint and got
+large models OOM-killed). Override with
 -workers N, JUSTRUST_TLC_HEAP_MB, or JUSTRUST_TLC_WORKERS. A pinned JRE and
 tla2tools.jar are installed (sha256-checked) on the running machine if
 missing. The full TLC log is saved and its path printed.
@@ -246,6 +249,21 @@ fn install(dir: &std::path::Path) -> Result<(PathBuf, PathBuf)> {
     Ok((java, jar))
 }
 
+/// On a hosted agent, stop TLC a minute before the hosted run cap
+/// (`JUSTRUST_REMOTE_MAX_RUN_SECS`, default 30 min) so the client still gets
+/// a verdict with the progress reached instead of a bare kill.
+fn run_deadline() -> Option<std::time::Duration> {
+    std::env::var_os(crate::route::ON_AGENT)?;
+    let cap = std::env::var("JUSTRUST_REMOTE_MAX_RUN_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(30 * 60);
+    Some(std::time::Duration::from_secs(
+        cap.saturating_sub(90).max(30),
+    ))
+}
+
 fn fmt_n(n: Option<u64>) -> String {
     n.map_or("?".into(), |n| n.to_string())
 }
@@ -277,28 +295,45 @@ pub fn run_local(args: Vec<String>) -> Result<i32> {
     let targs = tlc_args(&spec, rest, workers, &meta.display().to_string());
     let log = dir.join("last.log");
     let start = Instant::now();
-    eprintln!("justrust verify: tlc {} (heap {heap} MiB)", targs.join(" "));
-    let out = Command::new(&java)
+    eprintln!(
+        "justrust verify: tlc {} (JVM budget {heap} MiB)",
+        targs.join(" ")
+    );
+    std::fs::create_dir_all(&dir)?;
+    let logf = std::fs::File::create(&log)?;
+    let child = Command::new(&java)
         .arg("-XX:+UseParallelGC")
-        .arg(format!("-Xmx{heap}m"))
+        .arg(format!("-Xmx{}m", heap / 3))
+        .arg(format!("-XX:MaxDirectMemorySize={}m", heap - heap / 3))
         .arg("-cp")
         .arg(&jar)
         .arg("tlc2.TLC")
         .args(&targs)
-        .output()
+        .stdout(logf.try_clone()?)
+        .stderr(logf)
+        .spawn()
         .context("failed to run java");
+    let deadline = run_deadline();
+    let mut timed_out = false;
+    let status = child.and_then(|mut c| {
+        loop {
+            if let Some(st) = c.try_wait()? {
+                break Ok(st);
+            }
+            if deadline.is_some_and(|d| start.elapsed() >= d) {
+                timed_out = true;
+                let _ = c.kill();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    });
     let _ = std::fs::remove_dir_all(&meta);
-    let out = out?;
+    let status = status?;
     let elapsed = start.elapsed().as_secs_f64();
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let _ = std::fs::write(&log, &text);
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
     let s = parse_tlc_output(&text);
     #[cfg(unix)]
-    let signal = std::os::unix::process::ExitStatusExt::signal(&out.status);
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
     #[cfg(not(unix))]
     let signal: Option<i32> = None;
     let stats = format!(
@@ -313,10 +348,10 @@ pub fn run_local(args: Vec<String>) -> Result<i32> {
             eprintln!("  | {l}");
         }
     };
-    match verdict(out.status.code(), signal, &s) {
+    match verdict(status.code(), signal, &s) {
         TlcVerdict::Ok => {
             println!(
-                "justrust verify: ok: {spec}: no error, {stats}, in {elapsed:.1}s (workers {workers}, heap {heap} MiB)"
+                "justrust verify: ok: {spec}: no error, {stats}, in {elapsed:.1}s (workers {workers}, JVM budget {heap} MiB)"
             );
             Ok(0)
         }
@@ -351,7 +386,12 @@ pub fn run_local(args: Vec<String>) -> Result<i32> {
         TlcVerdict::Killed => {
             tail();
             eprintln!(
-                "justrust verify: KILLED: {spec}: TLC died{} after {elapsed:.1}s ({stats}, heap {heap} MiB). Likely out of memory: lower JUSTRUST_TLC_HEAP_MB or the model size",
+                "justrust verify: KILLED: {spec}: TLC {}{} after {elapsed:.1}s ({stats}, JVM budget {heap} MiB). Likely out of memory: lower JUSTRUST_TLC_HEAP_MB or the model size",
+                if timed_out {
+                    "stopped at the hosted run time cap"
+                } else {
+                    "died"
+                },
                 signal.map_or(String::new(), |s| format!(" with signal {s}"))
             );
             Ok(137)
@@ -363,7 +403,7 @@ pub fn run_local(args: Vec<String>) -> Result<i32> {
             tail();
             eprintln!(
                 "justrust verify: ERROR: {spec}: TLC failed before a verdict (exit {}) in {elapsed:.1}s. Full log: {}",
-                out.status.code().unwrap_or(-1),
+                status.code().unwrap_or(-1),
                 log.display()
             );
             Ok(1)
