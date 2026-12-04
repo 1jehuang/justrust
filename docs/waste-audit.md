@@ -1,0 +1,199 @@
+# Static waste and architecture audit (2026-12-03)
+
+Read-only audit. No new builds were run. Source: every
+`~/.justrust/runs/*/summary.json` with `start` in the last 60 days
+(2026-10-04 .. 2026-12-03), 63,412 runs, 440.8 h of recorded wall time.
+Runs from isolated bench homes and from hosted machines' own indexes are not
+included, so hosted numbers are the client-visible view.
+
+Caveat: hours are summed agent-visible wall time, not unique waiting time.
+Parallel agents overlap, so these are upper bounds on wait and good for
+ranking, not for absolute claims.
+
+## Where the 440 h went
+
+| Phase (summary `phases`) | Hours | Share |
+|---|---:|---:|
+| compile | 203.1 | 46% |
+| test_run | 116.1 | 26% |
+| tail (wall after build end, minus test_run) | 72.6 | 16% |
+| lock_wait | 18.8 | 4% |
+| startup | 16.0 | 4% |
+| build_gaps | 14.2 | 3% |
+
+By subcommand: test 315 h (35k runs), build 64 h, check 37 h, clippy 8 h,
+run 15 h. By place: local 390 h (50k runs), hosted 51 h (13k runs).
+By cwd: repos 267 h, `~/.jcode/scratch` 141 h, bench 34 h.
+Half-month trend: Oct 1-15 54 h, Oct 16-31 259 h, Nov 1-15 87 h,
+Nov 16-30 35 h, Dec 1-3 6 h.
+
+## Ranked findings
+
+### 1. Failing and hung test runs: ~134 h (+ most of the 72 h tail)
+
+5,547 runs with failing tests account for 134 h. Runs with `tail > 5 s`
+are almost all `test` (1,987 runs, 56.5 h) and `run` (141 runs, 14 h).
+120 runs had `tail > 300 s`, up to 2,998 s (scratch `h2`, `jrhead`,
+`m1644`, `justrust-clean-room`). Tail is defined in `src/summary.rs:1337`
+as `wall - build_end - test_run`, so time spent in test binaries that were
+never parsed as libtest results (hangs, timeouts, killed processes, doctests,
+non-libtest harnesses) lands in "tail" with no attribution.
+
+Fixes:
+- Per-test wall-clock watchdog by default: report the hung test name after
+  N x its historical duration and kill it, instead of waiting for the agent
+  harness timeout. The test pool (`src/test_pool.rs`) already owns execution.
+- Fail fast across binaries: once a failure is seen and the agent asked for a
+  filter, stop scheduling further binaries unless `--no-fail-fast`.
+- Attribute tail: record per-binary start/end even without libtest JSON so
+  `tail` shrinks to true client overhead. Add a `waste` line for unparsed
+  test time.
+- Run previously failing tests first (failure-ordered scheduling); the agent
+  sees the answer in the first seconds.
+
+### 2. Pure rebuild cascades from upstream changes: largest unit count
+
+Rebuild reasons, unit-weighted (count of unit rebuilds):
+
+| Reason | Units |
+|---|---:|
+| dependency X was rebuilt | 152,869 |
+| the toolchain changed | 115,829 |
+| the config settings changed | 47,161 |
+| the file X has changed | 34,163 |
+| info of dependency X changed | 7,114 |
+| path to the source changed | 5,671 |
+| couldn't read metadata for file X | 2,603 |
+| env CLIPPY_ARGS changed | 1,839 |
+| env JCODE_BUILD_GIT_HASH changed | 315 |
+
+Only 34k of ~370k unit rebuilds are caused by an edited file. The rest is
+propagation or environment churn.
+
+Fixes:
+- **Early cutoff on rmeta/interface hash** (jr-cargo): "dependency was
+  rebuilt" should not dirty dependents when the dependency's public metadata
+  hash is unchanged. This is the single biggest architectural lever; it
+  turns body-only edits from O(dependents) to O(1).
+- **Toolchain churn (490 runs, 4.8 h compile, 115k units)**: every
+  `ship-toolchain` promotion invalidates every target dir on every machine.
+  Pre-warm: after promotion, rebuild dependency graphs of recently active
+  workspaces on hosted and seed depcache/prebuilt keys before agents hit
+  them. Separate the cache key for std/proc-macro ABI from cosmetic version
+  bumps so a client-only metadata bump does not force rebuilds.
+- **Config churn (497 runs, 6.1 h compile)**: `check`/`clippy`/`test`
+  alternation and RUSTFLAGS differences between paths flip fingerprints.
+  Normalize the flags justrust injects so all subcommands share a profile,
+  and keep per-config artifact slots instead of overwriting one.
+- **CLIPPY_ARGS (1,839)** and `JCODE_BUILD_GIT_HASH`/`SEMVER`: env inputs
+  that dirty whole crates. Track clippy lint args outside the rustc
+  fingerprint (lints do not change codegen), and suggest the project gate
+  git-hash env behind a separate small crate.
+- **"path to the source changed" (5,671) and "couldn't read metadata"
+  (2,603)**: scratch copies and mirror namespaces move sources. Use
+  path-independent (content + relative path) fingerprints so copied
+  workspaces reuse artifacts.
+
+### 3. Lock contention: ~33 h
+
+Local `lock_wait` 18.8 h. Hosted e2e adds `host.lock_wait` 8.3 h,
+`sync.lock_wait` 6.1 h, `build.lock_wait` 0.9 h. Locks recorded:
+"package cache" 4,511 runs, "build directory" 3,526, shared package cache 46.
+
+Fixes:
+- Package cache lock is held for resolution even when nothing is
+  downloaded. Make offline-resolvable builds take it read-only (jr-cargo).
+- Build directory lock: concurrent agents on one checkout serialize whole
+  builds. Move to per-unit locking in jr-cargo (units are content-addressed
+  already for depcache) so two agents share completed units instead of
+  waiting for the whole build.
+- Hosted: `sync.lock_wait` means sync of one workspace waits on another
+  build of the same mirror. Snapshot the mirror per run (copy-on-write)
+  instead of locking.
+
+### 4. Process and startup overhead: ~37 h
+
+`startup` 16 h, `build_gaps` 14.2 h, hosted `host.cargo_startup` 6.3 h.
+build_gaps is idle time between units on the critical path: jr-cargo
+spawning rustc processes, the shim recording, and dep-info round trips.
+
+Fixes:
+- Resident jr-cargo per workspace (buildd already exists) so resolution,
+  fingerprint loading and unit graph are kept warm. `host.cargo_startup`
+  at 6.3 h over 13k hosted runs is ~1.7 s/run that a resident process removes.
+- Resident rustc for local crates (already present for relink): extend to
+  check/test frontends to remove per-unit process spawn and std metadata
+  loading.
+
+### 5. No-op repeats: ~9.3 h
+
+11,412 runs repeated the same args in the same cwd after a success, had no
+file-changed reasons and compiled 0 units (test 5,359, build 3,535, check
+1,782). Each still paid startup, fingerprint walking and, for tests, a full
+rerun.
+
+Fix: a content-addressed result cache keyed by (source tree hash, args,
+toolchain, env). For `check`/`clippy`/`build` replay output instantly; for
+`test`, rerun only tests whose binary hash changed (`test-reuse` exists,
+should be the default fast path, then report "N cached passes").
+
+### 6. Dependency compiles in agent runs
+
+6,266 runs compiled at least one dependency (not a local crate), 70.9 h
+of wall in non-local top units. These should be depcache or prebuilt hits.
+Main causes visible above: toolchain changes and config changes (2),
+path changes, and feature unification differences between `-p` subsets.
+
+Fix: prebuilt registry keyed by feature set should be populated from the
+feature sets actually requested (mine `units.jsonl` for missed keys), and a
+`waste` line should name each dependency compile that missed the cache and
+why.
+
+### 7. Hosted transfer: ~13 h
+
+`sync.push` 3.9 h, `remote.artifacts` 3.6 h, `sync.link` 2.3 h,
+`remote.admission` 2.3 h, `sync.barrier` 1.7 h. Small per run, but paid on
+every hosted run. Fix: stream diagnostics before artifacts and skip artifact
+download for `check`/`clippy`/`test` unless the agent needs binaries locally.
+
+## Static pipeline model
+
+```mermaid
+flowchart LR
+  A[agent cmd] --> B[client: route, roots, early]
+  B -->|local| C[shim + jr-cargo resolve, fingerprint]
+  B -->|hosted| H[sync push/link/barrier] --> HC[host cargo_startup] --> C2[jr-cargo on host]
+  C --> L[locks: pkg cache, build dir]
+  L --> U[unit graph: deps via depcache/prebuilt, local via rustc]
+  U --> R[jr-rustc per unit: frontend, codegen, link]
+  R --> T[test pool: run binaries]
+  T --> S[record + summary]
+  C2 --> U
+```
+
+Critical path for a typical agent edit-test: startup, lock, fingerprint walk,
+recompile of the edited crate, **cascade of dependents** (finding 2),
+link, test run, tail. Duplicated work across components:
+
+- Fingerprinting is done by jr-cargo, then partly again by the client
+  (`early.rs`, `test_pool`, `test-reuse`) to decide whether to skip. One
+  content-addressed unit hash owned by jr-cargo should serve all three.
+- Cache lookup exists in three places: `depcache.rs` (client), prebuilt proxy,
+  and hosted artifact cache. Unify behind one jr-cargo cache interface.
+- Recording runs as a process-sampling shim beside cargo; phase data already
+  comes from jr-rustc. Moving unit timing into jr-cargo removes sampling
+  gaps (part of `build_gaps`).
+- Hosted path runs a second jr-cargo startup after the client has already
+  resolved roots locally.
+
+## Proposed priority
+
+1. Test watchdog, fail-fast and tail attribution (findings 1). Largest hours.
+2. Rmeta-hash early cutoff in jr-cargo (2). Largest unit count.
+3. Post-promotion pre-warm plus stable ABI cache keys (2).
+4. Per-unit build locks, read-only package cache lock (3).
+5. Resident jr-cargo for local and hosted (4).
+6. Result cache for no-op repeats (5).
+
+Each must be measured before and after per AGENTS.md; numbers here are only
+the ranking basis.
