@@ -22,10 +22,12 @@
 (* line has for = out. CorruptLines lets the server hold one line where   *)
 (* they differ (a bug, a stale format, or a compromised writer).          *)
 (* CheckOut models the fix: the client recomputes out from the line.      *)
+(* ServerFixed models the fixed cache.js: create-only PUT (If-None-Match), *)
+(* POST refuses out # key(inputs), manifest append is an etag CAS.         *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Clients, Keys, Vals, CorruptLines, CheckOut, NONE  \* NONE: model value
+CONSTANTS Clients, Keys, Vals, CorruptLines, CheckOut, ServerFixed, NONE  \* NONE: model value
 
 Art == [key : Keys, val : Vals]
 Obj == [full : BOOLEAN, art : Art]          \* full = FALSE: short upload
@@ -38,9 +40,11 @@ VARIABLES
     cur,     \* key a client is working on
     upl,     \* the bundle a client is uploading (Obj)
     served,  \* last fetch hit: [want, art], or NONE
-    corrupted
+    corrupted,
+    snap,    \* manifest a client read before its write (Post is read, write)
+    posted   \* lines whose POST answered 200
 
-vars == <<obj, man, loc, pc, cur, upl, served, corrupted>>
+vars == <<obj, man, loc, pc, cur, upl, served, corrupted, snap, posted>>
 
 Init ==
     /\ obj = [k \in Keys |-> NONE]
@@ -51,6 +55,8 @@ Init ==
     /\ upl = [c \in Clients |-> NONE]
     /\ served = [c \in Clients |-> NONE]
     /\ corrupted = FALSE
+    /\ snap = [c \in Clients |-> {}]
+    /\ posted = {}
 
 \* Plan::store: local compile, atomic rename of the complete stage dir.
 \* If o/K already exists the rename fails and the existing dir is kept.
@@ -59,48 +65,70 @@ Build(c, k, v) ==
     /\ loc' = [loc EXCEPT ![c][k] = IF @ = NONE THEN [key |-> k, val |-> v] ELSE @]
     /\ pc' = [pc EXCEPT ![c] = "head"]
     /\ cur' = [cur EXCEPT ![c] = k]
-    /\ UNCHANGED <<obj, man, upl, served, corrupted>>
+    /\ UNCHANGED <<obj, man, upl, served, corrupted, snap, posted>>
 
 \* sync: PUT o/K. Server HEAD: if present, "exists" (200, no write).
 PutHead(c) ==
     /\ pc[c] = "head"
     /\ pc' = [pc EXCEPT ![c] = IF obj[cur[c]] = NONE THEN "put" ELSE "post"]
-    /\ UNCHANGED <<obj, man, loc, cur, upl, served, corrupted>>
+    /\ UNCHANGED <<obj, man, loc, cur, upl, served, corrupted, snap, posted>>
 
 \* Body arrives complete or short (client died, proxy cut it).
-PutBody(c) ==
+PutExists(c) ==
     /\ pc[c] = "put"
+    /\ ServerFixed /\ obj[cur[c]] # NONE        \* conditional put returns null
+    /\ pc' = [pc EXCEPT ![c] = "post"]
+    /\ UNCHANGED <<obj, man, loc, cur, upl, served, corrupted, snap, posted>>
+
+PutBodyNew(c) ==
+    /\ pc[c] = "put"
+    /\ ~(ServerFixed /\ obj[cur[c]] # NONE)
     /\ \E full \in BOOLEAN :
         LET o == [full |-> full, art |-> loc[c][cur[c]]] IN
         /\ obj' = [obj EXCEPT ![cur[c]] = o]
         /\ upl' = [upl EXCEPT ![c] = o]
         /\ pc' = [pc EXCEPT ![c] = IF full THEN "post" ELSE "del"]
-    /\ UNCHANGED <<man, loc, cur, served, corrupted>>
+    /\ UNCHANGED <<man, loc, cur, served, corrupted, snap, posted>>
 
 \* Size mismatch: DELETE the key (whatever is there now) and answer 400.
 PutDelete(c) ==
     /\ pc[c] = "del"
     /\ obj' = [obj EXCEPT ![cur[c]] = NONE]
     /\ pc' = [pc EXCEPT ![c] = "idle"]
-    /\ UNCHANGED <<man, loc, cur, upl, served, corrupted>>
+    /\ UNCHANGED <<man, loc, cur, upl, served, corrupted, snap, posted>>
 
 \* POST m/base: 409 unless the object exists.
 Post(c) ==
     /\ pc[c] = "post"
-    /\ man' = IF obj[cur[c]] # NONE THEN man \cup {[for |-> cur[c], out |-> cur[c]]} ELSE man
-    /\ pc' = [pc EXCEPT ![c] = "idle"]
+    /\ IF obj[cur[c]] # NONE
+       THEN /\ snap' = [snap EXCEPT ![c] = man]
+            /\ pc' = [pc EXCEPT ![c] = "write"]
+       ELSE /\ pc' = [pc EXCEPT ![c] = "idle"] /\ UNCHANGED snap
+    /\ UNCHANGED <<obj, man, loc, cur, upl, served, corrupted, posted>>
+
+\* Manifest write. Old server: blind put of snapshot + line (lost update).
+\* Fixed server: put only if the etag is unchanged, else re-read.
+PostWrite(c) ==
+    /\ pc[c] = "write"
+    /\ LET l == [for |-> cur[c], out |-> cur[c]] IN
+       IF ServerFixed /\ man # snap[c]
+       THEN /\ snap' = [snap EXCEPT ![c] = man] /\ UNCHANGED <<man, pc, posted>>
+       ELSE /\ man' = snap[c] \cup {l}
+            /\ posted' = posted \cup {l}
+            /\ pc' = [pc EXCEPT ![c] = "idle"]
+            /\ UNCHANGED snap
     /\ UNCHANGED <<obj, loc, cur, upl, served, corrupted>>
 
 Corrupt ==
-    /\ CorruptLines /\ ~corrupted
+    /\ CorruptLines /\ ~ServerFixed /\ ~corrupted
     /\ \E f, o \in Keys : f # o /\ man' = man \cup {[for |-> f, out |-> o]}
     /\ corrupted' = TRUE
-    /\ UNCHANGED <<obj, loc, pc, cur, upl, served>>
+    /\ UNCHANGED <<obj, loc, pc, cur, upl, served, snap, posted>>
 
 Expire(k) ==
     /\ obj[k] # NONE
     /\ obj' = [obj EXCEPT ![k] = NONE]
-    /\ UNCHANGED <<man, loc, pc, cur, upl, served, corrupted>>
+    /\ UNCHANGED <<man, loc, pc, cur, upl, served, corrupted, snap, posted>>
 
 Usable(l, k) == l.for = k /\ (CheckOut => l.out = l.for)
 
@@ -120,11 +148,12 @@ Fetch(c, k) ==
                ELSE /\ served' = [served EXCEPT ![c] = NONE]
                     /\ UNCHANGED loc
     /\ cur' = [cur EXCEPT ![c] = k]
-    /\ UNCHANGED <<obj, man, pc, upl, corrupted>>
+    /\ UNCHANGED <<obj, man, pc, upl, corrupted, snap, posted>>
 
 Next ==
     \/ \E c \in Clients, k \in Keys, v \in Vals : Build(c, k, v)
-    \/ \E c \in Clients : PutHead(c) \/ PutBody(c) \/ PutDelete(c) \/ Post(c)
+    \/ \E c \in Clients : PutHead(c) \/ PutExists(c) \/ PutBodyNew(c) \/ PutDelete(c)
+                        \/ Post(c) \/ PostWrite(c)
     \/ \E c \in Clients, k \in Keys : Fetch(c, k)
     \/ \E k \in Keys : Expire(k)
     \/ Corrupt
@@ -133,7 +162,7 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ obj \in [Keys -> Obj \cup {NONE}]
-    /\ pc \in [Clients -> {"idle", "head", "put", "del", "post"}]
+    /\ pc \in [Clients -> {"idle", "head", "put", "del", "post", "write"}]
 
 \* Never serve an artifact built for a different key.
 ServedMatchesKey ==
@@ -143,6 +172,13 @@ ServedMatchesKey ==
 \* or mislabeled publish reaches o/K).
 LocalWellKeyed ==
     \A c \in Clients, k \in Keys : loc[c][k] # NONE => loc[c][k].key = k
+
+\* A line acknowledged with 200 is never dropped from the manifest (lines
+\* are never removed in this model; the 64-line cap is out of scope).
+NoLostLines == posted \subseteq man
+
+\* With the fixed server a full object is never replaced or deleted by
+\* another writer's upload: a line with a present object stays served.
 
 \* Diagnostic, expected to fail: a manifest line can outlive its object
 \* (TTL expiry, or another client's short PUT deleting a full object).
