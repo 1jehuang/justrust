@@ -57,11 +57,49 @@ const BARRIER_TIMEOUT: Duration = Duration::from_secs(60);
 fn daemon_file(name: &str) -> Result<PathBuf> {
     let dir = crate::remote::dir()?;
     let platform = crate::remote_windows::selected_platform().unwrap_or("linux");
+    let name = match dev_namespace() {
+        Some(ns) => format!("{ns}-{name}"),
+        None => name.to_string(),
+    };
     if platform == "linux" {
         Ok(dir.join(name))
     } else {
         Ok(dir.join(format!("{platform}-{name}")))
     }
+}
+
+/// A source build run from a cargo target dir gets its own daemon, so it
+/// never replaces the installed client's daemon (each swap drops every
+/// in-flight hosted link). Two such builds alternating cut every agent's
+/// hosted builds on 2026-12-03.
+fn dev_namespace() -> Option<&'static str> {
+    static NS: OnceLock<Option<String>> = OnceLock::new();
+    NS.get_or_init(|| {
+        // An explicit JUSTRUST_HOME is already isolated (tests, benches).
+        if std::env::var_os("JUSTRUST_HOME").is_some() {
+            return None;
+        }
+        let exe = std::env::current_exe().ok()?;
+        dev_build_path(&exe).then(|| format!("dev-{}", short_id(&build_id())))
+    })
+    .as_deref()
+}
+
+/// Whether an executable lives in a cargo target dir (`.../target/<profile>/`).
+pub fn dev_build_path(exe: &Path) -> bool {
+    let parts: Vec<_> = exe.components().map(|c| c.as_os_str()).collect();
+    parts
+        .windows(2)
+        .any(|w| w[0] == "target" && (w[1] == "debug" || w[1] == "release"))
+        || parts.iter().any(|p| *p == "justrust-slots")
+}
+
+fn short_id(id: &str) -> String {
+    id.trim_start_matches("sha256-")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(12)
+        .collect()
 }
 
 pub fn sock_path() -> Result<PathBuf> {
@@ -5855,5 +5893,21 @@ cmp "$base/expected-lib" "$live/src/lib.rs"
         assert!(plan_dirty_paths(&root, &tracked, &[ji]).is_none());
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod dev_namespace_tests {
+    use super::*;
+
+    #[test]
+    fn source_builds_get_their_own_daemon() {
+        assert!(dev_build_path(Path::new(
+            "/home/u/justrust/target/debug/justrust"
+        )));
+        assert!(dev_build_path(Path::new("/w/target/release/justrust")));
+        assert!(!dev_build_path(Path::new("/home/u/.local/bin/justrust")));
+        assert!(!dev_build_path(Path::new("/opt/target/justrust")));
+        assert_eq!(short_id("sha256-5416345a815ec274f9ec"), "5416345a815e");
     }
 }
