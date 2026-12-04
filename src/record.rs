@@ -908,9 +908,16 @@ fn record(
         if tc.id.starts_with("jr-") {
             // justrust's compiler: the shim enables its caches.
             cmd.env("JUSTRUST_TOOLCHAIN_JR", "1");
-            // jr-cargo appends one line per early-cutoff skip. Read only by
-            // jr-cargo at run time: no fingerprint or cache key sees it.
-            cmd.env("JUSTRUST_CARGO_CUTOFF_LOG", run_dir.join(CUTOFF_LOG));
+            // jr-cargo appends one line per early-cutoff skip. rustc inherits
+            // it and the resident session key hashes rustc's whole
+            // environment, so the path must be constant per workspace: a
+            // per-run path started a fresh resident compiler for every build
+            // (every warm hosted edit cold, v0.1.102-v0.1.105). Each run
+            // reads only the lines appended while it ran.
+            let path = cutoff_log_path(Path::new(&meta.cwd));
+            let offset = crate::resident_trace::start(&path);
+            cmd.env("JUSTRUST_CARGO_CUTOFF_LOG", &path);
+            *CUTOFF.lock().unwrap() = Some((path, offset));
         }
     }
     apply_musl_linker(&mut cmd, pinned.as_ref(), &cargo_args)?;
@@ -1249,7 +1256,11 @@ fn finish(
     s.sched = sched;
     s.savings = crate::savings::from_dir(run_dir);
     s.lock_holders = std::mem::take(&mut *LOCK_HOLDERS.lock().unwrap());
-    if let Ok(log) = std::fs::read_to_string(run_dir.join(CUTOFF_LOG)) {
+    if let Some((path, offset)) = CUTOFF.lock().unwrap().take()
+        && let Some(log) = crate::resident_trace::read_text_since(&path, offset)
+    {
+        s.apply_cutoff_log(&log);
+    } else if let Ok(log) = std::fs::read_to_string(run_dir.join(CUTOFF_LOG)) {
         s.apply_cutoff_log(&log);
     }
     if let Some((path, offset)) = RESIDENT_TRACE.lock().unwrap().take() {
@@ -1534,6 +1545,18 @@ fn push_line(lines: &Mutex<OutputCapture>, t: f64, stream: &str, raw: &[u8]) {
 static LOCK_HOLDERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// This run's resident trace file and the offset its lines start at.
 static RESIDENT_TRACE: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
+/// This run's early-cutoff log and the offset its lines start at.
+static CUTOFF: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
+
+/// One cutoff log per workspace, so its path never varies between runs (it is
+/// part of rustc's environment and therefore of the resident session key).
+fn cutoff_log_path(cwd: &Path) -> PathBuf {
+    let dir = crate::paths::home()
+        .map(|h| h.join("cutoff"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("justrust-cutoff"));
+    let _ = std::fs::create_dir_all(&dir);
+    crate::resident_trace::path(&dir, cwd).with_extension("log")
+}
 
 /// Cargo said it is blocked on a file lock: look at who holds it, off the
 /// output thread. Cargo prints before it blocks, and the holder can change
@@ -2013,6 +2036,16 @@ fn resident_recording_compiler<'a>(
 
 #[cfg(test)]
 mod tests {
+
+    /// rustc inherits JUSTRUST_CARGO_CUTOFF_LOG and the resident session key
+    /// hashes rustc's environment: a per-run value makes every warm edit cold.
+    #[test]
+    fn cutoff_log_path_is_constant_per_workspace() {
+        let a = super::cutoff_log_path(std::path::Path::new("/w/a"));
+        assert_eq!(a, super::cutoff_log_path(std::path::Path::new("/w/a")));
+        assert_ne!(a, super::cutoff_log_path(std::path::Path::new("/w/b")));
+        assert!(!a.to_string_lossy().contains("/runs/"));
+    }
     #[test]
     fn combined_git_metadata_retains_newline_paths_and_partial_results() {
         assert_eq!(

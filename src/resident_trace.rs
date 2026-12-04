@@ -142,6 +142,17 @@ fn session_env_changes(
 }
 
 /// The lines appended since `offset`.
+/// The raw text appended since `offset` (bounded).
+pub fn read_text_since(path: &Path, offset: u64) -> Option<String> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let from = if len < offset { 0 } else { offset };
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut s = String::new();
+    f.take(MAX_TRACE_BYTES).read_to_string(&mut s).ok()?;
+    Some(s)
+}
+
 pub fn read_since(path: &Path, offset: u64) -> Option<ResidentReport> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
