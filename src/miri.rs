@@ -303,9 +303,10 @@ pub fn test_names(list: &str) -> Vec<String> {
         .collect()
 }
 
-/// Shards: one per test at most, a core each, 2 GiB of memory each, 32 max.
+/// Shards: one per test at most, a core each, 768 MiB each (Miri test
+/// processes are small), 32 max.
 pub fn shard_count(tests: usize, cpus: usize, mem_mb: Option<u64>) -> usize {
-    let mem = mem_mb.map_or(usize::MAX, |m| (m / 2048) as usize);
+    let mem = mem_mb.map_or(usize::MAX, |m| (m / 768) as usize);
     tests.min(cpus).min(mem).clamp(1, 32)
 }
 
@@ -432,7 +433,7 @@ mod tests {
             super::test_names("a::x: test\na::y: test\nb::z: test\n\n3 tests, 0 benchmarks\n");
         assert_eq!(names, ["a::x", "a::y", "b::z"]);
         assert_eq!(super::shard_count(3, 96, Some(64 * 1024)), 3);
-        assert_eq!(super::shard_count(500, 96, Some(16 * 1024)), 8);
+        assert_eq!(super::shard_count(500, 96, Some(16 * 1024)), 21);
         assert_eq!(super::shard_count(500, 96, None), 32);
         assert_eq!(super::shard_count(0, 96, None), 1);
         assert_eq!(
