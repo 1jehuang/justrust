@@ -53,6 +53,7 @@ mod paths;
 mod peercache;
 mod platform_config;
 // Runs inside the remote agent, which is Unix only.
+mod miri;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod prebuilt_proxy;
 mod procfs;
@@ -71,6 +72,7 @@ mod test_reuse;
 mod theoretical;
 mod tla;
 mod verify;
+mod verus;
 // Build-host eviction runs on Unix hosts only.
 #[cfg_attr(not(unix), allow(dead_code))]
 mod remote_evict;
