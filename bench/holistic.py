@@ -633,6 +633,20 @@ def write_scoreboard(doc: dict, out_path: Path, cats: list[str]) -> None:
     for cat, gm in s['category_geomean_speedup'].items():
         lines.append(f"| {cat} | {gm}x | {CATEGORY_WEIGHTS.get(cat, 0.0)} |")
     SCOREBOARD.write_text('\n'.join(lines) + '\n')
+    readme = HERE.parent / 'README.md'
+    text = readme.read_text()
+    start, end = '<!-- scoreboard:start', '<!-- scoreboard:end -->'
+    if start in text and end in text:
+        head = text[:text.index(start)]
+        marker = text[text.index(start):].split('\n', 1)[0]
+        tail = text[text.index(end):]
+        table = [l for l in lines if l.startswith('|')][:2 + len(s['rows'])]
+        body = [marker,
+                f"Hosted justrust vs local stock Cargo (`bench/holistic.py`, {doc['justrust_version']}, "
+                f"run `{doc['started']}`): **{s['telemetry_weighted_speedup']}x telemetry-weighted**.",
+                ''] + table
+        readme.write_text(head + '\n'.join(body) + '\n' + tail)
+        print(f"README table updated: {readme}")
     print(f"Scoreboard updated: {SCOREBOARD}")
 
 
