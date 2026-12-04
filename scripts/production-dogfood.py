@@ -9,6 +9,7 @@ import hashlib
 import io
 import sys
 import json
+import time
 import os
 from pathlib import Path
 import platform
@@ -193,7 +194,17 @@ def main():
     parser.add_argument("--activate", action="store_true", help="replace the PATH-selected client after verification")
     args = parser.parse_args()
     triple = target()
-    info = release_info(args.expect, triple)
+    # The service selects a new release a few minutes after publication.
+    deadline = time.monotonic() + 600
+    while True:
+        try:
+            info = release_info(args.expect, triple)
+            break
+        except ValueError as e:
+            if "does not select" not in str(e) or time.monotonic() > deadline:
+                raise
+            print(f"production-dogfood: waiting for the service to select {args.expect}", flush=True)
+            time.sleep(20)
     selected = shutil.which("justrust")
     if not selected:
         raise ValueError("justrust must already be installed and signed in")

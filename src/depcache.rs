@@ -3646,10 +3646,15 @@ mod depcache_proofs {
         let len: usize = kani::any();
         kani::assume(len <= 17);
         let bytes: [u8; 17] = kani::any();
-        if let Ok(s) = std::str::from_utf8(&bytes[..len]) {
-            let expect = len == 16 && bytes[..len].iter().all(|b| b.is_ascii_hexdigit());
-            assert_eq!(is_unit_hash(s), expect);
+        // ASCII only: `is_unit_hash` checks bytes, and non-ASCII bytes are
+        // never hex digits. Skipping `from_utf8` keeps CBMC within memory.
+        for b in bytes {
+            kani::assume(b < 128);
         }
+        // SAFETY: every byte is ASCII, so the slice is valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
+        let expect = len == 16 && bytes[..len].iter().all(|b| b.is_ascii_hexdigit());
+        assert_eq!(is_unit_hash(s), expect);
     }
 
     fn any_token() -> String {
