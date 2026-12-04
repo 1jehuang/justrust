@@ -1491,8 +1491,8 @@ fn rerun_if_changes() {
 }
 
 #[cargo_test]
-fn channel_shares_filenames() {
-    // Test that different "nightly" releases use the same output filename.
+fn compiler_builds_keep_separate_filenames() {
+    // Test that different "nightly" releases keep separate output filenames.
 
     // Create separate rustc binaries to emulate running different toolchains.
     let nightly1 = format!(
@@ -1636,20 +1636,22 @@ LLVM version: 9.0
         artifacts.pop().unwrap()
     };
 
+    // justrust: every compiler build (commit hash) keeps its own artifacts,
+    // so alternating between two nightlies never rebuilds.
     let nightly1_name = check("nightly1", false);
     assert_eq!(check("nightly1", true), nightly1_name);
-    assert_eq!(check("nightly2", false), nightly1_name); // same as before
-    assert_eq!(check("nightly2", true), nightly1_name);
-    // Should rebuild going back to nightly1.
-    assert_eq!(check("nightly1", false), nightly1_name);
+    let nightly2_name = check("nightly2", false);
+    assert_ne!(nightly2_name, nightly1_name);
+    assert_eq!(check("nightly2", true), nightly2_name);
+    assert_eq!(check("nightly1", true), nightly1_name);
 
     let beta1_name = check("beta1", false);
     assert_ne!(beta1_name, nightly1_name);
     assert_eq!(check("beta1", true), beta1_name);
-    assert_eq!(check("beta2", false), beta1_name); // same as before
-    assert_eq!(check("beta2", true), beta1_name);
-    // Should rebuild going back to beta1.
-    assert_eq!(check("beta1", false), beta1_name);
+    let beta2_name = check("beta2", false);
+    assert_ne!(beta2_name, beta1_name);
+    assert_eq!(check("beta2", true), beta2_name);
+    assert_eq!(check("beta1", true), beta1_name);
 
     let stable1_name = check("stable1", false);
     assert_ne!(stable1_name, nightly1_name);

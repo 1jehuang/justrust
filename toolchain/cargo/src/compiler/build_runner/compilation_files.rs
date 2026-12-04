@@ -1102,6 +1102,19 @@ fn hash_rustc_version(bcx: &BuildContext<'_, '_>, hasher: &mut StableHasher, uni
     // This assumes that the first segment is the important bit ("nightly",
     // "beta", "dev", etc.). Skip other parts like the `.3` in `-beta.3`.
     vers.pre.split('.').next().hash(hasher);
+    // justrust: also keep each compiler build separate. jr-rustc and the
+    // stock nightly both report `-nightly`, so hashing the channel alone made
+    // them share artifact names and every alternation between them (hosted
+    // falls back to the store nightly for cross builds, bench baselines,
+    // promotions and rollbacks) dirtied every unit with "the toolchain
+    // changed": ~115k unit rebuilds in 60 days (docs/waste-audit.md). With
+    // the commit hash in the metadata each compiler keeps its own fresh
+    // artifacts side by side. Stale ones are reclaimed by target eviction.
+    for line in bcx.rustc().verbose_version.lines() {
+        if line.starts_with("commit-hash: ") {
+            line.hash(hasher);
+        }
+    }
     // Keep "host" since some people switch hosts to implicitly change
     // targets, (like gnu vs musl or gnu vs msvc). In the future, we may want
     // to consider hashing `unit.kind.short_name()` instead.
