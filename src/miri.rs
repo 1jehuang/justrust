@@ -216,12 +216,8 @@ pub fn run_local(args: Vec<String>) -> Result<i32> {
         c.args(&o.cargo).arg("--");
         c.args(skips_for(&skip_text, k)).args(&o.test);
         c.env("MIRIFLAGS", &flags);
-        let out = c.output().context("failed to run cargo miri")?;
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let (status, text) = run_streaming(c, k).context("failed to run cargo miri")?;
+        let out = Output { status };
         let log = dir.join(format!("{k}.log"));
         let _ = std::fs::write(&log, &text);
         let (p, f, i) = count_results(&text);
@@ -257,8 +253,80 @@ pub fn run_local(args: Vec<String>) -> Result<i32> {
     Ok(rc)
 }
 
+struct Output {
+    status: std::process::ExitStatus,
+}
+
+/// The test Miri is in: the last `test NAME ...` line without a result yet.
+pub fn current_test(text: &str) -> Option<&str> {
+    let l = text.lines().rev().find(|l| l.starts_with("test "))?;
+    let rest = l.strip_prefix("test ")?;
+    let (name, tail) = rest.split_once(" ...").unwrap_or((rest, ""));
+    tail.trim().is_empty().then_some(name.trim())
+}
+
+/// Run cargo miri, collecting output, with a progress line every 30 s
+/// (elapsed, tests passed, current test) so a hang is told from slow work.
+fn run_streaming(
+    mut c: Command,
+    krate: &str,
+) -> std::io::Result<(std::process::ExitStatus, String)> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let buf = Arc::new(Mutex::new(String::new()));
+    let pump = |mut r: Box<dyn Read + Send>| {
+        let buf = buf.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut b) = buf.lock() {
+                    b.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                }
+            }
+        })
+    };
+    let t1 = pump(Box::new(child.stdout.take().expect("piped")));
+    let t2 = pump(Box::new(child.stderr.take().expect("piped")));
+    let start = Instant::now();
+    let mut last = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if last.elapsed().as_secs() >= 30 {
+            last = Instant::now();
+            let b = buf.lock().map(|b| b.clone()).unwrap_or_default();
+            let (p, f, _) = count_results(&b);
+            eprintln!(
+                "justrust verify: miri {krate}: {:.0}s, {p} passed, {f} failed, current: {}",
+                start.elapsed().as_secs_f64(),
+                current_test(&b).unwrap_or("(building or between tests)")
+            );
+        }
+    };
+    let _ = (t1.join(), t2.join());
+    let text = buf.lock().map(|b| b.clone()).unwrap_or_default();
+    Ok((status, text))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn current_test_is_the_unfinished_one() {
+        assert_eq!(
+            super::current_test("test a::x ... ok\ntest a::y ... "),
+            Some("a::y")
+        );
+        assert_eq!(super::current_test("test a::x ... ok\n"), None);
+        assert_eq!(super::current_test("Compiling hal"), None);
+    }
+
     use super::*;
 
     #[test]
