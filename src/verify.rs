@@ -562,6 +562,28 @@ fn run_sampled(
     })
 }
 
+/// Everything cargo kani printed, minus progress noise, for a run that
+/// failed before a verdict. Compile errors arrive on stdout, not stderr.
+pub fn error_text(combined: &str) -> String {
+    let mut out = String::new();
+    for l in combined.lines() {
+        let t = l.trim_start();
+        if t.starts_with("Compiling ") || t.starts_with("Checking ") || t.starts_with("Fresh ") {
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+/// Hint for `#[kani::stub]` used without `-Z stubbing`.
+pub fn stubbing_hint(combined: &str) -> Option<&'static str> {
+    combined.contains("unstable `stubbing` feature").then_some(
+        "justrust verify: hint: this crate uses #[kani::stub]; pass `-Z stubbing` (e.g. `justrust verify -p CRATE -Z stubbing`)",
+    )
+}
+
 fn run_local(args: Vec<String>) -> Result<i32> {
     let menv = machine_toolchain_env();
     let cargo = if menv.is_empty() {
@@ -703,7 +725,11 @@ fn run_local(args: Vec<String>) -> Result<i32> {
             Ok(137)
         }
         Verdict::Error => {
-            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            // cargo kani prints compile errors on stdout: show both streams.
+            eprint!("{}", error_text(&combined));
+            if let Some(h) = stubbing_hint(&combined) {
+                eprintln!("{h}");
+            }
             eprintln!(
                 "justrust verify: ERROR: cargo kani failed before a verdict in {elapsed:.1}s"
             );
@@ -838,6 +864,22 @@ mod tests {
             Some("crate-abc__proof_mul")
         );
         assert_eq!(cbmc_harness("rustc --edition 2021 x.out"), None);
+    }
+
+    #[test]
+    fn compile_errors_on_stdout_are_shown_with_stubbing_hint() {
+        let stdout = "   Compiling kernel v0.1.0\nerror: Using the stub attribute requires activating the unstable `stubbing` feature.\n  --> crates/kernel/src/proofs.rs:142:1\n";
+        let combined = format!("{stdout}\nerror: could not compile `kernel`\n");
+        assert_eq!(
+            verdict(false, None, &parse_kani_output(&combined)),
+            Verdict::Error
+        );
+        let shown = error_text(&combined);
+        assert!(shown.contains("requires activating the unstable `stubbing` feature"));
+        assert!(shown.contains("proofs.rs:142"));
+        assert!(!shown.contains("Compiling kernel"));
+        assert!(stubbing_hint(&combined).unwrap().contains("-Z stubbing"));
+        assert_eq!(stubbing_hint("error[E0425]: x"), None);
     }
 
     #[test]
