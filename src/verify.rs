@@ -25,8 +25,8 @@ Runs on hosted builds by default (like check/test); --local runs on this
 machine. All other arguments go to `cargo kani` (-p, --lib, --harness,
 --output-format, -j/--jobs, ...).
 
-The job count is capped so that jobs * JUSTRUST_KANI_HARNESS_GB (default 30)
-fits in MemAvailable. KANI_JOBS sets the requested count when no -j/--jobs is
+The job count is capped so that jobs * JUSTRUST_KANI_HARNESS_GB (default 6)
+fits in MemAvailable (--harness-gb N overrides it and is forwarded to hosted). KANI_JOBS sets the requested count when no -j/--jobs is
 given. Kani and CBMC are installed on the running machine if missing.
 
 Exit: 0 all harnesses verified, 1 proof failure, 137 a harness or Kani was
@@ -240,6 +240,31 @@ pub fn take_jobs(args: Vec<String>) -> (Vec<String>, Option<usize>) {
     (out, jobs)
 }
 
+/// Default memory budget per Kani harness. Most CBMC harnesses peak at a
+/// few GiB; 30 serialized every run on a ~23 GiB hosted slot.
+pub const DEFAULT_HARNESS_GB: u64 = 6;
+
+/// Split out `--harness-gb N` / `--harness-gb=N` before `--`.
+pub fn take_harness_gb(args: Vec<String>) -> (Vec<String>, Option<u64>) {
+    let mut out = Vec::with_capacity(args.len());
+    let mut gb = None;
+    let mut it = args.into_iter();
+    let mut passed = false;
+    while let Some(a) = it.next() {
+        if passed || a == "--" {
+            passed = true;
+            out.push(a);
+        } else if a == "--harness-gb" {
+            gb = it.next().and_then(|v| v.parse().ok());
+        } else if let Some(v) = a.strip_prefix("--harness-gb=") {
+            gb = v.parse().ok();
+        } else {
+            out.push(a);
+        }
+    }
+    (out, gb)
+}
+
 pub fn wants_help(args: &[OsString]) -> bool {
     args.iter()
         .take_while(|a| *a != "--")
@@ -303,6 +328,13 @@ pub fn run(args: Vec<OsString>) -> Result<i32> {
                 && take_jobs(fwd.clone()).1.is_none()
             {
                 fwd.push(format!("--jobs={j}"));
+            }
+            // So does JUSTRUST_KANI_HARNESS_GB (env does not reach hosted).
+            if !tla
+                && let Ok(g) = std::env::var("JUSTRUST_KANI_HARNESS_GB")
+                && take_harness_gb(fwd.clone()).1.is_none()
+            {
+                fwd.insert(0, format!("--harness-gb={g}"));
             }
             let mut result = crate::remote_build::run_remote("verify", &fwd, true);
             // A machine switch during connect is transient: retry once.
@@ -372,14 +404,19 @@ fn run_local(args: Vec<String>) -> Result<i32> {
     } else {
         OsString::from("cargo")
     };
+    let (args, harness_gb) = take_harness_gb(args);
     let (mut args, jobs) = take_jobs(args);
     let requested = jobs
         .or_else(|| std::env::var("KANI_JOBS").ok().and_then(|v| v.parse().ok()))
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    let per_job = std::env::var("JUSTRUST_KANI_HARNESS_GB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
+    let per_job = harness_gb
+        .or_else(|| {
+            std::env::var("JUSTRUST_KANI_HARNESS_GB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(DEFAULT_HARNESS_GB)
+        .max(1);
     let avail = mem_available_gib();
     let jobs = avail.map_or(requested, |a| memory_jobs(requested, a, per_job));
     if jobs < requested {
@@ -510,6 +547,20 @@ mod tests {
         );
         assert_eq!(cgroup_headroom_mb_from("", &read), None);
     }
+    #[test]
+    fn harness_gb_is_extracted_before_double_dash() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            take_harness_gb(v(&["--harness-gb=4", "-p", "x"])),
+            (v(&["-p", "x"]), Some(4))
+        );
+        assert_eq!(
+            take_harness_gb(v(&["--harness-gb", "8", "--", "--harness-gb=2"])),
+            (v(&["--", "--harness-gb=2"]), Some(8))
+        );
+        assert_eq!(memory_jobs(96, 23, DEFAULT_HARNESS_GB), 3);
+    }
+
     #[test]
     fn help_is_detected_before_double_dash_only() {
         assert!(wants_help(&["--help".into()]));
