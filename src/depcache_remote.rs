@@ -418,7 +418,7 @@ pub fn fetch(plan: &Plan, err: &mut dyn Write) -> Option<depcache::Hit> {
         v[tier].as_array()?.iter().rev().find_map(|l| {
             let line = l.as_str()?;
             let e: Entry = serde_json::from_str(line).ok()?;
-            (valid_key(&e.out) && plan.matches(&e, &mut memo))
+            (valid_key(&e.out) && e.out == entry_key(&plan.base, &e) && plan.matches(&e, &mut memo))
                 .then(|| (tier, e.out, line.to_owned()))
         })
     });
@@ -458,6 +458,24 @@ fn valid_key(k: &str) -> bool {
     k.len() == 32
         && k.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// The output key `Plan::store` derives from a line's base, inputs and env.
+/// A remote line whose `out` differs would restore an artifact built for
+/// other inputs (specs/tla/DepcacheRemote.tla, ServedMatchesKey), so fetch
+/// only trusts lines whose `out` is bound to what `matches` checked.
+fn entry_key(base: &str, e: &Entry) -> String {
+    let mut h = depcache::H128::new();
+    h.field(base.as_bytes());
+    for (p, hash) in &e.inputs {
+        h.field(p.as_bytes());
+        h.field(hash.as_bytes());
+    }
+    for (k, v) in &e.env {
+        h.field(k.as_bytes());
+        h.field(v.as_deref().unwrap_or("\0unset").as_bytes());
+    }
+    h.hex()
 }
 
 // ------------------------------------------------------------------- upload
@@ -631,6 +649,45 @@ pub fn status_line(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stored line's `out` is exactly what `entry_key` recomputes, and a
+    /// line whose `out` points elsewhere is rejected (TLA ServedMatchesKey).
+    #[test]
+    fn entry_key_binds_out_to_inputs() {
+        let dir = tmpdir("entry-key");
+        let out_dir = dir.join("t/debug/deps");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let src = dir.join("src.rs");
+        std::fs::write(&src, "pub fn f() {}").unwrap();
+        let plan = Plan {
+            base: "b".repeat(32),
+            out_dir: out_dir.clone(),
+            extra: "-abc".into(),
+            crate_name: "x".into(),
+            cwd: dir.clone(),
+            norm: depcache::Norm::new(out_dir.parent().unwrap()).unwrap(),
+            root: dir.join("cache"),
+            extra_args: Vec::new(),
+            unkeyed_env: Vec::new(),
+        };
+        std::fs::write(
+            out_dir.join("x-abc.d"),
+            format!(
+                "{0}/x-abc.d: {1}\n\n{1}:\n# env-dep:JR_ENTRY_KEY_UNSET\n",
+                out_dir.display(),
+                src.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(out_dir.join("libx-abc.rmeta"), b"rmeta").unwrap();
+        let line = plan.store(0.0, 1.0, &[]).unwrap();
+        let mut e: Entry = serde_json::from_str(&line).unwrap();
+        assert_eq!(entry_key(&plan.base, &e), e.out);
+        assert_ne!(entry_key(&"c".repeat(32), &e), e.out);
+        e.out = "0".repeat(32);
+        assert_ne!(entry_key(&plan.base, &e), e.out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("jr-dcr-{tag}-{}", std::process::id()));
