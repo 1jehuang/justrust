@@ -22,7 +22,9 @@ ranking, not for absolute claims.
 | build_gaps | 14.2 | 3% |
 
 By subcommand: test 315 h (35k runs), build 64 h, check 37 h, clippy 8 h,
-run 15 h. By place: local 390 h (50k runs), hosted 51 h (13k runs).
+run 15 h. By place: local 242 h (30k runs), hosted 198 h (33k runs). (Correction: the
+`place` field only exists on newer clients, so keying on it undercounted hosted
+as 51 h. Keying on `remote` gives the numbers above; see the gaps section.)
 By cwd: repos 267 h, `~/.jcode/scratch` 141 h, bench 34 h.
 Half-month trend: Oct 1-15 54 h, Oct 16-31 259 h, Nov 1-15 87 h,
 Nov 16-30 35 h, Dec 1-3 6 h.
@@ -155,6 +157,72 @@ why.
 `remote.admission` 2.3 h, `sync.barrier` 1.7 h. Small per run, but paid on
 every hosted run. Fix: stream diagnostics before artifacts and skip artifact
 download for `check`/`clippy`/`test` unless the agent needs binaries locally.
+
+## Gaps addendum: true wait, hosted, local fallback
+
+Same 60-day window, source `~/.justrust/index.jsonl` + per-run `meta.json`
+(`route`) and `summary.json` (`remote.sync_ms`). Still read-only.
+
+### De-overlapped wait
+
+| Slice | Summed wall | Per-session union | Global union (any run active) |
+|---|---:|---:|---:|
+| all | 440.1 h | 411.0 h | 232.5 h |
+| hosted | 198.0 h | 188.7 h | 130.1 h |
+| local | 242.1 h | 224.9 h | 130.6 h |
+| repos only (no scratch/bench) | 265.8 h | 252.3 h | 168.0 h |
+
+Within one agent session runs rarely overlap (7% overcount), so per-session
+union (~411 h) is the right measure of agent wait. The global union (233 h)
+is wall-clock time with at least one build running. Concurrency profile of
+that 233 h: 1 run 142 h, 2 runs 46 h, 3 runs 19 h, 4+ runs 26 h. So 39% of
+build-time has 2+ concurrent builds, which is where lock contention (finding
+3) and local CPU contention come from. Rankings by summed hours stand. The
+absolute numbers shrink about 7% for agent wait.
+
+### Hosted
+
+Hosted is 45% of wall (198 h, 33k runs), not 12%. Client-measured
+`remote.sync_ms` totals 25.0 h over 32.5k hosted runs (avg 2.8 s/run, 13% of
+hosted wall). That replaces finding 7's 13 h estimate. Per-run sync is the
+largest fixed hosted cost, ahead of startup. Fix: content-addressed
+incremental source sync with a persistent watcher-fed manifest (send only
+dirty files, no tree walk), sync overlapped with cargo's resolve. Hosted-side
+indexes were not readable from here. `justrust records` only lists this
+laptop and CI runners, so hosted queue and server-side compile time are not
+separately quantified yet (gap remaining).
+
+### Local fallback as its own category (`meta.json` `route`)
+
+| Why local | Runs | Hours |
+|---|---:|---:|
+| `JUSTRUST_REMOTE=off` with no reason (mostly bench/scratch harnesses) | 5,918 | 98.3 |
+| router not consulted (pre-router clients, Oct) | 19,860 | 94.1 |
+| **remote failed in the last N minutes (backoff fallback)** | 1,973 | **24.5** |
+| `run` always local | 383 | 12.0 |
+| debug/cross `build` local | 1,018 | 4.5 |
+| router measured local faster | 129 | 1.5 |
+| explicit reasons (fixtures, Android, outage, disk full) | ~250 | ~3 |
+
+True involuntary fallback (backoff after a remote failure, confirmed outage,
+hosted disk full, lost connection) is ~25 h, ranking it between lock
+contention (finding 3) and no-op repeats (finding 5). Every backoff run also
+paid the failed remote attempt first. Fixes: shorten the backoff to a health
+probe instead of a fixed window; fail over to a second hosted machine before
+local; and treat the disk-full outage (2026-10-19 worktrees) with per-tenant
+target quotas plus GC on the host. Unreasoned `JUSTRUST_REMOTE=off` (98 h) is
+mostly benchmark baselines and is not waste, but it hides fallback. Making
+`JUSTRUST_REQUIRE_LOCAL_REASON` the default would make this table exact.
+
+### Updated ranking
+
+1. Failing/hung test runs ~134 h (unchanged)
+2. Rebuild cascades (unit count, unchanged)
+3. Process/startup overhead ~37 h
+4. Lock contention ~33 h (concentrated in the 39% concurrent time)
+5. Hosted sync ~25 h (was 13 h)
+6. Involuntary local fallback ~25 h (new)
+7. No-op repeats ~9 h
 
 ## Static pipeline model
 
