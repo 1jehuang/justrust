@@ -360,6 +360,45 @@ keep their own fresh artifacts and no flip ever invalidates another's. This
 is cheap in jr-cargo (slot = hash(toolchain id), with LRU GC) and removes
 ~85k units. Pre-warming after promotion (finding 2) covers the rest.
 
+### Toolchain flip fix (shipped in source, 101b4a15b)
+
+Root cause: on `-nightly`/`-dev` compilers cargo hashed only the channel
+into `-C metadata`. jr-rustc and the store nightly (`nightly-2026-10-08`)
+both report `1.101.0-nightly`, so they shared artifact names and
+fingerprint dirs. 92% of toolchain-changed units were on hosted, where
+`hosted_default` sends cross builds and builds without an obtainable jr
+prefix to the store nightly in the same mirror target dir. jr-cargo now also
+hashes the `commit-hash:` line, so each compiler build keeps its own
+artifacts. Cost: one cold rebuild per dir after rollout, and old
+toolchains' artifacts stay until target eviction (watch hosted disk). It
+takes effect once the next toolchain promotion ships jr-cargo.
+
+### What the 51% config/profile cascades are
+
+All 47k "the config settings changed" units are cargo's fingerprint
+`config` field. It hashes the **linker** (`target_linker`), `allow-features`,
+`-Zpublic-dependency`, and `-Zembed-metadata`, not profiles or RUSTFLAGS
+(those are separate reasons: profile 21, rustflags 20, features 56). Comparing
+each flipped run's `meta.json` with the previous run in the same dir:
+
+| Diff vs previous run | Units |
+|---|---:|
+| no env difference recorded (hypothesis: runtime linker choice, unverified) | 18.6k |
+| `real_cargo` differs (stock cargo vs jr-cargo) | 13.6k |
+| `CARGO_TARGET_DIR` differs | 12.4k |
+| `real_rustc` differs | 5.4k |
+
+The transitions are mostly same-command: local `test`→`test` 17.6k,
+`check`→`test` 6.6k, `build`→`test` 3.2k. So this is not a profile
+mismatch between subcommands. Both causes are unifiable in jr-cargo:
+- **Linker:** hash the linker only for units that link (bin, test, dylib,
+  cdylib, proc-macro, and not `check`). It cannot affect rlib/rmeta bytes, so
+  every lib unit stops flipping when the native linker selection changes.
+- **Stock vs jr cargo:** the two disagree on `-Zembed-metadata` defaults and
+  share filenames for the same reason the compilers did. Add a cargo-identity
+  line to the jr-cargo metadata hash, or never run stock cargo on a dir jr-cargo
+  owns, so each keeps its own artifacts.
+
 ### Early cutoff design sketch (jr-cargo + jr-rustc)
 
 1. **Interface hash from jr-rustc.** When writing rmeta, jr-rustc computes
