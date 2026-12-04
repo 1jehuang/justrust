@@ -71,6 +71,7 @@ impl Warm {
     }
 }
 
+#[cfg(any(unix, test))]
 /// Niceness of a prebuild: a guess after an edit is below agent builds, a
 /// prebuild nobody is about to ask for is below those too.
 pub(super) fn niceness(req: &Request) -> i32 {

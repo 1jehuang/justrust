@@ -7,6 +7,7 @@ use crate::shim::Unit;
 /// Set by the build-host agent for the builds it runs, nowhere else.
 pub(crate) const ENV: &str = "JUSTRUST_MEMGOV";
 
+#[cfg(unix)]
 /// Whether a value of [`ENV`] turns the governor on.
 pub(crate) fn on(value: &str) -> bool {
     !matches!(value.trim(), "" | "0" | "off" | "false" | "no")

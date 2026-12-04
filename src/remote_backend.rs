@@ -183,6 +183,7 @@ impl Target {
         c
     }
 
+    #[cfg(any(unix, test))]
     /// Like [`Self::command`], but bypasses any shared SSH ControlMaster so a
     /// reattach after a transport drop opens a fresh TCP connection instead of
     /// hanging on a wedged master or forking a ControlPersist daemon.
@@ -218,6 +219,7 @@ impl Target {
         c
     }
 
+    #[cfg(unix)]
     /// The `-i` identity file, if any.
     pub fn identity_file(&self) -> Option<&std::path::Path> {
         self.opts

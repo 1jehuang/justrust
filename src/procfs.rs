@@ -143,6 +143,7 @@ fn ancestors_of(mut pid: u32) -> Vec<u32> {
     out
 }
 
+#[cfg(any(target_os = "linux", test))]
 /// Holders of the file locks that processes matching `waits` are blocked on,
 /// from `/proc/locks`: a blocked request is a `N: -> ...` line under the lock
 /// `N:` it waits for. Field 5 (4 after the arrow) is the pid.
