@@ -1,5 +1,14 @@
 # Benchmarks
 
+**Canonical result: [`bench/SCOREBOARD.md`](SCOREBOARD.md).** It is the one
+place to look for "how fast is justrust right now". `bench/holistic.py`
+(stock local Cargo vs hosted justrust over telemetry-weighted workflows)
+regenerates it after every complete, valid run, and appends every run
+(including partial and invalid ones) to `bench/scoreboard-history.csv`.
+Commit both after a run. Raw JSON stays in the gitignored `bench/results/`
+and the record store. Run on AC power with epp=performance or samples are
+rejected.
+
 Three layers, from "what agents actually wait for" to "why":
 
 | | tool | question | output |
