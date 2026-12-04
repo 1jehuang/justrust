@@ -120,7 +120,7 @@ def smoke(binary, directory):
     directory.mkdir()
     (directory / "src").mkdir()
     (directory / "Cargo.toml").write_text(
-        '[package]\nname = "production-dogfood-smoke"\nversion = "0.0.0"\nedition = "2021"\n')
+        '[package]\nname = "production-dogfood-smoke"\nversion = "0.0.0"\nedition = "2021"\n\n[workspace]\n')
     (directory / "src/lib.rs").write_text(
         '#[test]\nfn production_smoke() { assert_eq!(2 + 2, 4); }\n')
     # Explicitly select the real hosted backend. Durable sessions pin the exact
