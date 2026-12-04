@@ -16,6 +16,10 @@ pub const HELP: &str = "\
 Formal verification with Kani (`cargo kani`), compact verdict output.
 
 Usage: justrust verify [--local[=WHY]|--remote] [CARGO KANI ARGS...]
+       justrust verify [--local|--remote] --tla SPEC.tla [-config CFG] [TLC ARGS...]
+
+--tla runs the TLA+ model checker (TLC, tla2tools v1.8.0) instead of Kani;
+see `justrust verify --tla --help`.
 
 Runs on hosted builds by default (like check/test); --local runs on this
 machine. All other arguments go to `cargo kani` (-p, --lib, --harness,
@@ -156,16 +160,19 @@ pub fn memory_jobs(requested: usize, avail_gib: u64, per_job_gib: u64) -> usize 
 /// capped by the tightest cgroup `memory.max - memory.current` above us.
 /// On a hosted pool slot the VM's installed memory is the tenant limit.
 fn mem_available_gib() -> Option<u64> {
+    mem_usable_mb().map(|mb| mb / 1024)
+}
+
+/// [`usable_mb`] for this machine, in MiB.
+pub(crate) fn mem_usable_mb() -> Option<u64> {
     let m = crate::procfs::meminfo()?;
     let installed = crate::procfs::installed_mb().unwrap_or(m.total_mb);
-    Some(
-        usable_mb(
-            m.total_mb,
-            m.available_mb,
-            installed,
-            crate::procfs::cgroup_headroom_mb(),
-        ) / 1024,
-    )
+    Some(usable_mb(
+        m.total_mb,
+        m.available_mb,
+        installed,
+        crate::procfs::cgroup_headroom_mb(),
+    ))
 }
 
 /// Memory one-shot job sizing may plan for. On hosted pool slots an idle
@@ -267,6 +274,11 @@ fn install_kani(cargo: &OsString, menv: &[(&str, OsString)]) -> bool {
 
 /// Execute `justrust verify <args...>`.
 pub fn run(args: Vec<OsString>) -> Result<i32> {
+    let tla = args.iter().take_while(|a| *a != "--").any(|a| a == "--tla");
+    if tla && wants_help(&args) {
+        print!("{}", crate::tla::HELP);
+        return Ok(0);
+    }
     if wants_help(&args) {
         print!("{HELP}");
         return Ok(0);
@@ -286,7 +298,8 @@ pub fn run(args: Vec<OsString>) -> Result<i32> {
         if crate::remote_backend::load().is_some() {
             let mut fwd = args.clone();
             // Hosted honors the caller's KANI_JOBS like a local run would.
-            if let Ok(j) = std::env::var("KANI_JOBS")
+            if !tla
+                && let Ok(j) = std::env::var("KANI_JOBS")
                 && take_jobs(fwd.clone()).1.is_none()
             {
                 fwd.push(format!("--jobs={j}"));
@@ -318,6 +331,9 @@ pub fn run(args: Vec<OsString>) -> Result<i32> {
     }
     if let Some(w) = local_why.filter(|_| !on_agent) {
         eprintln!("justrust verify: running locally ({w})");
+    }
+    if tla {
+        return crate::tla::run_local(args);
     }
     run_local(args)
 }
