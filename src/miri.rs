@@ -208,21 +208,55 @@ pub fn run_local(args: Vec<String>) -> Result<i32> {
     let total = Instant::now();
     for k in &o.crates {
         let start = Instant::now();
-        let mut c = cargo();
-        c.args(["miri", "test", "-p", k]);
-        if !targeted {
-            c.arg("--lib");
-        }
-        c.args(&o.cargo).arg("--");
-        c.args(skips_for(&skip_text, k)).args(&o.test);
-        c.env("MIRIFLAGS", &flags);
-        let (status, text) = run_streaming(c, k).context("failed to run cargo miri")?;
-        let out = Output { status };
+        let base = |extra: &[String]| {
+            let mut c = cargo();
+            c.args(["miri", "test", "-p", k]);
+            if !targeted {
+                c.arg("--lib");
+            }
+            c.args(&o.cargo).arg("--");
+            c.args(skips_for(&skip_text, k)).args(&o.test).args(extra);
+            c.env("MIRIFLAGS", &flags);
+            c
+        };
+        // Miri runs one test at a time: shard the test list across processes.
+        let names = if o.test.is_empty() && !targeted {
+            base(&["--list".into(), "--format".into(), "terse".into()])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| test_names(&String::from_utf8_lossy(&o.stdout)))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let n = shard_count(
+            names.len(),
+            crate::procfs::ncpu(),
+            crate::verify::mem_usable_mb(),
+        );
+        let cmds: Vec<Command> = if n <= 1 {
+            vec![base(&[])]
+        } else {
+            eprintln!(
+                "justrust verify: miri {k}: {} tests in {n} shards",
+                names.len()
+            );
+            shards(&names, n)
+                .into_iter()
+                .map(|chunk| {
+                    let mut extra = vec!["--exact".to_string()];
+                    extra.extend(chunk);
+                    base(&extra)
+                })
+                .collect()
+        };
+        let (status, text) = run_streaming(cmds, k).context("failed to run cargo miri")?;
         let log = dir.join(format!("{k}.log"));
         let _ = std::fs::write(&log, &text);
         let (p, f, i) = count_results(&text);
         let secs = start.elapsed().as_secs_f64();
-        if out.status.success() {
+        if status.success() {
             summary.push(format!("{k}: {p} passed, {i} ignored ({secs:.0}s)"));
             continue;
         }
@@ -253,10 +287,6 @@ pub fn run_local(args: Vec<String>) -> Result<i32> {
     Ok(rc)
 }
 
-struct Output {
-    status: std::process::ExitStatus,
-}
-
 /// The test Miri is in: the last `test NAME ...` line without a result yet.
 pub fn current_test(text: &str) -> Option<&str> {
     let l = text.lines().rev().find(|l| l.starts_with("test "))?;
@@ -265,58 +295,152 @@ pub fn current_test(text: &str) -> Option<&str> {
     tail.trim().is_empty().then_some(name.trim())
 }
 
-/// Run cargo miri, collecting output, with a progress line every 30 s
-/// (elapsed, tests passed, current test) so a hang is told from slow work.
+/// Test names from `--list --format terse` (`name: test`).
+pub fn test_names(list: &str) -> Vec<String> {
+    list.lines()
+        .filter_map(|l| l.strip_suffix(": test"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Shards: one per test at most, a core each, 2 GiB of memory each, 32 max.
+pub fn shard_count(tests: usize, cpus: usize, mem_mb: Option<u64>) -> usize {
+    let mem = mem_mb.map_or(usize::MAX, |m| (m / 2048) as usize);
+    tests.min(cpus).min(mem).clamp(1, 32)
+}
+
+/// Round-robin, so slow neighbouring tests (same module) spread out.
+pub fn shards(names: &[String], n: usize) -> Vec<Vec<String>> {
+    let mut out = vec![Vec::new(); n.max(1)];
+    for (i, t) in names.iter().enumerate() {
+        let k = i % out.len();
+        out[k].push(t.clone());
+    }
+    out
+}
+
+/// Run the shard commands concurrently, collecting output, with one progress
+/// line every 30 s (elapsed, passed/failed, tests in progress) so a hang is
+/// told from slow work. Fails if any shard fails.
 fn run_streaming(
-    mut c: Command,
+    cmds: Vec<Command>,
     krate: &str,
 ) -> std::io::Result<(std::process::ExitStatus, String)> {
     use std::io::Read;
     use std::process::Stdio;
     use std::sync::{Arc, Mutex};
-    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let buf = Arc::new(Mutex::new(String::new()));
-    let pump = |mut r: Box<dyn Read + Send>| {
-        let buf = buf.clone();
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = r.read(&mut chunk) {
-                if n == 0 {
-                    break;
+    let mut running = Vec::new();
+    for mut c in cmds {
+        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let buf = Arc::new(Mutex::new(String::new()));
+        let pump = |mut r: Box<dyn Read + Send>| {
+            let buf = buf.clone();
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = r.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut b) = buf.lock() {
+                        b.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    }
                 }
-                if let Ok(mut b) = buf.lock() {
-                    b.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                }
-            }
-        })
-    };
-    let t1 = pump(Box::new(child.stdout.take().expect("piped")));
-    let t2 = pump(Box::new(child.stderr.take().expect("piped")));
+            })
+        };
+        let t1 = pump(Box::new(child.stdout.take().expect("piped")));
+        let t2 = pump(Box::new(child.stderr.take().expect("piped")));
+        running.push((child, buf, [t1, t2], None));
+    }
     let start = Instant::now();
     let mut last = Instant::now();
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
+    loop {
+        for (child, _, _, st) in running.iter_mut() {
+            if st.is_none() {
+                *st = child.try_wait()?;
+            }
+        }
+        if running.iter().all(|r| r.3.is_some()) {
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
         if last.elapsed().as_secs() >= 30 {
             last = Instant::now();
-            let b = buf.lock().map(|b| b.clone()).unwrap_or_default();
-            let (p, f, _) = count_results(&b);
+            let (mut p, mut f, mut cur) = (0, 0, Vec::new());
+            for (_, buf, _, st) in &running {
+                let b = buf.lock().map(|b| b.clone()).unwrap_or_default();
+                let (bp, bf, _) = count_results(&b);
+                let (lp, lf) = count_lines(&b);
+                p += bp.max(lp);
+                f += bf.max(lf);
+                if st.is_none()
+                    && let Some(t) = current_test(&b)
+                {
+                    cur.push(t.to_string());
+                }
+            }
+            let shown = cur.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+            let more = cur.len().saturating_sub(4);
             eprintln!(
-                "justrust verify: miri {krate}: {:.0}s, {p} passed, {f} failed, current: {}",
+                "justrust verify: miri {krate}: {:.0}s, {p} passed, {f} failed, running: {}{}",
                 start.elapsed().as_secs_f64(),
-                current_test(&b).unwrap_or("(building or between tests)")
+                if shown.is_empty() {
+                    "(building or between tests)".into()
+                } else {
+                    shown
+                },
+                if more > 0 {
+                    format!(" +{more}")
+                } else {
+                    String::new()
+                }
             );
         }
-    };
-    let _ = (t1.join(), t2.join());
-    let text = buf.lock().map(|b| b.clone()).unwrap_or_default();
-    Ok((status, text))
+    }
+    let mut text = String::new();
+    let mut status = None;
+    for (_, buf, threads, st) in running {
+        for t in threads {
+            let _ = t.join();
+        }
+        text.push_str(&buf.lock().map(|b| b.clone()).unwrap_or_default());
+        let st = st.expect("finished");
+        if status.is_none_or(|s: std::process::ExitStatus| s.success()) {
+            status = Some(st);
+        }
+    }
+    Ok((status.expect("at least one command"), text))
+}
+
+/// Finished `test NAME ... ok|FAILED` lines: (passed, failed).
+fn count_lines(text: &str) -> (u64, u64) {
+    let (mut p, mut f) = (0, 0);
+    for l in text.lines().filter(|l| l.starts_with("test ")) {
+        if l.ends_with(" ok") {
+            p += 1;
+        } else if l.ends_with(" FAILED") {
+            f += 1;
+        }
+    }
+    (p, f)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shards_spread_tests_round_robin_within_limits() {
+        let names =
+            super::test_names("a::x: test\na::y: test\nb::z: test\n\n3 tests, 0 benchmarks\n");
+        assert_eq!(names, ["a::x", "a::y", "b::z"]);
+        assert_eq!(super::shard_count(3, 96, Some(64 * 1024)), 3);
+        assert_eq!(super::shard_count(500, 96, Some(16 * 1024)), 8);
+        assert_eq!(super::shard_count(500, 96, None), 32);
+        assert_eq!(super::shard_count(0, 96, None), 1);
+        assert_eq!(
+            super::shards(&names, 2),
+            vec![vec!["a::x".to_string(), "b::z".into()], vec!["a::y".into()]]
+        );
+    }
+
     #[test]
     fn current_test_is_the_unfinished_one() {
         assert_eq!(
