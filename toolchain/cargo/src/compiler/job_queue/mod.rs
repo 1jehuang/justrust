@@ -1412,20 +1412,33 @@ impl ErrorsDuringDrain {
 /// `cpu_secs`). Appended to `$JUSTRUST_RUN_DIR/fresh.jsonl`; a missing cost
 /// is recorded as unmeasured, never guessed. Best effort and read-only.
 fn jr_record_fresh(build_runner: &BuildRunner<'_, '_>, unit: &Unit) {
-    let Some(run_dir) = env::var_os("JUSTRUST_RUN_DIR") else { return };
+    let Some(run_dir) = env::var_os("JUSTRUST_RUN_DIR") else {
+        return;
+    };
     if unit.mode.is_run_custom_build() || unit.mode.is_doc() || unit.mode.is_doc_test() {
         return;
     }
     let files = build_runner.files();
-    let extra = files.metadata(unit).c_extra_filename().map(|h| format!("-{h}")).unwrap_or_default();
+    let extra = files
+        .metadata(unit)
+        .c_extra_filename()
+        .map(|h| format!("-{h}"))
+        .unwrap_or_default();
     let crate_name = unit.target.crate_name();
-    let cost = files.deps_dir(unit).join(format!(".jr-cost-{crate_name}{extra}"));
+    let cost = files
+        .deps_dir(unit)
+        .join(format!(".jr-cost-{crate_name}{extra}"));
     // `<secs> <basis>`: basis `cpu` (measured compile CPU) or `wall` (a
     // dependency-cache hit: the original compile's wall time).
     let text = std::fs::read_to_string(&cost).unwrap_or_default();
     let mut f = text.split_whitespace();
-    let cpu = f.next().and_then(|s| s.parse::<f64>().ok()).filter(|s| s.is_finite());
-    let basis = f.next().unwrap_or(if cpu.is_some() { "cpu" } else { "none" });
+    let cpu = f
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|s| s.is_finite());
+    let basis = f
+        .next()
+        .unwrap_or(if cpu.is_some() { "cpu" } else { "none" });
     let line = serde_json::json!({
         "crate_name": crate_name,
         "package": unit.pkg.name().as_str(),
