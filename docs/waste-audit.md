@@ -6,9 +6,59 @@ Read-only audit. No new builds were run. Source: every
 Runs from isolated bench homes and from hosted machines' own indexes are not
 included, so hosted numbers are the client-visible view.
 
-Caveat: hours are summed agent-visible wall time, not unique waiting time.
-Parallel agents overlap, so these are upper bounds on wait and good for
-ranking, not for absolute claims.
+Hours below are summed run wall time unless marked "wait". See
+"True agent wait" for de-overlapped numbers.
+
+## True agent wait (de-overlapped)
+
+Runs were grouped by `meta.json.agent_session` (2,626 agent sessions,
+plus cwd for runs without one) and their `[start, start+wall]` intervals
+unioned per session, so concurrent builds from one agent count once.
+
+| Measure | Hours |
+|---|---:|
+| Sum of run wall | 440.5 |
+| **Agent wait** (sum over sessions of per-session union) | **403.9** |
+| Agent sessions only | 360.6 |
+| Machine-busy (global union, any build running) | 232.4 |
+
+Agents rarely overlap their own builds (8% reduction), so the 440 h sum is a
+fair proxy for agent wait. The global union (232 h) is wall-clock time with
+at least one build in flight, i.e. many parallel swarm agents each waiting.
+
+De-overlapped per category (agent wait):
+
+| Category | Runs | Sum h | Wait h |
+|---|---:|---:|---:|
+| failing tests | 5,551 | 134.3 | 123.3 |
+| tail > 5 s | 2,183 | 112.5 | 99.5 |
+| hosted | 33,005 | 197.1 | 185.8 |
+| `JUSTRUST_REMOTE=off` (opt-out) | 6,520 | 103.6 | 93.3 |
+| fallback after remote failure | 2,006 | 24.6 | 22.6 |
+
+Correction to the first pass: `place` only exists in newer runs. Using
+`remote.machine` as well, hosted is 197 h (33k runs), not 51 h. Hosted
+wall by month: Oct 117.8 h (sync 9.9 h), Nov 74.0 h (sync 13.1 h),
+Dec 1-3 6.0 h (sync 1.5 h).
+
+## Hosted-side data
+
+The hosted host is not reachable over SSH (native transport only), and
+`justrust records list` returns only the latest 50 records (45 from this
+laptop, 5 from CI runners), so it adds nothing beyond local summaries. The
+host-side view comes from the `e2e.segments` the host returns in every
+hosted summary (13k runs with segments): `host.compile` 53.7 h,
+`host.lock_wait` 8.3 h, `host.cargo_startup` 6.3 h, `sync.lock_wait` 6.1 h,
+`host.tests` 5.6 h, `sync.push` 3.9 h, `remote.artifacts` 3.6 h,
+`sync.link` 2.3 h, `remote.admission` 2.3 h. Older hosted runs only have
+`sync_ms`: 24.5 h of sync over 60 days, with single syncs up to 320 s in
+October. `~/.justrust/remote/daemon.log` shows transport faults: rsync
+broken pipes and IO errors (~190), "could not resolve build.jcode.sh" (78),
+failed hosted session recovery (37), native auth failures (31), and
+"No space left on device" writes (21).
+
+Gap: `justrust records` needs pagination or a server-side aggregate query
+so hosted-host build records can be mined directly.
 
 ## Where the 440 h went
 
@@ -28,6 +78,31 @@ as 51 h. Keying on `remote` gives the numbers above; see the gaps section.)
 By cwd: repos 267 h, `~/.jcode/scratch` 141 h, bench 34 h.
 Half-month trend: Oct 1-15 54 h, Oct 16-31 259 h, Nov 1-15 87 h,
 Nov 16-30 35 h, Dec 1-3 6 h.
+
+## Local routing and fallback (new cause)
+
+`meta.json.route` records why a build ran locally. Unioned agent wait:
+
+| Route reason | Runs | Sum h |
+|---|---:|---:|
+| `JUSTRUST_REMOTE=off` (explicit opt-out, mostly benches and fixtures) | 6,520 | 103.6 |
+| **remote failed in the last N minutes** (fallback) | 2,006 | 24.6 |
+| `run` always runs locally | 385 | 12.0 |
+| debug/cross `build` runs locally | 1,018 | 4.5 |
+| measured: local faster than remote | 129 | 1.5 |
+| no history / fresh local sample | 61 | 1.1 |
+
+Fallback is real but bounded: 22.6 h of agent wait ran locally because a
+recent remote failure tripped the breaker. Its excess cost is the gap
+between local and hosted time for those commands (not measurable
+statically, upper bound 22.6 h). The breaker is per-machine and
+time-based, so one transient rsync error sends every agent local for
+minutes. Fixes: retry the hosted path once before tripping, scope the
+breaker to the failing class of error (DNS, auth, disk full) and the
+workspace, and probe recovery in the background instead of waiting out
+the window. The 103.6 h of `JUSTRUST_REMOTE=off` is policy, not waste, but
+it is the largest local-routing bucket and should be audited per caller:
+AGENTS.md asks for hosted by default.
 
 ## Ranked findings
 
@@ -254,14 +329,17 @@ link, test run, tail. Duplicated work across components:
 - Hosted path runs a second jr-cargo startup after the client has already
   resolved roots locally.
 
-## Proposed priority
+## Proposed priority (revised with agent wait)
 
-1. Test watchdog, fail-fast and tail attribution (findings 1). Largest hours.
-2. Rmeta-hash early cutoff in jr-cargo (2). Largest unit count.
-3. Post-promotion pre-warm plus stable ABI cache keys (2).
-4. Per-unit build locks, read-only package cache lock (3).
-5. Resident jr-cargo for local and hosted (4).
-6. Result cache for no-op repeats (5).
+| # | Fix | Agent wait addressed |
+|---|---|---:|
+| 1 | Test watchdog, fail-fast, tail attribution | ~123 h failing tests, ~100 h tail (overlapping) |
+| 2 | Rmeta-hash early cutoff, toolchain pre-warm, config normalization | most of 203 h compile (unit-count driven) |
+| 3 | Lock fixes (per-unit build lock, read-only package lock, CoW mirrors) | ~33 h |
+| 4 | Resident jr-cargo, local and hosted | ~37 h |
+| 5 | Smarter remote-failure breaker and transport hardening | up to 22.6 h fallback + 24.5 h sync |
+| 6 | Result cache for no-op repeats | ~9 h |
+| 7 | Audit `JUSTRUST_REMOTE=off` callers | 93 h routed local by policy |
 
 Each must be measured before and after per AGENTS.md; numbers here are only
 the ranking basis.
