@@ -2223,6 +2223,7 @@ fn ensure_link<'a>(
         Relock::Foreground => d.sync.foreground_lock().unwrap(),
         Relock::Background => d.sync.background_lock().unwrap(),
     };
+    let mut superseded = 0;
     loop {
         if let Some(l) = &st.link {
             if l.alive() {
@@ -2270,12 +2271,25 @@ fn ensure_link<'a>(
         let opened = open_link(d, &backend, &mut retry);
         st = lock();
         st.install_retry = retry;
+        // The lock was free meanwhile: the machine may have been replaced.
+        // Connect again to the new one (bounded) instead of failing the build.
+        if let Ok(o) = &opened
+            && !d.draining.load(Ordering::SeqCst)
+            && st.backend != backend
+            && superseded < 3
+        {
+            superseded += 1;
+            o.link.peer.close();
+            o.link.kill();
+            log("remote machine or transport changed during the connect, reconnecting");
+            lead.finish(Err(sync_queue::SUPERSEDED.into()));
+            continue;
+        }
         let res = opened.and_then(|opened| {
-            // The lock was free meanwhile: this link may no longer be wanted.
             if d.draining.load(Ordering::SeqCst) || st.backend != backend {
                 opened.link.peer.close();
                 opened.link.kill();
-                bail!("remote machine or transport changed during the connect");
+                bail!("{}", sync_queue::SUPERSEDED);
             }
             Ok(publish_link(d, &mut st, opened))
         });

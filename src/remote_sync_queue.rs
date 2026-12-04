@@ -35,6 +35,10 @@ pub(super) enum Followed {
     Overdue(u64),
 }
 
+/// Outcome of a connect whose link went to a machine that was replaced
+/// meanwhile. Not a failure: followers retry against the new one.
+pub(super) const SUPERSEDED: &str = "remote machine or transport changed during the connect";
+
 impl Attempt {
     /// Wait for the attempt to end, at most until it is `bound` old.
     pub(super) fn follow(&self, start: bool, bound: Option<Duration>) -> Followed {
@@ -49,6 +53,8 @@ impl Attempt {
             if let Some((took, outcome)) = done.as_ref() {
                 return match outcome {
                     Ok(()) => Followed::Connected,
+                    // The leader is reconnecting to the new machine: follow that.
+                    Err(why) if why == SUPERSEDED => Followed::Retry,
                     Err(why) if *took >= slow && (self.start || !start) => {
                         Followed::Failed(why.clone())
                     }
@@ -282,6 +288,19 @@ mod tests {
         );
         assert_eq!(
             attempt.follow_sharing(true, None, Duration::ZERO),
+            Followed::Retry
+        );
+        // A machine replaced during a slow connect is not a failure: the
+        // leader reconnects to the new one, and followers retry with it.
+        let Turn::Lead(lead) = queue.connect_turn(true) else {
+            panic!("the turn is free");
+        };
+        let Turn::Follow(attempt) = queue.connect_turn(true) else {
+            panic!("a second connect was started");
+        };
+        lead.finish(Err(SUPERSEDED.into()));
+        assert_eq!(
+            attempt.follow_sharing(false, None, Duration::ZERO),
             Followed::Retry
         );
         // A published link is everyone's.
