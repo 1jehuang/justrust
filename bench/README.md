@@ -9,6 +9,12 @@ Commit both after a run. Raw JSON stays in the gitignored `bench/results/`
 and the record store. Run on AC power with epp=performance or samples are
 rejected.
 
+Stock timings do not depend on justrust, so `holistic.py` times stock once
+and reuses valid (AC, exit 0, full rounds) stock samples from the
+machine-local `bench/results/stock-baseline.json`. The baseline is keyed
+by host, stock cargo version, repo pins, rounds and think gap, and any
+change to those remeasures it. `--remeasure-stock` forces a fresh baseline.
+
 Three layers, from "what agents actually wait for" to "why":
 
 | | tool | question | output |
