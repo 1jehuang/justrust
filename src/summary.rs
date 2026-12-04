@@ -95,6 +95,11 @@ pub struct Summary {
     /// `/proc/locks` while it was blocked: `pid N (command line[, run ID])`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lock_holders: Vec<String>,
+    /// Units jr-cargo's interface-hash early cutoff skipped after planning
+    /// them dirty (`JUSTRUST_CARGO_CUTOFF_LOG`): `<package> <mode> <target>`.
+    /// Their `Dirty` reasons are dropped from `rebuild_reasons`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cutoff_skips: Vec<String>,
 }
 
 /// A compile-only prebuild whose units this run found Fresh (`buildd`). The
@@ -1611,6 +1616,34 @@ pub fn build(
         prebuild: None,
         resident: None,
         lock_holders: Vec::new(),
+        cutoff_skips: Vec::new(),
+    }
+}
+
+impl Summary {
+    /// Apply jr-cargo's cutoff log: remember the skipped units and drop one
+    /// dependency-driven `Dirty` reason per skip, since those units never ran.
+    pub(crate) fn apply_cutoff_log(&mut self, log: &str) {
+        for line in log.lines() {
+            let Some(desc) = line.strip_prefix("skip ") else {
+                continue;
+            };
+            // `<package> <mode> <target>[\t<iface|items>]` (older jr-cargo: no kind).
+            let desc = match desc.trim().split_once('\t') {
+                Some((d, kind)) => format!("{} [{}]", d.trim(), kind.trim()),
+                None => desc.trim().to_owned(),
+            };
+            if let Some(pkg) = desc.split_whitespace().next()
+                && let Some(i) = self.rebuild_reasons.iter().position(|r| {
+                    r.package == pkg
+                        && (r.reason.starts_with("the dependency ")
+                            || r.reason.starts_with("info of dependency"))
+                })
+            {
+                self.rebuild_reasons.remove(i);
+            }
+            self.cutoff_skips.push(desc);
+        }
     }
 }
 
@@ -2134,13 +2167,21 @@ impl Summary {
         let reasons = self.rebuild_summary();
         let _ = writeln!(
             o,
-            "  units   {} compiled ({} local, {} deps, {} build scripts), {} fresh{}{}",
+            "  units   {} compiled ({} local, {} deps, {} build scripts), {} fresh{}{}{}",
             u.compiled,
             u.local,
             u.dependencies,
             u.build_scripts,
             u.fresh,
             u.depcache_line(),
+            if self.cutoff_skips.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", {} cut off (dependency interface unchanged)",
+                    self.cutoff_skips.len()
+                )
+            },
             reasons
                 .map(|r| format!(". Rebuilt because: {r}"))
                 .unwrap_or_default()
@@ -2373,6 +2414,41 @@ fn trunc(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod unfinished_build_tests {
     use super::*;
+
+    #[test]
+    fn cutoff_skips_drop_their_dependency_reasons_and_show_in_report() {
+        let mut s = Summary::default();
+        for (package, reason) in [
+            ("core", "the file `src/lib.rs` has changed"),
+            ("app", "the dependency `core` was rebuilt"),
+            ("cli", "the dependency `core` was rebuilt"),
+        ] {
+            s.rebuild_reasons.push(RebuildReason {
+                package: package.into(),
+                reason: reason.into(),
+            });
+        }
+        s.apply_cutoff_log("skip app Check { test: false } app\titems\nnoise\n");
+        assert_eq!(
+            s.cutoff_skips,
+            vec!["app Check { test: false } app [items]"]
+        );
+        let left: Vec<_> = s
+            .rebuild_reasons
+            .iter()
+            .map(|r| r.package.as_str())
+            .collect();
+        assert_eq!(left, ["core", "cli"]);
+        assert!(
+            s.agent_report("ok", &crate::agent_output::Hidden::default())
+                .contains("1 cut off (dependency interface unchanged)")
+        );
+        assert!(
+            !serde_json::to_string(&Summary::default())
+                .unwrap()
+                .contains("cutoff_skips")
+        );
+    }
 
     #[test]
     fn a_missing_output_is_reported_as_an_unfinished_build() {

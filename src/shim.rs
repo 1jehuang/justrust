@@ -830,7 +830,7 @@ fn run_unit(
     let mut child = spawned.ok()?;
     let job = crate::sys::Job::for_child(&child);
     let stderr = child.stderr.take()?;
-    let rmeta_at: Arc<Mutex<Option<(f64, Option<String>)>>> = Arc::default();
+    let rmeta_at: Arc<Mutex<RmetaSeen>> = Arc::default();
     let passes: Arc<Mutex<Vec<Pass>>> = Arc::default();
     let captured: Option<Arc<Mutex<Vec<Vec<u8>>>>> =
         (plan.is_some() || local_plan.is_some() || cranelift_on).then(Arc::default);
@@ -1137,10 +1137,13 @@ impl EarlyReply {
     }
 }
 
+/// When rustc announced the `.rmeta`, and its path.
+type RmetaSeen = Option<(f64, Option<String>)>;
+
 fn forward_stderr(
     stderr: std::process::ChildStderr,
     passes_on: bool,
-    rmeta_at: &Mutex<Option<(f64, Option<String>)>>,
+    rmeta_at: &Mutex<RmetaSeen>,
     passes: &Mutex<Vec<Pass>>,
     captured: Option<&Mutex<Vec<Vec<u8>>>>,
 ) {

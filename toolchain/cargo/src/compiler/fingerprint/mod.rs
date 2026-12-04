@@ -617,7 +617,7 @@ pub fn prepare_target(
             let desc = format!("{} {:?} {}", unit.pkg.name(), unit.mode, unit.target.name());
             let plan2 = plan.clone();
             let fresh = Job::new_fresh_with(Work::new(move |_| {
-                jr_cutoff::log_skip(&desc);
+                jr_cutoff::log_skip(&desc, plan2.kind());
                 plan2.commit();
                 write_fingerprint(&loc2, &fingerprint2)
             }));
@@ -797,6 +797,7 @@ fn jr_cutoff_prepare(
                 record: record.clone(),
                 rmeta_deps: rmeta_deps.clone(),
                 outputs: outputs.clone(),
+                per_item: Default::default(),
             };
             if p.has_matching_record() {
                 plan = Some(p);

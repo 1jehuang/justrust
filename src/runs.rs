@@ -621,6 +621,16 @@ pub fn render(s: &Summary, dir: &std::path::Path) -> String {
             String::new()
         }
     );
+    if !s.cutoff_skips.is_empty() {
+        let _ = writeln!(
+            o,
+            "Early cutoff: {} planned rebuilds skipped, dependency interface unchanged:",
+            s.cutoff_skips.len()
+        );
+        for d in s.cutoff_skips.iter().take(20) {
+            let _ = writeln!(o, "  {d}");
+        }
+    }
     if let Some(r) = &s.resident {
         let _ = writeln!(o, "{}", r.render());
     } else if let Some(r) = s.prebuild.as_ref().and_then(|p| p.resident.as_ref()) {

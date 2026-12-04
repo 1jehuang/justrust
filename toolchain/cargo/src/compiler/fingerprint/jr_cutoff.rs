@@ -217,9 +217,24 @@ pub struct CutoffPlan {
     pub rmeta_deps: Vec<PathBuf>,
     /// Own outputs, whose mtimes are bumped when the unit is cut off.
     pub outputs: Vec<PathBuf>,
+    /// Set by `probe` when a dependency's whole interface changed but the
+    /// per-item requirements still matched (shared across clones, read by
+    /// `log_skip`).
+    pub per_item: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CutoffPlan {
+    /// How the last successful probe cut off: `iface` (every dependency
+    /// interface hash unchanged) or `items` (an interface changed, but not
+    /// in any item this unit uses).
+    pub fn kind(&self) -> &'static str {
+        if self.per_item.load(std::sync::atomic::Ordering::Relaxed) {
+            "items"
+        } else {
+            "iface"
+        }
+    }
+
     /// Whether a record exists that covers exactly these dependencies and
     /// whose own outputs are still the ones it was written for.
     pub fn has_matching_record(&self) -> bool {
@@ -293,6 +308,8 @@ impl CutoffPlan {
                             debug!(
                                 "jr-cutoff: whole interface of {p:?} changed ({h} -> {now:?}), but per-item reqs still match"
                             );
+                            self.per_item
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
                             continue;
                         }
                         debug!("jr-cutoff: interface of {p:?} changed: {h} -> {now:?}");
@@ -340,11 +357,13 @@ impl CutoffPlan {
 }
 
 /// Counts cut-off units in this process, for `JUSTRUST_CARGO_CUTOFF_LOG`.
-pub fn log_skip(unit_desc: &str) {
+///
+/// Line format: `skip <package> <mode> <target>\t<iface|items>`.
+pub fn log_skip(unit_desc: &str, kind: &str) {
     if let Some(path) = std::env::var_os("JUSTRUST_CARGO_CUTOFF_LOG") {
         use std::io::Write;
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "skip {unit_desc}");
+            let _ = writeln!(f, "skip {unit_desc}\t{kind}");
         }
     }
 }
@@ -527,6 +546,7 @@ mod tests {
             record: record.clone(),
             rmeta_deps: vec![b.clone(), a.clone()],
             outputs: vec![out.clone()],
+            per_item: Default::default(),
         };
         assert!(plan.has_matching_record());
         assert!(plan.probe());
@@ -593,6 +613,7 @@ mod tests {
             record: record.clone(),
             rmeta_deps: vec![ws.clone(), third_party.clone()],
             outputs: vec![out.clone()],
+            per_item: Default::default(),
         };
         assert!(plan.has_matching_record());
         // Workspace dep rebuilt with same interface hash, third-party untouched -> cut off!
@@ -675,6 +696,7 @@ mod tests {
             record: record.clone(),
             rmeta_deps: vec![dep_used.clone(), dep_unused.clone()],
             outputs: vec![out.clone()],
+            per_item: Default::default(),
         };
 
         // 1. Unused transitive dep changes whole-crate iface -> CUT OFF!
@@ -687,6 +709,7 @@ mod tests {
         let item_other_v2 = ([0x02; 16], [0x99; 16]);
         write_fake_jritems(&dep_used, crate_h, &[item_used, item_other_v2]);
         assert!(plan.probe(), "unused public item change must cut off");
+        assert_eq!(plan.kind(), "items");
         plan.commit();
 
         // 3. Used dep changes the USED item -> MUST REBUILD!

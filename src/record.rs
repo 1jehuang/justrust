@@ -14,6 +14,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsString;
+
+/// jr-cargo's early-cutoff skip log inside a run directory.
+const CUTOFF_LOG: &str = "cutoff.log";
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -905,6 +908,9 @@ fn record(
         if tc.id.starts_with("jr-") {
             // justrust's compiler: the shim enables its caches.
             cmd.env("JUSTRUST_TOOLCHAIN_JR", "1");
+            // jr-cargo appends one line per early-cutoff skip. Read only by
+            // jr-cargo at run time: no fingerprint or cache key sees it.
+            cmd.env("JUSTRUST_CARGO_CUTOFF_LOG", run_dir.join(CUTOFF_LOG));
         }
     }
     apply_musl_linker(&mut cmd, pinned.as_ref(), &cargo_args)?;
@@ -1243,6 +1249,9 @@ fn finish(
     s.sched = sched;
     s.savings = crate::savings::from_dir(run_dir);
     s.lock_holders = std::mem::take(&mut *LOCK_HOLDERS.lock().unwrap());
+    if let Ok(log) = std::fs::read_to_string(run_dir.join(CUTOFF_LOG)) {
+        s.apply_cutoff_log(&log);
+    }
     if let Some((path, offset)) = RESIDENT_TRACE.lock().unwrap().take() {
         s.resident = crate::resident_trace::read_since(&path, offset);
     }
