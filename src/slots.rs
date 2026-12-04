@@ -153,6 +153,10 @@ struct SlotMeta {
     /// `shared_stamp` of the shared profile dir at the last seed or refresh.
     #[serde(default)]
     shared_stamp: f64,
+    /// [`TOOLCHAIN`] of the last run in this slot. Empty for slots from
+    /// older clients, which match any toolchain.
+    #[serde(default)]
+    toolchain: String,
 }
 
 fn subcommand_index(args: &[OsString]) -> Option<usize> {
@@ -586,16 +590,21 @@ fn pick(
     me: &str,
     free: impl FnMut(usize) -> bool,
 ) -> (Option<Pick>, usize) {
-    pick_compatible(metas, me, |_| false, free)
+    pick_compatible(metas, me, |_| false, |_| true, free)
 }
 
 /// Prefer an idle slot that last ran this request before creating another
 /// target tree. Compatibility is a locality hint, never a freshness proof:
 /// Cargo still executes and validates every input, including build-script env.
+/// `same_toolchain(i)`: slot i was last built by this run's compiler. The
+/// session's own slot is only reused across requests with the same compiler:
+/// a different rustc rebuilds every unit, so a cold slot costs no more and
+/// keeps the old toolchain's tree warm for when it is selected again.
 fn pick_compatible(
     metas: &[Option<SlotMeta>],
     me: &str,
     mut compatible: impl FnMut(usize) -> bool,
+    mut same_toolchain: impl FnMut(usize) -> bool,
     mut free: impl FnMut(usize) -> bool,
 ) -> (Option<Pick>, usize) {
     let mut busy = 0;
@@ -632,7 +641,7 @@ fn pick_compatible(
     }
     // Session ownership alone does not mean the previous package set is warm.
     // Prefer exact matches above, but keep the sticky slot as the next choice.
-    if let Some(i) = owned.filter(|&i| !tried[i]) {
+    if let Some(i) = owned.filter(|&i| !tried[i] && same_toolchain(i)) {
         tried[i] = true;
         if free(i) {
             return (Some(Pick::Sticky(i)), busy);
@@ -1338,6 +1347,11 @@ fn has_compatible_profile(
 /// such as build-script environment and source edits are validated by Cargo,
 /// which always runs again. Never use this to share a result or skip a build.
 fn request_key(args: &[OsString]) -> String {
+    let tc = TOOLCHAIN.lock().unwrap().clone();
+    request_key_for(args, &tc)
+}
+
+fn request_key_for(args: &[OsString], tc: &str) -> String {
     let mut k = std::env::current_dir()
         .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -1366,6 +1380,9 @@ fn request_key(args: &[OsString]) -> String {
     for (n, v) in env {
         k.push_str(&format!("\0{n}={v}"));
     }
+    if !tc.is_empty() {
+        k.push_str(&format!("\0toolchain={tc}"));
+    }
     k
 }
 
@@ -1377,10 +1394,28 @@ fn join_max_wait() -> Duration {
 /// The run id of the build this process records, for `<n>.run`.
 static OWNER_RUN: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// Identity of the compiler this build runs: a hash of the resolved rustc
+/// binary and its driver library (path, size, times), so a promoted
+/// toolchain installed under the same name is a different toolchain. Part
+/// of the request key, so warm reuse and joins never cross compilers.
+static TOOLCHAIN: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The [`TOOLCHAIN`] key for a rustc: its identity hashed, else its path.
+pub fn toolchain_key(rustc: &Path) -> String {
+    let id = crate::depcache::rustc_identity(rustc)
+        .unwrap_or_else(|| rustc.to_string_lossy().into_owned());
+    let mut h = crate::depcache::H128::new();
+    h.field(b"slot-toolchain-v1");
+    h.field(id.as_bytes());
+    h.hex()[..16].to_owned()
+}
+
 /// [`acquire`], naming the run in the slot so a run that joins it can say
 /// which build it waited for.
-pub fn acquire_for(args: &[OsString], run_id: &str) -> Option<Slot> {
+/// `toolchain` identifies the compiler the build runs (see [`TOOLCHAIN`]).
+pub fn acquire_for(args: &[OsString], run_id: &str, toolchain: &str) -> Option<Slot> {
     *OWNER_RUN.lock().unwrap() = run_id.to_owned();
+    *TOOLCHAIN.lock().unwrap() = toolchain.to_owned();
     acquire(args)
 }
 
@@ -1551,6 +1586,7 @@ fn acquire_with_probe_and_fs(
 
     let cap = capacity();
     let me = session_key();
+    let toolchain = TOOLCHAIN.lock().unwrap().clone();
     let key = request_key(args);
     let warm_reuse = std::env::var("JUSTRUST_SLOT_WARM_REUSE").as_deref() != Ok("0");
     let metas: Vec<Option<SlotMeta>> = (0..cap)
@@ -1578,6 +1614,11 @@ fn acquire_with_probe_and_fs(
                 warm_reuse
                     && std::fs::read_to_string(root.join(format!("{i}.req")))
                         .is_ok_and(|k| same_compile_request(&k, &key))
+            },
+            |i| {
+                metas[i]
+                    .as_ref()
+                    .is_none_or(|m| m.toolchain.is_empty() || m.toolchain == toolchain)
             },
             |i| {
                 locks[i] = try_lock(&root.join(format!("{i}.lock")));
@@ -1633,6 +1674,7 @@ fn acquire_with_probe_and_fs(
             seed_secs: m.seed_secs,
             seeded_from: m.seeded_from.clone(),
             shared_stamp: m.shared_stamp,
+            toolchain: m.toolchain.clone(),
         });
 
     let mut seed_secs = 0.0;
@@ -1696,6 +1738,9 @@ fn acquire_with_probe_and_fs(
         meta.owner = me;
     }
     meta.last_used = paths::now();
+    if !toolchain.is_empty() {
+        meta.toolchain = toolchain;
+    }
     if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
         let _ = std::fs::write(&meta_path, bytes);
     }
@@ -2462,12 +2507,12 @@ mod tests {
     fn warm_matching_slot_avoids_new_target_copy() {
         let metas = vec![meta("old", 10.0), None, None, None];
         assert_eq!(
-            pick_compatible(&metas, "new-session", |i| i == 0, |_| true),
+            pick_compatible(&metas, "new-session", |i| i == 0, |_| true, |_| true),
             (Some(Pick::Warm(0)), 0)
         );
         // No matching warm state: retain the existing bounded allocation rule.
         assert_eq!(
-            pick_compatible(&metas, "new-session", |_| false, |_| true),
+            pick_compatible(&metas, "new-session", |_| false, |_| true, |_| true),
             (Some(Pick::New(1)), 0)
         );
     }
@@ -2476,11 +2521,11 @@ mod tests {
     fn warm_reuse_keeps_sticky_and_never_probes_a_busy_slot_twice() {
         let metas = vec![meta("a", 10.0), meta("b", 20.0), None];
         assert_eq!(
-            pick_compatible(&metas, "a", |_| true, |_| true),
+            pick_compatible(&metas, "a", |_| true, |_| true, |_| true),
             (Some(Pick::Sticky(0)), 0)
         );
         assert_eq!(
-            pick_compatible(&metas, "a", |i| i == 1, |_| true),
+            pick_compatible(&metas, "a", |i| i == 1, |_| true, |_| true),
             (Some(Pick::Warm(1)), 0)
         );
         let mut probes = vec![0; metas.len()];
@@ -2488,6 +2533,7 @@ mod tests {
             pick_compatible(
                 &metas,
                 "c",
+                |_| true,
                 |_| true,
                 |i| {
                     probes[i] += 1;
@@ -2497,19 +2543,46 @@ mod tests {
             (Some(Pick::New(2)), 2)
         );
         assert_eq!(probes, [1, 1, 1]);
-        assert_eq!(pick_compatible(&metas, "c", |_| true, |_| false), (None, 3));
+        assert_eq!(
+            pick_compatible(&metas, "c", |_| true, |_| true, |_| false),
+            (None, 3)
+        );
+    }
+
+    #[test]
+    fn sticky_slot_is_not_reused_across_toolchains() {
+        let metas = vec![meta("a", 10.0), meta("b", 20.0), None];
+        // Own slot from another compiler, no exact match: a fresh slot.
+        assert_eq!(
+            pick_compatible(&metas, "a", |_| false, |i| i != 0, |_| true),
+            (Some(Pick::New(2)), 0)
+        );
+        // Same compiler: the sticky fallback still applies.
+        assert_eq!(
+            pick_compatible(&metas, "a", |_| false, |_| true, |_| true),
+            (Some(Pick::Sticky(0)), 0)
+        );
+    }
+
+    #[test]
+    fn request_key_includes_toolchain() {
+        let args = os(&["check", "-p", "x"]);
+        let a = request_key_for(&args, "aaaa");
+        let b = request_key_for(&args, "bbbb");
+        assert_eq!(a, request_key_for(&args, "aaaa"));
+        assert!(!same_compile_request(&a, &b));
     }
 
     #[test]
     fn warm_reuse_prefers_recent_seeded_state() {
         let mut metas = vec![meta("a", 10.0), meta("b", 20.0), None];
         assert_eq!(
-            pick_compatible(&metas, "c", |_| true, |_| true),
+            pick_compatible(&metas, "c", |_| true, |_| true, |_| true),
             (Some(Pick::Warm(1)), 0)
         );
         metas[1].as_mut().unwrap().seeded = false;
         assert_eq!(
-            pick_compatible(&metas, "c", |_| true, |_| true),
+            pick_compatible(&metas, "c", |_| true, |_| true, |_| true),
             (Some(Pick::Warm(0)), 0)
         );
     }

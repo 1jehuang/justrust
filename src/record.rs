@@ -788,7 +788,10 @@ fn record(
         std::thread::spawn(move || crate::sched::enter(&id))
     };
     // Agent runs get a private target dir so parallel agents do not block.
-    let mut slot = opts.agent.then(|| slots::acquire_for(args, id)).flatten();
+    let mut slot = opts
+        .agent
+        .then(|| slots::acquire_for(args, id, &slots::toolchain_key(&real_rustc)))
+        .flatten();
     let cargo_args = slot.as_ref().map_or(args, |s| s.args.as_slice());
     trace.mark("slot");
 

@@ -157,10 +157,12 @@ pub fn pick_compatible(
     metas: &Vec<Option<Meta>>,
     me: u64,
     compat: &Vec<bool>,
+    same_tc: &Vec<bool>,
     free: &Vec<bool>,
 ) -> (res: (Option<Pick>, usize))
     requires
         compat.len() == metas.len(),
+        same_tc.len() == metas.len(),
         free.len() == metas.len(),
     ensures
         // Soundness: the lease is in range and was actually acquired.
@@ -171,6 +173,8 @@ pub fn pick_compatible(
         res.1 <= metas.len(),
         // Pick kinds mean what they say.
         res.0 matches Some(Pick::Sticky(i)) ==> owned(metas@, me, i as int),
+        // The own slot is only reused off-request with the same compiler.
+        res.0 matches Some(Pick::Sticky(i)) ==> compat[i as int] || same_tc[i as int],
         res.0 matches Some(Pick::Warm(i)) ==> warm(metas@, compat@, i as int),
         res.0 matches Some(Pick::New(i)) ==> metas[i as int] is None,
         // Priority: a compatible owned slot that is free is always taken.
@@ -313,7 +317,7 @@ pub fn pick_compatible(
     let ghost warm_busy = true;
     // Phase 3: own slot even if not an exact match.
     if let Some(i) = owned_i {
-        if !tried[i] {
+        if !tried[i] && same_tc[i] {
             if probe(i, free, &mut tried, &mut busy, &mut probed) {
                 return (Some(Pick::Sticky(i)), busy);
             }

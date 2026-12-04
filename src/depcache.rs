@@ -738,7 +738,7 @@ fn rustc_version_on_disk(real: &Path, cache_root: Option<&Path>) -> Option<Strin
 /// small launcher for `librustc_driver`), each by size and times. `None`
 /// (ask the compiler every time) for a rustup proxy, whose answer depends
 /// on the directory and environment, and for anything unreadable.
-fn rustc_identity(real: &Path) -> Option<String> {
+pub(crate) fn rustc_identity(real: &Path) -> Option<String> {
     fn stamp(p: &Path) -> Option<String> {
         let m = std::fs::metadata(p).ok()?;
         let t = |t: std::io::Result<std::time::SystemTime>| {
