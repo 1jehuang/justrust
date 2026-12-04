@@ -299,6 +299,97 @@ mostly benchmark baselines and is not waste, but it hides fallback. Making
 6. Involuntary local fallback ~25 h (new)
 7. No-op repeats ~9 h
 
+## Cascade cutoff potential (interface-hash early cutoff)
+
+Read-only. Each "the dependency `X` was rebuilt" reason was followed
+through the same run's `rebuild_reasons` to the unit that started the chain.
+Hours are the summed `top_units` wall of the cascaded units, so they are a
+lower bound (only top units carry timings).
+
+| Chain root | Cascaded units | Share | Top-unit hours |
+|---|---:|---:|---:|
+| config/profile change | 74,884 | 51% | 4.7 |
+| source file edit (`src/*.rs` 23.2k, non-.rs inputs 0.9k) | 24,169 | 16% | 19.5 |
+| root not reported in the run (build-script reruns, dedup) | 23,745 | 16% | 8.2 |
+| name collision lib/test of same package (unresolvable) | 18,677 | 13% | 2.2 |
+| missing artifact / unreadable metadata | 1,509 | 1% | 1.7 |
+| toolchain | 1,158 | 1% | 0.1 |
+| source path moved, CLIPPY_ARGS, other env | ~2.4k | 2% | 0.4 |
+
+Only file-edit roots are cutoff candidates. When config, toolchain, or path
+changes, every dependent's own fingerprint changes too, so interface
+hashing cannot skip them. Those need the config/toolchain fixes in finding 2.
+
+How often an edit leaves the public interface unchanged was estimated from
+git history since 2026-10-01 (per-file commit diffs, non-test files). A
+file counts as interface-touching if any changed line is an item header (`fn`,
+`pub`, `struct`, `enum`, `trait`, `impl`, `use`, `mod`, attribute, macro). Body-only
+files: justrust 12%, jcode 39%, jcode-desktop 43%. This is a strong lower
+bound. Commits bundle many agent iterations, and private `fn`/`use`/`impl` lines
+are counted as interface changes although they do not change exported
+metadata. In the other direction, rmeta embeds MIR for generic and
+`#[inline]` functions, so some body edits do change it. Working range for
+agent edit iterations: **30-60% of file-edit cascades have an unchanged
+interface**, so **7k-15k of the 147k dependency-driven units (5-10%)**, or
+**~6-12 h** of the 19.5 h measured on top units. Cutoff also shortens the
+critical path for the edit-check-test loop, because the skipped units sit
+directly behind the edited crate.
+
+Conclusion: early cutoff is worthwhile but not the biggest lever on this
+data. Half of all cascade units come from config/profile flips. Fixing
+those (one shared profile for check/clippy/test, per-config artifact slots)
+removes more units than cutoff does. Cutoff ranks second.
+
+### Toolchain rebuilds (115k units) by cause
+
+Each run with "the toolchain changed" was compared against the toolchain id
+of the previous run in the same cwd and against the 36
+`toolchain/version.toml` bumps in the window.
+
+| Cause | Runs | Units |
+|---|---:|---:|
+| same toolchain id as the previous run in this dir (another process with a different rustc, e.g. stock vs jr, hosted mirror, or bench harness, built the dir in between) | 327 | 54,977 (48%) |
+| switch back to a toolchain this dir used before (flip-flop) | 60 | 30,766 (27%) |
+| promotion: first use of a new toolchain within 7 days of a bump | 81 | 24,273 (21%) |
+| new toolchain id not near a promotion | 16 | 5,004 (4%) |
+
+Promotions explain only about a fifth. About three quarters come from several
+rustc builds sharing one target dir. Fix: key target dirs (or the artifact
+slot) by toolchain id, so stock, jr, and old/new promoted toolchains each
+keep their own fresh artifacts and no flip ever invalidates another's. This
+is cheap in jr-cargo (slot = hash(toolchain id), with LRU GC) and removes
+~85k units. Pre-warming after promotion (finding 2) covers the rest.
+
+### Early cutoff design sketch (jr-cargo + jr-rustc)
+
+1. **Interface hash from jr-rustc.** When writing rmeta, jr-rustc computes
+   a stable hash of the exported metadata: public item signatures, exported
+   MIR (generic/inline), macros, trait impls, and crate attributes. It
+   excludes spans, the local source hash, and private items. It goes next
+   to the rmeta as `<crate>.ifh` and is reported to Cargo through the JSON
+   artifact notification.
+2. **Fingerprint by dependency interface, not by mtime/rebuild.** In jr-cargo's
+   `Fingerprint`, replace the dependency fingerprint input (today the dep's
+   own fingerprint hash, so any rebuild propagates) with the dep's `.ifh`
+   for rlib/rmeta deps. proc-macro and build-script deps keep full hashing,
+   because their behavior can change without an interface change.
+3. **Dynamic cutoff in the scheduler.** Unit A is rebuilt, emits rmeta early
+   (pipelining). Compare its new `.ifh` with the stored one. If unchanged,
+   mark dependents waiting on A fresh again and drop them from the queue,
+   unless their own inputs changed. This needs a "maybe dirty" state in
+   `JobQueue` that resolves when the dependency's rmeta notification arrives.
+4. **Linking still happens.** Binaries and test executables that
+   transitively link A must relink (codegen changed), but they do not need to
+   recompile. Only the final link and the test-binary units rerun.
+5. **Correctness.** Version the `.ifh` scheme in the toolchain cache key.
+   Fall back to full propagation when `.ifh` is missing (stock rustc). Add a
+   check mode (`JUSTRUST_CUTOFF_VERIFY`) that rebuilds anyway and asserts
+   identical rmeta for dependents, run in CI against the synth workload
+   before making cutoff the default.
+6. **Measure.** `bench/suite.py` synth before/after. Expected win is
+   concentrated on edits to lower crates in multi-crate workspaces
+   (jcode-desktop, jcode).
+
 ## Static pipeline model
 
 ```mermaid
