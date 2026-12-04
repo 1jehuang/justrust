@@ -1,0 +1,5 @@
+# file function expected-sha16 model
+src/slots.rs pick_compatible f00137757001b5bb src/slot_pick.rs
+src/slots.rs artifact_hash 6936bac2c9062910 src/unit_hash.rs
+src/slots.rs dir_hash 48e01a35bcf14b2b src/unit_hash.rs
+src/test_reuse.rs reusable b0ffb9f1b2e3c7a4 src/test_reuse.rs

@@ -198,7 +198,9 @@ fn should_scan(entry: Option<&Entry>, cwd_scan_ms: Option<f64>) -> bool {
 
 /// Whether `entry` is a passing result for `tree` still young enough to reuse.
 fn reusable(entry: &Entry, tree: &str, now: f64) -> bool {
-    entry.passed && entry.tree.as_deref() == Some(tree) && now - entry.at <= MAX_AGE_SECS
+    // A result from the future (clock stepped back) has no trustworthy age.
+    let age = now - entry.at;
+    entry.passed && entry.tree.as_deref() == Some(tree) && (0.0..=MAX_AGE_SECS).contains(&age)
 }
 
 /// Called before routing. Returns the exit code when an identical passing
@@ -426,6 +428,9 @@ mod tests {
         assert!(reusable(&e, "t", 1000.0 + 60.0));
         assert!(!reusable(&e, "u", 1060.0));
         assert!(!reusable(&e, "t", 1000.0 + MAX_AGE_SECS + 1.0));
+        // Clock stepped back: a future timestamp must not be reusable forever.
+        assert!(!reusable(&e, "t", 1000.0 - 1.0));
+        assert!(!reusable(&e, "t", f64::NAN));
         let failed = Entry {
             passed: false,
             ..e.clone()
