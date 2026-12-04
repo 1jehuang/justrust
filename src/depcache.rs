@@ -107,6 +107,27 @@ pub(crate) struct H128(
     #[allow(deprecated)] std::hash::SipHasher,
 );
 
+/// Byte sink for cache-key fields. `H128` hashes; proofs collect bytes.
+pub(crate) trait FieldSink {
+    fn len_prefix(&mut self, n: u64);
+    fn raw(&mut self, b: &[u8]);
+    /// Length-prefixed, so ("ab","c") and ("a","bc") differ.
+    fn field(&mut self, b: &[u8]) {
+        self.len_prefix(b.len() as u64);
+        self.raw(b);
+    }
+}
+
+impl FieldSink for H128 {
+    fn len_prefix(&mut self, n: u64) {
+        self.0.write_u64(n);
+        self.1.write_u64(n);
+    }
+    fn raw(&mut self, b: &[u8]) {
+        H128::raw(self, b)
+    }
+}
+
 impl H128 {
     #[allow(deprecated)]
     pub(crate) fn new() -> H128 {
@@ -117,9 +138,7 @@ impl H128 {
     }
     /// Length-prefixed, so ("ab","c") and ("a","bc") differ.
     pub(crate) fn field(&mut self, b: &[u8]) {
-        self.0.write_u64(b.len() as u64);
-        self.1.write_u64(b.len() as u64);
-        self.raw(b);
+        FieldSink::field(self, b)
     }
     pub(crate) fn raw(&mut self, b: &[u8]) {
         self.0.write(b);
@@ -1400,30 +1419,26 @@ fn rlib_only(args: &[String]) -> bool {
 
 /// True when `--emit` requests metadata without `link` (`cargo check` / `clippy`).
 pub(crate) fn metadata_only(args: &[String]) -> bool {
-    let mut emit: Option<&str> = None;
+    // rustc accumulates repeated `--emit` flags, so every one counts.
+    let mut has_meta = false;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--emit" {
-            emit = args.get(i + 1).map(String::as_str);
+        let emit = if args[i] == "--emit" {
             i += 1;
-        } else if let Some(v) = args[i].strip_prefix("--emit=") {
-            emit = Some(v);
-        }
-        i += 1;
-    }
-    emit.is_some_and(|e| {
-        let mut has_meta = false;
-        for part in e.split(',') {
+            args.get(i).map(String::as_str)
+        } else {
+            args[i].strip_prefix("--emit=")
+        };
+        for part in emit.into_iter().flat_map(|e| e.split(',')) {
             let kind = part.split('=').next().unwrap_or(part);
             if kind == "link" {
                 return false;
             }
-            if kind == "metadata" {
-                has_meta = true;
-            }
+            has_meta |= kind == "metadata";
         }
-        has_meta
-    })
+        i += 1;
+    }
+    has_meta
 }
 
 /// True when the invocation never invokes the linker (either `lib`/`rlib` only
@@ -3493,6 +3508,18 @@ mod tests {
     }
 
     #[test]
+    fn metadata_only_unions_repeated_emit_flags() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!metadata_only(&a(&["--emit=link", "--emit=metadata"])));
+        assert!(!metadata_only(&a(&[
+            "--emit", "link", "--emit", "metadata"
+        ])));
+        assert!(metadata_only(&a(&["--emit=dep-info", "--emit=metadata"])));
+        assert!(metadata_only(&a(&["--emit=dep-info,metadata"])));
+        assert!(!metadata_only(&a(&["--emit=dep-info"])));
+    }
+
+    #[test]
     fn metadata_only_ignores_native_archive_bytes() {
         let dir = std::env::temp_dir().join(format!("jr-meta-native-{}", std::process::id()));
         let target = dir.join("target");
@@ -3528,5 +3555,176 @@ mod tests {
             "linked rlib key must include native .a bytes"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Kani proofs (`justrust verify --harness depcache_proofs`).
+#[cfg(kani)]
+mod depcache_proofs {
+    use super::*;
+
+    /// A bounded path over the characters that matter to dep-info escaping.
+    fn any_path<const N: usize>() -> String {
+        let len: usize = kani::any();
+        kani::assume(len >= 1 && len <= N);
+        let mut s = String::new();
+        for _ in 0..len {
+            let c: u8 = kani::any();
+            kani::assume(c < 4);
+            s.push([b'a', b' ', b'\\', b':'][c as usize] as char);
+        }
+        s
+    }
+
+    /// rustc's dep-info writer escapes only spaces (`escape_dep_filename`).
+    fn escape(p: &str) -> String {
+        p.replace(' ', "\\ ")
+    }
+
+    /// The dep-info parser recovers exactly the paths rustc wrote, which is
+    /// what keeps a depcache hit from skipping a changed source file. Holds
+    /// for paths that do not end in a backslash (rustc's escaping cannot
+    /// represent those unambiguously).
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn dep_info_rule_roundtrip() {
+        let a = any_path::<3>();
+        let b = any_path::<3>();
+        kani::assume(!a.ends_with('\\') && !b.ends_with('\\'));
+        let line = format!("out.rmeta: {} {}", escape(&a), escape(&b));
+        let idx = find_rule_colon(&line).unwrap();
+        assert_eq!(idx, "out.rmeta".len());
+        let got = split_escaped(&line[idx + 1..]);
+        assert_eq!(got, vec![a, b]);
+    }
+
+    impl FieldSink for Vec<u8> {
+        fn len_prefix(&mut self, n: u64) {
+            self.extend_from_slice(&n.to_le_bytes());
+        }
+        fn raw(&mut self, b: &[u8]) {
+            self.extend_from_slice(b);
+        }
+    }
+
+    fn any_bytes<const N: usize>() -> Vec<u8> {
+        let len: usize = kani::any();
+        kani::assume(len <= N);
+        let mut v = Vec::new();
+        for _ in 0..len {
+            v.push(kani::any());
+        }
+        v
+    }
+
+    /// Cache keys length-prefix every field, so two different field lists
+    /// never feed the same byte stream to the hash.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn field_encoding_injective() {
+        let (a1, a2, b1, b2) = (
+            any_bytes::<2>(),
+            any_bytes::<2>(),
+            any_bytes::<2>(),
+            any_bytes::<2>(),
+        );
+        let mut x = Vec::new();
+        x.field(&a1);
+        x.field(&a2);
+        let mut y = Vec::new();
+        y.field(&b1);
+        y.field(&b2);
+        if x == y {
+            assert!(a1 == b1 && a2 == b2);
+        }
+    }
+
+    /// A unit hash is exactly 16 ASCII hex digits.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn is_unit_hash_exact() {
+        let len: usize = kani::any();
+        kani::assume(len <= 17);
+        let bytes: [u8; 17] = kani::any();
+        if let Ok(s) = std::str::from_utf8(&bytes[..len]) {
+            let expect = len == 16 && bytes[..len].iter().all(|b| b.is_ascii_hexdigit());
+            assert_eq!(is_unit_hash(s), expect);
+        }
+    }
+
+    fn any_token() -> String {
+        let pick: u8 = kani::any();
+        kani::assume(pick < 12);
+        [
+            "linker=x",
+            "link-arg=y",
+            "link-args=z",
+            "codegen-units=1",
+            "strip=none",
+            "opt-level=3",
+            "-Zthreads=8",
+            "-Zthreads",
+            "-Z",
+            "threads=4",
+            "threads",
+            "-Zfoo",
+        ][pick as usize]
+            .to_string()
+    }
+
+    /// Link-only codegen flags are exactly linker/link-arg/link-args, and
+    /// metadata-only ignores are exactly codegen-units/strip; the two sets are
+    /// disjoint from flags that change output (opt-level).
+    #[kani::proof]
+    fn ignored_codegen_rules_are_exact() {
+        let v = any_token();
+        let link =
+            v.starts_with("linker=") || v.starts_with("link-arg=") || v.starts_with("link-args=");
+        assert_eq!(is_ignored_link_codegen(&v), link);
+        let meta = v.starts_with("codegen-units=") || v.starts_with("strip=");
+        assert_eq!(is_ignored_metadata_only_codegen(&v), meta);
+        assert!(!is_ignored_link_codegen("opt-level=3"));
+        assert!(!is_ignored_metadata_only_codegen("opt-level=3"));
+    }
+
+    /// The `-Zthreads` rule skips only thread-count tokens and never another `-Z`.
+    #[kani::proof]
+    fn z_threads_skips_only_threads() {
+        let a = any_token();
+        let has_next: bool = kani::any();
+        let n = any_token();
+        let next = has_next.then_some(n.as_str());
+        match ignored_z_threads_step(&a, next) {
+            Some(1) => assert!(a == "-Zthreads" || a.starts_with("-Zthreads=")),
+            Some(2) => {
+                assert_eq!(a, "-Z");
+                let n = next.unwrap();
+                assert!(n == "threads" || n.starts_with("threads="));
+            }
+            Some(_) => panic!(),
+            None => assert!(a != "-Zthreads" && !a.starts_with("-Zthreads=")),
+        }
+    }
+
+    /// `metadata_only` is true iff some `--emit` asks for metadata and none for link.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn metadata_only_matches_union() {
+        let pick = |p: u8| {
+            [
+                "--emit=link",
+                "--emit=metadata",
+                "--emit=dep-info,metadata",
+                "--emit=metadata,link",
+                "-O",
+            ][p as usize]
+                .to_string()
+        };
+        let (p, q): (u8, u8) = (kani::any(), kani::any());
+        kani::assume(p < 5 && q < 5);
+        let args = vec![pick(p), pick(q)];
+        let link = args.iter().any(|a| a.contains("link"));
+        let meta = args.iter().any(|a| a.contains("metadata"));
+        assert_eq!(metadata_only(&args), meta && !link);
     }
 }
