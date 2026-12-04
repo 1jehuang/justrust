@@ -434,3 +434,46 @@ link, test run, tail. Duplicated work across components:
 
 Each must be measured before and after per AGENTS.md; numbers here are only
 the ranking basis.
+
+## Cascade roots by edited crate (addendum)
+
+Data: 65,200 local run summaries (`~/.justrust/runs/*/summary.json` plus
+`units.jsonl`), mined with a script that attributes each rebuilt workspace
+unit to the edited unit whose change started it (following cargo's
+`info of dependency X changed` / `the dependency X was rebuilt` chain back
+to a `the file ... has changed`, feature or source-path root). Cache hits
+and failed compiles are excluded. Runs whose reasons include
+`the toolchain changed` (490 with local compiles, 20,359 reason lines) are
+a separate category: no cutoff helps there, the fix is toolchain churn
+(see above).
+
+| quantity | value |
+|---|---|
+| runs with an edit root and local compiles | 23,883 |
+| of which rebuilt at least one dependent unit | 5,530 (23%) |
+| wall in root (edited) units | 21.2 h |
+| wall in dependent units (cutoff upper bound, CPU-ish) | 41.3 h |
+| wait after the last root unit finished (upper bound on wait saved) | 32.1 h |
+
+Dependents per cascading run: 1 unit in 1,356 runs, 2 to 9 in 2,333, 10+
+in 1,841. The roots that drive it are the hub crates of jcode:
+
+| root | dependent wall | dependent units |
+|---|---|---|
+| jcode-base | 7.1 h | 6,477 |
+| jcode-build-meta | 4.2 h | 3,405 |
+| jcode-app-core | 3.5 h | 1,133 |
+| jcode-core | 2.8 h | 4,847 |
+| jcode-tui | 2.1 h | 883 |
+| jcode-provider-core | 1.7 h | 2,723 |
+| jcode-message-types | 1.7 h | 3,542 |
+
+These are upper bounds: they assume every edit left the root's public
+metadata unchanged. Body-only edits (the common agent edit) do; signature
+edits do not. Wall sums overlap across parallel units, so the 32 h tail
+is the better wait estimate, and it is per run, not de-overlapped across
+concurrent agents (see "True agent wait"). `jcode-build-meta` stands out:
+it is a build-metadata crate whose content changes on every build, so a
+cutoff there is near certain and its 4.2 h is close to fully recoverable,
+even before compiler work (it can also be fixed by not embedding volatile
+data in a hub crate).
