@@ -3620,7 +3620,7 @@ mod depcache_proofs {
     /// Cache keys length-prefix every field, so two different field lists
     /// never feed the same byte stream to the hash.
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(22)]
     fn field_encoding_injective() {
         let (a1, a2, b1, b2) = (
             any_bytes::<2>(),
