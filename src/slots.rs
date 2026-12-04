@@ -924,14 +924,20 @@ fn seed(shared: &Path, slot: &Path) -> bool {
 /// use underscores, so the first `-<16 hex>` followed by `.` or the end is it.
 fn artifact_hash(name: &str) -> Option<&str> {
     let b = name.as_bytes();
+    // Byte-wise: `str::get` would abort the whole search when a 16-byte
+    // window ends inside a multi-byte char before the real hash (proven
+    // model: verify/verus/src/unit_hash.rs).
     for (i, _) in name.match_indices('-') {
-        let h = name.get(i + 1..i + 17)?;
+        let Some(h) = b.get(i + 1..i + 17) else {
+            break;
+        };
         let end_ok = b.get(i + 17).is_none_or(|&c| c == b'.');
         if end_ok
-            && h.bytes()
+            && h.iter()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         {
-            return Some(h);
+            // All-ASCII window right after an ASCII '-': valid boundaries.
+            return name.get(i + 1..i + 17);
         }
     }
     None
@@ -940,7 +946,11 @@ fn artifact_hash(name: &str) -> Option<&str> {
 /// The unit hash of a `.fingerprint/<name>-<hash>` or `build/<name>-<hash>` dir.
 fn dir_hash(name: &str) -> Option<&str> {
     let (_, h) = name.rsplit_once('-')?;
-    (h.len() == 16 && h.bytes().all(|c| c.is_ascii_hexdigit())).then_some(h)
+    // Lowercase only, like `artifact_hash`, so both parsers agree on a unit.
+    (h.len() == 16
+        && h.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
+    .then_some(h)
 }
 
 /// Unit dirs under `.fingerprint`, keyed by name, with the newest mtime of
@@ -2815,12 +2825,24 @@ mod tests {
         );
         assert_eq!(artifact_hash("jcode_desktop_ui.d"), None);
         assert_eq!(artifact_hash("rmetaIfln9S"), None);
+        // Regression: a 16-byte window ending mid-char must not abort the
+        // search before the real hash.
+        assert_eq!(
+            artifact_hash(
+                "x-a\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}-0123456789abcdef.rlib"
+            ),
+            Some("0123456789abcdef")
+        );
         assert_eq!(dir_hash("gpui-01e6fc7e6520e628"), Some("01e6fc7e6520e628"));
         assert_eq!(
             dir_hash("jcode-desktop-ui-01be5818b91178de"),
             Some("01be5818b91178de")
         );
         assert_eq!(dir_hash("serde"), None);
+        // Verus (verify/verus/src/unit_hash.rs): both parsers accept exactly
+        // lowercase hex, so they cannot disagree on one unit.
+        assert_eq!(dir_hash("gpui-01E6FC7E6520E628"), None);
+        assert_eq!(artifact_hash("libgpui-01E6FC7E6520E628.rlib"), None);
     }
 
     #[test]

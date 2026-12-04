@@ -57,6 +57,11 @@ pub struct Unit {
     pub max_rss_mb: f64,
     /// Seconds after start when rustc reported the `.rmeta` artifact.
     pub rmeta_secs: Option<f64>,
+    /// jr-rustc's public-interface hash of this crate (`<rmeta>.jriface`).
+    /// Consecutive equal hashes mean dependents could be cut off. Absent on
+    /// stock toolchains, cache hits and failed compiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iface_hash: Option<String>,
     pub exit: i32,
     pub passes: Vec<Pass>,
     /// Source or absence of compiler phase telemetry for a real compile.
@@ -825,7 +830,7 @@ fn run_unit(
     let mut child = spawned.ok()?;
     let job = crate::sys::Job::for_child(&child);
     let stderr = child.stderr.take()?;
-    let rmeta_at: Arc<Mutex<Option<f64>>> = Arc::default();
+    let rmeta_at: Arc<Mutex<Option<(f64, Option<String>)>>> = Arc::default();
     let passes: Arc<Mutex<Vec<Pass>>> = Arc::default();
     let captured: Option<Arc<Mutex<Vec<Vec<u8>>>>> =
         (plan.is_some() || local_plan.is_some() || cranelift_on).then(Arc::default);
@@ -948,7 +953,13 @@ fn run_unit(
     unit.sys = sys;
     unit.max_rss_mb = max_rss_mb;
     unit.exit = exit;
-    unit.rmeta_secs = rmeta_at.lock().ok().and_then(|g| *g).map(|t| t - start);
+    let rmeta = rmeta_at.lock().ok().and_then(|g| g.clone());
+    unit.rmeta_secs = rmeta.as_ref().map(|(t, _)| t - start);
+    if exit == 0 {
+        unit.iface_hash = rmeta
+            .and_then(|(_, path)| path)
+            .and_then(|path| read_iface_hash(std::path::Path::new(&path)));
+    }
     unit.passes = std::mem::take(&mut *passes.lock().unwrap());
     unit.phase_coverage = if passes_on {
         "time-passes"
@@ -1129,7 +1140,7 @@ impl EarlyReply {
 fn forward_stderr(
     stderr: std::process::ChildStderr,
     passes_on: bool,
-    rmeta_at: &Mutex<Option<f64>>,
+    rmeta_at: &Mutex<Option<(f64, Option<String>)>>,
     passes: &Mutex<Vec<Pass>>,
     captured: Option<&Mutex<Vec<Vec<u8>>>>,
 ) {
@@ -1157,10 +1168,10 @@ fn forward_stderr(
             }
             continue;
         }
-        if contains(&line, b"\"$message_type\":\"artifact\"")
-            && contains(&line, b"\"emit\":\"metadata\"")
-        {
-            *rmeta_at.lock().unwrap() = Some(paths::now());
+        let is_rmeta = contains(&line, b"\"$message_type\":\"artifact\"")
+            && contains(&line, b"\"emit\":\"metadata\"");
+        if is_rmeta {
+            *rmeta_at.lock().unwrap() = Some((paths::now(), artifact_path(&line)));
         }
         // Forward immediately: cargo relies on artifact notifications for pipelining.
         let _ = out.write_all(&line);
@@ -1169,6 +1180,23 @@ fn forward_stderr(
             c.lock().unwrap().push(line.clone());
         }
     }
+}
+
+/// The `artifact` path of a rustc artifact notification line.
+fn artifact_path(line: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(line.trim_ascii()).ok()?;
+    Some(v.get("artifact")?.as_str()?.to_owned())
+}
+
+/// The public-interface hash jr-rustc wrote beside an `.rmeta`
+/// (`<rmeta>.jriface`, 32 lowercase hex chars). Read-only: recording it does
+/// not touch any fingerprint or cache key. `None` on stock toolchains.
+pub(crate) fn read_iface_hash(rmeta: &std::path::Path) -> Option<String> {
+    let mut sidecar = rmeta.as_os_str().to_owned();
+    sidecar.push(".jriface");
+    let text = std::fs::read_to_string(sidecar).ok()?;
+    let h = text.trim();
+    (h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| h.to_owned())
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -1745,6 +1773,29 @@ mod tests {
             let args = flags.iter().map(OsString::from).collect::<Vec<_>>();
             assert_eq!(describe(&args).frontend_threads, None, "{flags:?}");
         }
+    }
+
+    #[test]
+    fn reads_iface_hash_sidecar_and_artifact_path() {
+        let dir = std::env::temp_dir().join(format!("jr-iface-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rmeta = dir.join("libfoo-abc.rmeta");
+        assert_eq!(read_iface_hash(&rmeta), None);
+        std::fs::write(
+            dir.join("libfoo-abc.rmeta.jriface"),
+            "0123456789abcdef0123456789abcdef\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_iface_hash(&rmeta).as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        std::fs::write(dir.join("libfoo-abc.rmeta.jriface"), "garbage\n").unwrap();
+        assert_eq!(read_iface_hash(&rmeta), None);
+        let line =
+            br#"{"$message_type":"artifact","artifact":"/t/libfoo-abc.rmeta","emit":"metadata"}"#;
+        assert_eq!(artifact_path(line).as_deref(), Some("/t/libfoo-abc.rmeta"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -477,3 +477,37 @@ it is a build-metadata crate whose content changes on every build, so a
 cutoff there is near certain and its 4.2 h is close to fully recoverable,
 even before compiler work (it can also be fixed by not embedding volatile
 data in a hub crate).
+
+## Correction: early cutoff already exists (2026-12-03)
+
+Interface-hash early cutoff is not a proposal. It is built and live:
+jr-rustc writes `<rmeta>.jriface` (the shim sets `JUSTRUST_RUSTC_IFACE_HASH=1`
+on jr toolchains), and jr-cargo `fingerprint/jr_cutoff.rs` swaps a dirty job
+for a fresh one when every rmeta dependency's interface hash matches the
+recorded one (`JUSTRUST_CARGO_CUTOFF`, default on). Current hosted slots
+contain `.jriface` sidecars, so the default toolchain ships it.
+
+Why "dependency X was rebuilt" cascades still dominate the records:
+
+- **The counts overstate real rebuilds.** The dirty reason is decided at
+  plan time; the cutoff probe runs later, after the dependency finishes,
+  and replaces the job. Recorded reasons therefore include units that were
+  then skipped. Skips go only to `JUSTRUST_CARGO_CUTOFF_LOG`, which runs do
+  not set, so the records cannot tell cut-off units from rebuilt ones. The
+  153k figure is an upper bound on cascade work, not a measurement.
+- **Eligibility is narrow.** Only `check` libs and non-linking `build` libs
+  qualify. Test-mode units (every dependent crate's `--lib`/`--tests`
+  target in `justrust test`), binaries, proc macros and build scripts are
+  never cut off, and test runs are the bulk of agent time.
+- **Most cascade roots change the interface by construction.** Toolchain
+  and config roots (the largest groups) change every hash, so cutoff
+  cannot help them.
+
+Recording fix (this commit): each compiled unit now carries `iface_hash`
+in `units.jsonl` (read from the sidecar after a successful compile, never a
+cache key input). Consecutive equal hashes for the same unit across runs
+show cutoff potential directly. Next steps: record cutoff skips in the run
+summary (have jr-cargo emit a skip line the client parses, so dirty reasons
+are corrected), and extend eligibility to test-mode units whose only dirty
+inputs are rmeta dependencies with unchanged interfaces (relink only, or
+reuse when no codegen input changed).
