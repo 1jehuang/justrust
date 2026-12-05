@@ -798,7 +798,10 @@ fn serve_requests(
     let mut watch_attempted = false;
     let mut watch: Option<InputWatch> = None;
     let mut revision = 0;
-    let mut parked_check: Option<crate::resident_body::ParkedCheckHandle> = None;
+    // One parked live `TyCtxt` per distinct compiler invocation (check, test,
+    // bin...), least recently used first. Agents alternate check and test on
+    // the same crate; a single slot discarded the other's session every time.
+    let mut parked: Vec<crate::resident_body::ParkedCheckHandle> = Vec::new();
     let worker_cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     loop {
         let (mut peer, request, mut prepared) =
@@ -961,22 +964,20 @@ fn serve_requests(
         let mut fastpath_reason: Option<&'static str> = None;
         let mut fastpath_status: Option<i32> = None;
         if batch.is_none() {
-            if let Some(ref mut handle) = parked_check {
-                if handle.matches(&argv, &worker_cwd) {
-                    match handle.try_fast_recheck() {
-                        crate::resident_body::RecheckOutcome::Done { status, reason } => {
-                            fastpath_status = Some(status);
-                            fastpath_reason = Some(reason);
-                        }
-                        crate::resident_body::RecheckOutcome::Fallback { reason } => {
-                            fastpath_reason = Some(reason);
-                            parked_check = None;
-                        }
+            if let Some(i) = parked.iter().position(|h| h.matches(&argv, &worker_cwd)) {
+                let mut handle = parked.remove(i);
+                match handle.try_fast_recheck() {
+                    crate::resident_body::RecheckOutcome::Done { status, reason } => {
+                        fastpath_status = Some(status);
+                        fastpath_reason = Some(reason);
+                        parked.push(handle);
                     }
-                } else {
-                    parked_check.take().unwrap().shutdown();
-                    fastpath_reason = Some("argv-or-cwd-changed");
+                    crate::resident_body::RecheckOutcome::Fallback { reason } => {
+                        fastpath_reason = Some(reason);
+                    }
                 }
+            } else if !parked.is_empty() {
+                fastpath_reason = Some("argv-or-cwd-changed");
             }
         }
         let (status, macro_stats) = if let Some(status) = fastpath_status {
@@ -1020,8 +1021,12 @@ fn serve_requests(
                                 }
                             },
                         );
-                        if new_handle.is_some() {
-                            parked_check = new_handle;
+                        if let Some(handle) = new_handle {
+                            parked.retain(|h| !h.matches(&argv, &worker_cwd));
+                            parked.push(handle);
+                            while parked.len() > max_parked_sessions() {
+                                parked.remove(0).shutdown();
+                            }
                             if fastpath_reason.is_none() {
                                 fastpath_reason = Some("parked-initial");
                             }
@@ -1077,7 +1082,13 @@ fn serve_requests(
         let (hits, misses, entries) = rustc_query_impl::resident_stats();
         let graph = rustc_middle::dep_graph::resident_graph_stats();
         let archive = rustc_middle::query::on_disk_cache::OnDiskCache::resident_stats();
-        let rss = rustc_data_structures::profiling::get_resident_set_size();
+        let mut rss = rustc_data_structures::profiling::get_resident_set_size();
+        // Over the memory cap, shed older parked sessions before retiring
+        // the whole worker (which would drop the most recent one too).
+        while parked.len() > 1 && rss.is_some_and(|rss| rss >= rss_limit_bytes) {
+            parked.remove(0).shutdown();
+            rss = rustc_data_structures::profiling::get_resident_set_size();
+        }
         let verify_start = Instant::now();
         // A concurrent artifact replacement cannot seed a later revision. Keep
         // the executed compiler's result, but retire this entire worker owner.
@@ -1175,7 +1186,7 @@ fn serve_requests(
         // so deallocation stays off the build critical path.
         rustc_middle::dep_graph::resident_graph_prune_stale();
         if retire {
-            drop(parked_check);
+            drop(parked);
             return Ok(());
         }
     }
@@ -1520,4 +1531,14 @@ mod tests {
             assert_eq!(bytes, [b'1' + index as u8]);
         }
     }
+}
+
+/// Parked live sessions kept per resident worker (`JUSTRUST_RESIDENT_PARKED`,
+/// default 3: check, test and one more), evicted least recently used.
+fn max_parked_sessions() -> usize {
+    std::env::var("JUSTRUST_RESIDENT_PARKED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3)
+        .max(1)
 }
