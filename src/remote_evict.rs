@@ -31,6 +31,10 @@ mod durable;
 pub mod orphans;
 
 #[cfg(unix)]
+#[path = "remote_evict_caches.rs"]
+pub mod caches;
+
+#[cfg(unix)]
 #[path = "remote_evict_outputs.rs"]
 mod outputs;
 
@@ -1085,6 +1089,25 @@ pub fn sweep_sent(dry: bool, cli: bool, log: &mut dyn FnMut(String)) {
         if orphans::serves_namespace_in(&base) || (cli && !dry) {
             spawn_namespace_sweep(base, now);
         }
+    }
+    let (n, bytes) =
+        caches::sweep_incr_stores(&home.join("ws"), caches::INCR_STORE_MAX_IDLE, now, &System);
+    if n > 0 {
+        log(format!(
+            "evict: pruned {n} idle shared incremental stores ({bytes} bytes)"
+        ));
+    }
+    let mirror = crate::paths::cache_root().unwrap_or_else(|| home.join("cache"));
+    let (n, bytes) = caches::trim_lru(
+        &mirror.join("prebuilt-mirror/v1/o"),
+        caches::MIRROR_OBJECTS_MAX_BYTES,
+        caches::MIRROR_OBJECT_MIN_IDLE,
+        now,
+    );
+    if n > 0 {
+        log(format!(
+            "evict: trimmed {n} least recently used prebuilt mirror objects ({bytes} bytes)"
+        ));
     }
     let tcs = orphans::sweep_toolchains(&home, orphans::TOOLCHAIN_MAX_AGE, now, &System);
     if tcs > 0 {
