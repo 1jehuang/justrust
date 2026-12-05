@@ -230,6 +230,21 @@ pub fn sent_max_age(probe: &dyn Probe, home: &Path) -> Duration {
     }
 }
 
+/// Under critical pressure (under 10% free) a 2 h grace protects so many
+/// recently built roots that nothing is evictable and the disk fills, failing
+/// every build. Shrink it; leases, the root lock and in-use checks still
+/// protect running builds.
+pub const CRITICAL_FRACTION: f64 = 0.10;
+pub const CRITICAL_GRACE: Duration = Duration::from_secs(15 * 60);
+
+pub fn pressure_grace(free: u64, total: u64, grace: Duration) -> Duration {
+    if (free as f64) < total as f64 * CRITICAL_FRACTION {
+        grace.min(CRITICAL_GRACE)
+    } else {
+        grace
+    }
+}
+
 /// Bytes that must be freed now, or 0 if free space is above the low
 /// watermark.
 pub fn deficit(free: u64, total: u64) -> u64 {
@@ -737,6 +752,7 @@ fn collect_with<R: std::ops::Deref<Target = Registry>>(
     if need == 0 {
         return Collection::default();
     }
+    let grace = pressure_grace(free, total, grace);
     let unavailable = || Collection {
         failed: true,
         bytes: 0,
@@ -1184,6 +1200,16 @@ mod tests {
             busy: Vec::new(),
             now,
         }
+    }
+
+    #[test]
+    fn grace_shrinks_only_under_critical_pressure() {
+        assert_eq!(pressure_grace(5, 100, DEFAULT_GRACE), CRITICAL_GRACE);
+        assert_eq!(pressure_grace(20, 100, DEFAULT_GRACE), DEFAULT_GRACE);
+        assert_eq!(
+            pressure_grace(5, 100, Duration::from_secs(60)),
+            Duration::from_secs(60)
+        );
     }
 
     #[test]
