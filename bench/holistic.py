@@ -25,10 +25,17 @@ Every edit sample verifies rustc compiled the exact unique marker for that round
 Every release sample verifies the binary exists locally and runs `--version`.
 Every test sample verifies nonzero passed tests matching between stacks.
 
-Usage:
-  bench/holistic.py [--only cold-clone,worktree,swarm-4,warm-heavy,warm-tiny]
-                    [--rounds 3] [--cold-rounds 1] [--stacks stock,remote]
-                    [--result bench/results/holistic-<ts>.json]
+Usage (every scenario is an independent job; there is no monolithic run):
+  bench/holistic.py list
+  bench/holistic.py run [scenario|category ...] [--stack both|remote|stock] [--jobs 6]
+  bench/holistic.py table [--publish]
+
+`run` stores each (scenario, stack) result under bench/results/holistic/.
+Stock is measured only when no valid stock result exists for this machine,
+stock cargo and pins (stock needs AC/performance; hosted does not). Hosted
+scenarios run concurrently, cold release builds one at a time. `table`
+assembles the latest valid results and regenerates SCOREBOARD.md when no
+row is missing.
 """
 from __future__ import annotations
 
@@ -43,6 +50,7 @@ import shutil
 import statistics
 import subprocess as sp
 import sys
+import threading
 import time
 import uuid
 
@@ -115,7 +123,22 @@ def power_state() -> dict:
     }
 
 
+_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def repo_lock(key: str) -> threading.Lock:
+    """Scenarios run concurrently; shared git state is serialized per key."""
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(key, threading.Lock())
+
+
 def ensure_source(name: str) -> Path:
+    with repo_lock(f'src-{name}'):
+        return _ensure_source(name)
+
+
+def _ensure_source(name: str) -> Path:
     spec = REPOS[name]
     src: Path = spec['source']
     pin: str = spec['pin']
@@ -309,7 +332,7 @@ def strip_private(rec: dict) -> dict:
     return {k: v for k, v in rec.items() if not k.startswith('_')}
 
 
-def run_cold_clone(stacks: list[str], rounds: int, stock_skip: frozenset = frozenset()) -> list[dict]:
+def run_cold_clone(stacks: list[str], rounds: int, only: set[str]) -> list[dict]:
     cases = [
         ('cold-rg-rel', 'ripgrep', 'build', ['--release', '--locked'], 'rg', False),
         ('cold-uv-check', 'uv', 'check', ['-p', 'uv-resolver', '--locked'], None, False),
@@ -317,11 +340,11 @@ def run_cold_clone(stacks: list[str], rounds: int, stock_skip: frozenset = froze
         ('cold-jcode-test', 'jcode', 'test', ['-p', 'jcode-tui', '--lib', 'jarvis_listen', '--locked'], None, True),
         ('cold-jcode-rel', 'jcode', 'build', ['--release', '-p', 'jcode', '--bin', 'jcode', '--locked'], 'jcode', False),
     ]
+    cases = [c for c in cases if c[0] in only]
     samples = []
     for name, repo, sub, args, binary, need_tests in cases:
         for r in range(rounds):
             order = stacks if r % 2 == 0 else list(reversed(stacks))
-            order = [x for x in order if not (x == 'stock' and name in stock_skip)]
             for st in order:
                 tag = uuid.uuid4().hex[:8]
                 co = ROOT / 'cold' / f'{name}-r{r}-{st}-{tag}'
@@ -343,19 +366,21 @@ def run_cold_clone(stacks: list[str], rounds: int, stock_skip: frozenset = froze
     return samples
 
 
-def run_worktree(stacks: list[str], rounds: int, stock_skip: frozenset = frozenset()) -> list[dict]:
+def run_worktree(stacks: list[str], rounds: int, only: set[str]) -> list[dict]:
     cases = [
         ('wt-rg-test', 'ripgrep', 'test', ['-p', 'ignore', '--lib', '--locked'], True),
         ('wt-uv-check', 'uv', 'check', ['-p', 'uv-resolver', '--locked'], False),
         ('wt-jcode-test', 'jcode', 'test', ['-p', 'jcode-tui', '--lib', 'jarvis_listen', '--locked'], True),
     ]
+    cases = [c for c in cases if c[0] in only]
     # Warm a base clone per repo on hosted (and stock base exists, though each worktree has fresh target/)
     bases: dict[str, Path] = {}
     for _, repo, sub, args, _ in cases:
         if repo not in bases:
             base = ROOT / 'wt-base' / repo
-            if not (base / 'Cargo.toml').exists():
-                make_git_clone(repo, base)
+            with repo_lock(f'wt-base-{repo}'):
+                if not (base / 'Cargo.toml').exists():
+                    make_git_clone(repo, base)
             bases[repo] = base
             if 'remote' in stacks:
                 print(f'  [worktree] priming base repo {repo} on hosted ...', flush=True)
@@ -369,11 +394,11 @@ def run_worktree(stacks: list[str], rounds: int, stock_skip: frozenset = frozens
         pin = REPOS[repo]['pin']
         for r in range(rounds):
             order = stacks if r % 2 == 0 else list(reversed(stacks))
-            order = [x for x in order if not (x == 'stock' and name in stock_skip)]
             for st in order:
                 tag = uuid.uuid4().hex[:8]
                 wt = ROOT / 'wt-runs' / f'{name}-r{r}-{st}-{tag}'
-                make_worktree(base, wt, pin)
+                with repo_lock(f'wt-base-{repo}'):
+                    make_worktree(base, wt, pin)
                 marker = f'holistic_wt_{tag}'
                 inject_marker(wt, repo, marker)
                 print(f'  [worktree]   {name:16s} r{r+1} {st:6s} ...', end=' ', flush=True)
@@ -461,12 +486,14 @@ def run_swarm4(stacks: list[str], rounds: int) -> list[dict]:
 
 
 def run_warm(category: str, cases: list[tuple], stacks: list[str], rounds: int, think_gap_s: float = 0.0,
-             stock_skip: frozenset = frozenset()) -> list[dict]:
+             only: set[str] | None = None) -> list[dict]:
     """Measure resident steady-state edits, not initial resident compilation."""
     samples = []
     for name, repo, sub, args, need_tests in cases:
+        if only is not None and name not in only:
+            continue
         checkouts: dict[str, Path] = {}
-        case_stacks = [x for x in stacks if not (x == 'stock' and name in stock_skip)]
+        case_stacks = stacks
         for st in case_stacks:
             co = ROOT / category / f'{st}-{name}'
             if not (co / 'Cargo.toml').exists():
@@ -530,7 +557,8 @@ def paired_rejections(samples: list[dict]) -> dict[int, list[str]]:
             if sample.get('errors') or sample.get('exit', 0) != 0:
                 reasons.append('pair contains a failed sample')
             # Swarm sub-runs must also stay on AC/performance throughout.
-            for run in [sample, *sample.get('agents', [])]:
+            # Laptop power only affects stock: hosted compiles elsewhere.
+            for run in ([sample, *sample.get('agents', [])] if sample['stack'] == 'stock' else []):
                 for field in ('power', 'power_after'):
                     power = run.get(field) or {}
                     if power.get('ac') is not True or power.get('epp') != 'performance':
@@ -664,65 +692,6 @@ def write_scoreboard(doc: dict, out_path: Path, cats: list[str]) -> None:
     print(f"Scoreboard updated: {SCOREBOARD}")
 
 
-STOCK_BASELINE = HERE / 'results' / 'stock-baseline.json'
-
-
-def stock_baseline_key(stock_ver: str, rounds: int, cold_rounds: int, think_gap: float) -> dict:
-    """Stock timings depend only on this machine, stock cargo, pinned sources and
-    the scenario shape, never on justrust. Any change here forces remeasurement."""
-    return {
-        'host': platform.node(),
-        'stock_cargo_version': stock_ver,
-        'pins': {k: v['pin'] for k, v in REPOS.items()},
-        'rounds': rounds,
-        'cold_rounds': cold_rounds,
-        'think_gap_s': think_gap,
-        # Bump when stock scenario commands or measurement method change.
-        'scenario_version': 1,
-    }
-
-
-def stock_sample_valid(s: dict) -> bool:
-    if s.get('stack') != 'stock' or s.get('errors') or s.get('exit', 0) != 0:
-        return False
-    for run in [s, *s.get('agents', [])]:
-        for f in ('power', 'power_after'):
-            pw = run.get(f) or {}
-            if pw.get('ac') is not True or pw.get('epp') != 'performance':
-                return False
-    return True
-
-
-def load_stock_baseline(key: dict) -> dict[str, list[dict]]:
-    """scenario -> valid stock samples (complete set of rounds only)."""
-    try:
-        doc = json.loads(STOCK_BASELINE.read_text())
-    except (OSError, ValueError):
-        return {}
-    if doc.get('key') != key:
-        return {}
-    return doc.get('scenarios', {})
-
-
-def save_stock_baseline(key: dict, samples: list[dict], expected_rounds) -> None:
-    """Merge fully valid stock scenarios into the baseline file."""
-    try:
-        doc = json.loads(STOCK_BASELINE.read_text())
-        if doc.get('key') != key:
-            doc = {}
-    except (OSError, ValueError):
-        doc = {}
-    scen = doc.get('scenarios', {})
-    by: dict[str, list[dict]] = {}
-    for x in samples:
-        if x.get('stack') == 'stock' and not x.get('reused_stock_baseline'):
-            by.setdefault(x['scenario'], []).append(x)
-    for name, xs in by.items():
-        if len(xs) >= expected_rounds(xs[0]['category']) and all(map(stock_sample_valid, xs)):
-            scen[name] = xs
-    STOCK_BASELINE.write_text(json.dumps({'key': key, 'scenarios': scen}, indent=2) + '\n')
-
-
 def pin_stack() -> tuple[str, str | None]:
     """Freeze the client binary and hosted compiler for the whole run."""
     global JUSTRUST, PINNED_TOOLCHAIN
@@ -745,134 +714,238 @@ def pin_stack() -> tuple[str, str | None]:
     return JUSTRUST, PINNED_TOOLCHAIN
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--only', default='cold-clone,worktree,swarm-4,warm-heavy,warm-tiny,agent-paced')
-    ap.add_argument('--stacks', default='stock,remote')
-    ap.add_argument('--rounds', type=int, default=3)
-    ap.add_argument('--cold-rounds', type=int, default=1)
-    ap.add_argument('--think-gap', type=float, default=5.0)
-    ap.add_argument('--result', default='')
-    ap.add_argument('--remeasure-stock', action='store_true',
-                    help='ignore bench/results/stock-baseline.json and time stock again')
-    args = ap.parse_args()
+# ---------------------------------------------------------------------------
+# Independent scenarios. Every (scenario, stack) is its own job whose samples
+# are stored on their own; `table` assembles the latest valid samples. Stock
+# timings do not depend on justrust, so stock is measured once per machine and
+# stock toolchain and reused; hosted jobs run concurrently.
 
-    cats = [c.strip() for c in args.only.split(',') if c.strip()]
-    stacks = [s.strip() for s in args.stacks.split(',') if s.strip()]
+THINK_GAP_S = 5.0
+WARM_ROUNDS = 3
+COLD_ROUNDS = 1
+SWARM_ROUNDS = 2
+
+WARM_CASES = {
+    'warm-tiny': [
+        ('warm-rg-test', 'ripgrep', 'test', ['-p', 'ignore', '--lib', '--locked'], True),
+        ('warm-uv-check', 'uv', 'check', ['-p', 'uv-resolver', '--locked'], False),
+    ],
+    'warm-heavy': [
+        ('warm-jcode-test', 'jcode', 'test', ['-p', 'jcode-tui', '--lib', 'jarvis_listen', '--locked'], True),
+        ('warm-jcode-bin', 'jcode', 'check', ['-p', 'jcode', '--bin', 'jcode', '--locked'], False),
+    ],
+    'agent-paced': [
+        ('paced-uv-check', 'uv', 'check', ['-p', 'uv-resolver', '--locked'], False),
+        ('paced-jcode-test', 'jcode', 'test', ['-p', 'jcode-tui', '--lib', 'jarvis_listen', '--locked'], True),
+    ],
+}
+
+# scenario -> category, in table order.
+SCENARIOS: dict[str, str] = {}
+for _cat, _cases in WARM_CASES.items():
+    for _c in _cases:
+        SCENARIOS[_c[0]] = _cat
+SCENARIOS['swarm-4-makespan'] = 'swarm-4'
+for _n in ('wt-rg-test', 'wt-uv-check', 'wt-jcode-test'):
+    SCENARIOS[_n] = 'worktree'
+for _n in ('cold-rg-rel', 'cold-uv-check', 'cold-uv-rel', 'cold-jcode-test', 'cold-jcode-rel'):
+    SCENARIOS[_n] = 'cold-clone'
+
+STORE = HERE / 'results' / 'holistic'
+
+
+def run_scenario(name: str, stack: str) -> list[dict]:
+    cat = SCENARIOS[name]
+    if cat in WARM_CASES:
+        return run_warm(cat, WARM_CASES[cat], [stack], WARM_ROUNDS,
+                        think_gap_s=THINK_GAP_S if cat == 'agent-paced' else 0.0, only={name})
+    if cat == 'swarm-4':
+        return run_swarm4([stack], SWARM_ROUNDS)
+    if cat == 'worktree':
+        return run_worktree([stack], COLD_ROUNDS, {name})
+    return run_cold_clone([stack], COLD_ROUNDS, {name})
+
+
+def expected_rounds(name: str) -> int:
+    cat = SCENARIOS[name]
+    return {'swarm-4': SWARM_ROUNDS, 'worktree': COLD_ROUNDS, 'cold-clone': COLD_ROUNDS}.get(cat, WARM_ROUNDS)
+
+
+def sample_valid(s: dict) -> bool:
+    if s.get('errors') or s.get('exit', 0) != 0:
+        return False
+    if s.get('stack') == 'stock':
+        for run in [s, *s.get('agents', [])]:
+            for f in ('power', 'power_after'):
+                pw = run.get(f) or {}
+                if pw.get('ac') is not True or pw.get('epp') != 'performance':
+                    return False
+    return True
+
+
+def store_path(name: str, stack: str) -> Path:
+    return STORE / f'{name}.{stack}.json'
+
+
+def load_entry(name: str, stack: str) -> dict | None:
+    try:
+        return json.loads(store_path(name, stack).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def identity(stack: str) -> dict:
+    if stack == 'stock':
+        return {'host': platform.node(),
+                'stock_cargo_version': sp.check_output([STOCK_CARGO, '--version'], text=True).strip(),
+                'pins': {k: v['pin'] for k, v in REPOS.items()}}
+    return {'client': sp.check_output([JUSTRUST, '--version'], text=True).strip(),
+            'hosted_toolchain': PINNED_TOOLCHAIN,
+            'pins': {k: v['pin'] for k, v in REPOS.items()}}
+
+
+def stock_current(name: str, ident: dict) -> bool:
+    e = load_entry(name, 'stock')
+    return bool(e and e.get('identity') == ident and e.get('valid'))
+
+
+def run_job(name: str, stack: str) -> dict:
+    ident = identity(stack)
+    t0 = time.time()
+    try:
+        samples = run_scenario(name, stack)
+        err = None
+    except Exception as e:  # one scenario failing never stops the others
+        samples, err = [], f'{type(e).__name__}: {e}'
+    valid = (err is None and len(samples) >= expected_rounds(name)
+             and all(map(sample_valid, samples)))
+    entry = {'scenario': name, 'category': SCENARIOS[name], 'stack': stack,
+             'identity': ident, 'measured': time.strftime('%Y%m%d-%H%M%S', time.localtime(t0)),
+             'seconds': round(time.time() - t0, 1), 'valid': valid, 'error': err,
+             'samples': samples}
+    old = load_entry(name, stack)
+    # Never replace a valid measurement of the same identity with an invalid one.
+    if valid or not (old and old.get('valid') and old.get('identity') == ident):
+        STORE.mkdir(parents=True, exist_ok=True)
+        store_path(name, stack).write_text(json.dumps(entry, indent=2) + '\n')
+    walls = [s['wall'] for s in samples]
+    print(f"done {name:18s} {stack:6s} {'ok ' if valid else 'BAD'} "
+          f"walls={walls} ({entry['seconds']}s){'  ' + err if err else ''}", flush=True)
+    return entry
+
+
+def select(names: list[str]) -> list[str]:
+    if not names or names == ['all']:
+        return list(SCENARIOS)
+    out = []
+    for n in names:
+        if n in SCENARIOS:
+            out.append(n)
+        elif n in set(SCENARIOS.values()):
+            out += [s for s, c in SCENARIOS.items() if c == n]
+        else:
+            raise SystemExit(f'unknown scenario or category: {n} (known: {", ".join(SCENARIOS)})')
+    return list(dict.fromkeys(out))
+
+
+def cmd_run(args) -> None:
     ROOT.mkdir(parents=True, exist_ok=True)
-
-    pw = power_state()
-    print(f"Power state: {pw}")
-    if not pw['ac'] or pw['epp'] != 'performance':
-        print("WARNING: Laptop is not on AC + epp=performance; stock numbers may be throttled!")
-
     client, toolchain = pin_stack()
-    print(f"Pinned client {client} | hosted toolchain {toolchain or '(service default, unpinned)'}")
-    jr_ver = sp.check_output([JUSTRUST, '--version'], text=True).strip()
-    stock_ver = sp.check_output([STOCK_CARGO, '--version'], text=True).strip()
-    print(f"Client: {jr_ver} | Stock: {stock_ver}")
+    print(f"Pinned client {client} | hosted toolchain {toolchain or '(service default)'}")
+    names = select(args.scenarios)
+    stacks = ['stock', 'remote'] if args.stack == 'both' else [args.stack]
+    stock_jobs, remote_jobs = [], []
+    if 'stock' in stacks:
+        ident = identity('stock')
+        pw = power_state()
+        for n in names:
+            if args.remeasure_stock or not stock_current(n, ident):
+                stock_jobs.append(n)
+        if stock_jobs and (not pw['ac'] or pw['epp'] != 'performance'):
+            print(f"SKIP stock {stock_jobs}: laptop not on AC/performance ({pw}); "
+                  "stock timings would be rejected. Rerun on AC.")
+            stock_jobs = []
+        reused = [n for n in names if n not in stock_jobs and stock_current(n, ident)]
+        if reused:
+            print(f"stock reused (unchanged machine/toolchain/pins): {', '.join(reused)}")
+    if 'remote' in stacks:
+        remote_jobs = names
+    # Stock shares this laptop's CPU: one at a time. Hosted jobs run
+    # concurrently, except cold release builds, which each saturate many
+    # hosted cores and would skew each other.
+    heavy = [n for n in remote_jobs if n.startswith('cold-') and n.endswith('-rel')]
+    light = [n for n in remote_jobs if n not in heavy]
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs) + 2) as ex:
+        futs = [ex.submit(lambda: [run_job(n, 'stock') for n in stock_jobs])]
+        futs.append(ex.submit(lambda: [run_job(n, 'remote') for n in heavy]))
+        lite = ThreadPoolExecutor(max_workers=max(1, args.jobs))
+        futs += [lite.submit(run_job, n, 'remote') for n in light]
+        for f in futs:
+            f.result()
+        lite.shutdown()
+    cmd_table(args)
 
-    ts = time.strftime('%Y%m%d-%H%M%S')
-    out_path = Path(args.result) if args.result else HERE / 'results' / f'holistic-{ts}.json'
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    doc = json.loads(out_path.read_text()) if out_path.exists() else {
-        'schema': 1,
-        'started': ts,
-        'host': platform.node(),
-        'justrust_version': jr_ver,
-        'stock_cargo_version': stock_ver,
-        'hosted_toolchain': toolchain,
-        'samples': [],
-    }
 
-    key = stock_baseline_key(stock_ver, args.rounds, args.cold_rounds, args.think_gap)
-    cached = {} if (args.remeasure_stock or 'stock' not in stacks) else load_stock_baseline(key)
-    skip = frozenset(cached)
-    if skip:
-        print(f"Reusing stock baseline for {len(skip)} scenarios ({STOCK_BASELINE.name}); "
-              "--remeasure-stock to time stock again")
+def cmd_table(args) -> None:
+    samples, rows_meta, missing = [], {}, []
+    clients = set()
+    for n in SCENARIOS:
+        for st in ('stock', 'remote'):
+            e = load_entry(n, st)
+            if not e or not e.get('valid'):
+                missing.append(f'{n}/{st}')
+                continue
+            if st == 'remote':
+                clients.add(e['identity'].get('client'))
+            rows_meta[(n, st)] = e['measured']
+            samples += e['samples']
+    summ = summarize(samples)
+    doc = {'schema': 2, 'started': time.strftime('%Y%m%d-%H%M%S'), 'host': platform.node(),
+           'justrust_version': ' + '.join(sorted(c for c in clients if c)) or '-',
+           'stock_cargo_version': sp.check_output([STOCK_CARGO, '--version'], text=True).strip(),
+           'samples': samples, 'summary': summ, 'missing': missing}
+    print(f"{'Category':12s} {'Scenario':18s} {'Stock':>9s} {'Hosted':>8s} {'Speedup':>8s}  measured (stock / hosted)")
+    for sc, cat in SCENARIOS.items():
+        r = summ['rows'].get(sc)
+        st = f"{r['stock_median_s']:.2f}s" if r and r['stock_median_s'] else '-'
+        ho = f"{r['hosted_median_s']:.2f}s" if r and r['hosted_median_s'] else '-'
+        x = f"{r['speedup']:.2f}x" if r and r['speedup'] else '-'
+        print(f"{cat:12s} {sc:18s} {st:>9s} {ho:>8s} {x:>8s}  "
+              f"{rows_meta.get((sc, 'stock'), 'missing')} / {rows_meta.get((sc, 'remote'), 'missing')}")
+    print(f"\nCategory geomeans: {summ['category_geomean_speedup']}")
+    print(f"Telemetry-weighted: {summ['telemetry_weighted_speedup']}x | unweighted: {summ['unweighted_geomean_speedup']}x")
+    if len(clients) > 1:
+        print(f"NOTE: hosted rows come from different clients: {sorted(clients)}")
+    if missing:
+        print(f"Missing or invalid: {', '.join(missing)}")
+        print("Fill a gap: bench/holistic.py run <scenario> [--stack stock|remote|both]")
+    out = HERE / 'results' / f"holistic-table-{doc['started']}.json"
+    out.write_text(json.dumps(doc, indent=2) + '\n')
+    if getattr(args, 'publish', False) or not missing:
+        upload_result(out)
+        write_scoreboard(doc, out, list(ALL_CATEGORIES) if not missing else [])
 
-    def rounds_for(cat):
-        return args.cold_rounds if cat in ('cold-clone', 'worktree') else (
-            max(1, min(args.rounds, 2)) if cat == 'swarm-4' else args.rounds)
 
-    def add(cat, new):
-        for name, xs in cached.items():
-            if xs and xs[0]['category'] == cat:
-                doc['samples'].extend({**x, 'reused_stock_baseline': True} for x in xs)
-        doc['samples'].extend(new)
-        if 'stock' in stacks:
-            save_stock_baseline(key, new, rounds_for)
-
-    def save():
-        doc['summary'] = summarize(doc['samples'])
-        doc['updated'] = time.strftime('%Y%m%d-%H%M%S')
-        out_path.write_text(json.dumps(doc, indent=2) + '\n')
-
-    ordered_cats = [c for c in ('warm-tiny', 'warm-heavy', 'agent-paced', 'swarm-4', 'worktree', 'cold-clone') if c in cats]
-    total_steps = max(1, len(ordered_cats))
-    done_steps = 0
-
-    def emit_progress(label):
-        print(f"JCODE_PROGRESS {json.dumps({'done': done_steps, 'total': total_steps, 'label': label})}", flush=True)
-
-    if 'warm-tiny' in cats:
-        emit_progress('warm-tiny')
-        add('warm-tiny', run_warm('warm-tiny', [
-            ('warm-rg-test', 'ripgrep', 'test', ['-p', 'ignore', '--lib', '--locked'], True),
-            ('warm-uv-check', 'uv', 'check', ['-p', 'uv-resolver', '--locked'], False),
-        ], stacks, args.rounds, stock_skip=skip))
-        save()
-        done_steps += 1
-    if 'warm-heavy' in cats:
-        emit_progress('warm-heavy')
-        add('warm-heavy', run_warm('warm-heavy', [
-            ('warm-jcode-test', 'jcode', 'test', ['-p', 'jcode-tui', '--lib', 'jarvis_listen', '--locked'], True),
-            ('warm-jcode-bin', 'jcode', 'check', ['-p', 'jcode', '--bin', 'jcode', '--locked'], False),
-        ], stacks, args.rounds, stock_skip=skip))
-        save()
-        done_steps += 1
-    if 'agent-paced' in cats:
-        emit_progress('agent-paced')
-        add('agent-paced', run_warm('agent-paced', [
-            ('paced-uv-check', 'uv', 'check', ['-p', 'uv-resolver', '--locked'], False),
-            ('paced-jcode-test', 'jcode', 'test', ['-p', 'jcode-tui', '--lib', 'jarvis_listen', '--locked'], True),
-        ], stacks, args.rounds, think_gap_s=args.think_gap, stock_skip=skip))
-        save()
-        done_steps += 1
-    if 'swarm-4' in cats:
-        emit_progress('swarm-4')
-        sw_stacks = [x for x in stacks if not (x == 'stock' and 'swarm-4-makespan' in skip)]
-        add('swarm-4', run_swarm4(sw_stacks, max(1, min(args.rounds, 2))))
-        save()
-        done_steps += 1
-    if 'worktree' in cats:
-        emit_progress('worktree')
-        add('worktree', run_worktree(stacks, args.cold_rounds, stock_skip=skip))
-        save()
-        done_steps += 1
-    if 'cold-clone' in cats:
-        emit_progress('cold-clone')
-        add('cold-clone', run_cold_clone(stacks, args.cold_rounds, stock_skip=skip))
-        save()
-        done_steps += 1
-    emit_progress('done')
-
-    s = doc['summary']
-    print('\n================ HOLISTIC SUMMARY ================')
-    for rejection in s['rejected_samples']:
-        print(f"REJECTED sample {rejection['index']}: {'; '.join(rejection['reasons'])}")
-    print(f"{'Category':12s} {'Scenario':18s} {'Stock':>8s} {'Hosted':>8s} {'Speedup':>8s}")
-    for sc, r in s['rows'].items():
-        st = f"{r['stock_median_s']:.2f}s" if r['stock_median_s'] is not None else '-'
-        ho = f"{r['hosted_median_s']:.2f}s" if r['hosted_median_s'] is not None else '-'
-        sp_s = f"{r['speedup']:.2f}x" if r['speedup'] is not None else '-'
-        print(f"{r['category']:12s} {sc:18s} {st:>8s} {ho:>8s} {sp_s:>8s}")
-    print(f"\nCategory geomeans: {s['category_geomean_speedup']}")
-    print(f"Telemetry-weighted speedup: {s['telemetry_weighted_speedup']}x  |  Unweighted geomean: {s['unweighted_geomean_speedup']}x")
-    print(f"Saved: {out_path}")
-    upload_result(out_path)
-    write_scoreboard(doc, out_path, cats)
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    r = sub.add_parser('run', help='measure scenarios independently (default: hosted only)')
+    r.add_argument('scenarios', nargs='*', help='scenario or category names, or all (default)')
+    r.add_argument('--stack', choices=['remote', 'stock', 'both'], default='both',
+                   help='both (default) measures stock only where no current baseline exists')
+    r.add_argument('--jobs', type=int, default=6, help='concurrent hosted scenarios')
+    r.add_argument('--remeasure-stock', action='store_true')
+    t = sub.add_parser('table', help='assemble the table from stored per-scenario results')
+    t.add_argument('--publish', action='store_true', help='also record a partial table')
+    sub.add_parser('list', help='list scenarios')
+    args = ap.parse_args()
+    if args.cmd == 'list':
+        for n, c in SCENARIOS.items():
+            print(f'{c:12s} {n}')
+    elif args.cmd == 'run':
+        cmd_run(args)
+    else:
+        cmd_table(args)
 
 
 if __name__ == '__main__':

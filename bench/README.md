@@ -9,11 +9,12 @@ Commit both after a run. Raw JSON stays in the gitignored `bench/results/`
 and the record store. Run on AC power with epp=performance or samples are
 rejected.
 
-Stock timings do not depend on justrust, so `holistic.py` times stock once
-and reuses valid (AC, exit 0, full rounds) stock samples from the
-machine-local `bench/results/stock-baseline.json`. The baseline is keyed
-by host, stock cargo version, repo pins, rounds and think gap, and any
-change to those remeasures it. `--remeasure-stock` forces a fresh baseline.
+Every scenario is an independent job (`holistic.py run <scenario>`), stored
+on its own in `bench/results/holistic/`; `holistic.py table` assembles the
+latest valid results. Stock timings do not depend on justrust, so stock is
+measured once per machine, stock cargo version and repo pins (on AC), and
+reused. Hosted scenarios run concurrently and do not need AC. Refresh one
+row by rerunning only that scenario.
 
 Each run also freezes its stack at startup: it copies the current
 `justrust` binary and pins the service's active hosted compiler
