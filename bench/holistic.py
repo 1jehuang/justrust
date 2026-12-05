@@ -844,6 +844,16 @@ def stock_current(name: str, ident: dict) -> bool:
 
 def run_job(name: str, stack: str) -> dict:
     ident = identity(stack)
+    # Another holistic process (e.g. one orphaned by a killed shell) using
+    # the same checkouts would corrupt both measurements.
+    import fcntl
+    ROOT.mkdir(parents=True, exist_ok=True)
+    lockf = open(ROOT / f'.lock-{name}-{stack}', 'w')
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f'skip {name} {stack}: another holistic run holds it', flush=True)
+        return {}
     t0 = time.time()
     try:
         samples = run_scenario(name, stack)
