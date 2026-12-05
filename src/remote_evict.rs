@@ -219,6 +219,17 @@ pub fn target_of(root: &Path) -> Result<PathBuf, Skip> {
     Ok(target)
 }
 
+/// Delta bases are only a transfer optimization: under disk pressure keep
+/// just the last hour instead of three days (a full disk fails every build).
+pub const SENT_PRESSURE_AGE: Duration = Duration::from_secs(3600);
+
+pub fn sent_max_age(probe: &dyn Probe, home: &Path) -> Duration {
+    match probe.disk(home) {
+        Some((free, total)) if deficit(free, total) > 0 => SENT_PRESSURE_AGE,
+        _ => orphans::SENT_MAX_AGE,
+    }
+}
+
 /// Bytes that must be freed now, or 0 if free space is above the low
 /// watermark.
 pub fn deficit(free: u64, total: u64) -> u64 {
@@ -1036,7 +1047,7 @@ pub fn sweep_sent(dry: bool, cli: bool, log: &mut dyn FnMut(String)) {
         return;
     }
     let now = SystemTime::now();
-    let (n, bytes) = orphans::sweep_sent(&sent_dir, orphans::SENT_MAX_AGE, now);
+    let (n, bytes) = orphans::sweep_sent(&sent_dir, sent_max_age(&System, &home), now);
     if n > 0 {
         log(format!("evict: pruned {n} old delta bases ({bytes} bytes)"));
     }
@@ -1173,6 +1184,21 @@ mod tests {
             busy: Vec::new(),
             now,
         }
+    }
+
+    #[test]
+    fn sent_age_shrinks_under_pressure() {
+        let mut f = Fake {
+            free: 10,
+            total: 100,
+            size_calls: Default::default(),
+            sizes: HashMap::new(),
+            busy: vec![],
+            now: 0,
+        };
+        assert_eq!(sent_max_age(&f, Path::new("/")), SENT_PRESSURE_AGE);
+        f.free = 90;
+        assert_eq!(sent_max_age(&f, Path::new("/")), orphans::SENT_MAX_AGE);
     }
 
     #[test]
