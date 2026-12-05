@@ -1,6 +1,6 @@
 [package]
 name = "justrust"
-version = "0.1.106"
+version = "0.1.107"
 edition = "2024"
 rust-version = "1.91"
 readme = "README.md"
