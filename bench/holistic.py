@@ -206,6 +206,33 @@ def stock_env() -> dict[str, str]:
     return env
 
 
+def client_run_since(cwd, since: float) -> str | None:
+    """Newest client run recorded for `cwd` that started at or after `since`."""
+    runs = Path.home() / '.justrust' / 'runs'
+    best = None
+    try:
+        # Run ids sort by local start time; other names (bench ids) do not.
+        names = sorted((n for n in os.listdir(runs) if n[:1].isdigit()),
+                       reverse=True)[:200]
+    except OSError:
+        return None
+    for name in names:
+        try:
+            m = json.loads((runs / name / 'meta.json').read_text())
+        except (OSError, ValueError):
+            continue
+        # meta.start can carry the host's clock; the directory's creation
+        # time is the client's.
+        try:
+            born = (runs / name).stat().st_ctime
+        except OSError:
+            continue
+        if m.get('cwd') == str(cwd) and born >= since - 1:
+            if (runs / name / 'summary.json').exists() and (best is None or born > best[0]):
+                best = (born, name)
+    return best[1] if best else None
+
+
 def hosted_env(run_id: str, namespace: str | None = None) -> dict[str, str]:
     env = dict(os.environ)
     env['JUSTRUST_RUN_ID'] = run_id
@@ -229,6 +256,7 @@ def run_cmd(stack: str, cwd: Path, sub: str, args: list[str],
         cmd = [JUSTRUST, sub, '--remote', *args]
         env = hosted_env(run_id, namespace=namespace)
     pw = power_state()
+    t_start = time.time()
     t0 = time.monotonic()
     p = sp.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
     wall = time.monotonic() - t0
@@ -240,6 +268,11 @@ def run_cmd(stack: str, cwd: Path, sub: str, args: list[str],
         m_id = re.search(r'justrust show ([A-Za-z0-9._:-]+)', out)
         if m_id:
             actual_run_id = m_id.group(1)
+        # A replayed prebuild prints the prebuild's hosted id; the client
+        # records the run under its own id. Prefer the client's record.
+        own = client_run_since(cwd, t_start)
+        if own:
+            actual_run_id = own
     passed = sum(int(n) for n in re.findall(r'test result: ok\. (\d+) passed', out))
     if passed == 0 and stack == 'remote':
         m_ok = re.search(r'justrust: ok: (\d+) tests? passed', out)
