@@ -779,6 +779,12 @@ impl<'a> DiagCtxtHandle<'a> {
         inner.deduplicated_warn_count = 0;
         inner.has_printed = false;
         inner.suppressed_expected_diag = false;
+        // `has_printed` is per request now, so `must_produce_diag` must be too:
+        // the initial compile's `trimmed_def_paths` use was justified by the
+        // warnings it printed then. Keeping it while clearing `has_printed`
+        // made the parked session's `DiagCtxt` drop ICE after a quiet recheck
+        // or a fallback ("diagnostics were expected but none were emitted").
+        inner.must_produce_diag = None;
         inner.taught_diagnostics.clear();
         inner.emitted_diagnostic_codes.clear();
         inner.emitted_diagnostics.clear();
@@ -1796,4 +1802,22 @@ pub enum TerminalUrl {
     No,
     Yes,
     Auto,
+}
+
+#[cfg(test)]
+mod jr_resident_tests {
+    use super::*;
+
+    /// A parked resident session sets `must_produce_diag` during its initial
+    /// compile, prints warnings, then resets per-request state for a recheck.
+    /// Dropping it afterwards (fallback, shutdown) must not ICE.
+    #[test]
+    fn resident_reset_clears_must_produce_diag() {
+        let dcx = DiagCtxt::new(Box::new(emitter::SilentEmitter));
+        dcx.handle().set_must_produce_diag();
+        dcx.inner.borrow_mut().has_printed = true;
+        dcx.handle().jr_reset_for_resident_recheck();
+        assert!(dcx.inner.borrow().must_produce_diag.is_none());
+        drop(dcx);
+    }
 }
