@@ -532,6 +532,11 @@ pub struct Diagnostics {
     /// machine or justrust. `None` for successful runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<crate::failure::Failure>,
+    /// rustc panicked (ICE) during this run, even if cargo still exited 0
+    /// (e.g. a resident compiler panicked and the fallback compile passed).
+    /// The verdict is never "ok" when this is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compiler_panicked: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -697,12 +702,13 @@ pub fn units_from_resident_output(
     procs: &[ProcRecord],
     lines: &[crate::record::OutputLine],
     recorded: &[Unit],
+    traced: bool,
 ) -> Vec<Unit> {
     let workers: Vec<&ProcRecord> = procs
         .iter()
         .filter(|p| p.cmdline.contains("--jr-resident-cargo"))
         .collect();
-    if workers.is_empty() {
+    if workers.is_empty() && !traced {
         return Vec::new();
     }
     let finished = lines
@@ -715,7 +721,11 @@ pub fn units_from_resident_output(
     };
     let mut out: Vec<Unit> = Vec::new();
     for line in lines {
-        let Some(rest) = line.l.trim_start().strip_prefix("Compiling ") else {
+        let t = line.l.trim_start();
+        let Some(rest) = t
+            .strip_prefix("Compiling ")
+            .or_else(|| t.strip_prefix("Checking "))
+        else {
             continue;
         };
         let mut words = rest.split_whitespace();
@@ -760,6 +770,13 @@ pub fn units_from_resident_output(
         out[0].max_rss_mb = workers[0].max_rss_mb;
     }
     out
+}
+
+/// A rustc internal compiler error banner on cargo's stderr.
+pub fn is_ice_line(t: &str) -> bool {
+    t.starts_with("error: the compiler unexpectedly panicked")
+        || t.starts_with("error: internal compiler error")
+        || t.starts_with("thread 'rustc'") && t.contains("panicked at")
 }
 
 /// Map rustc `-Ztime-passes` output onto frontend/codegen/link/incremental.
@@ -1519,6 +1536,9 @@ pub fn build(
     let mut diagnostics = Diagnostics::default();
     for l in lines {
         let t = l.l.trim_start();
+        if l.s == "e" && is_ice_line(t) {
+            diagnostics.compiler_panicked = true;
+        }
         if t.starts_with("error[E") || (t.starts_with("error:") && is_compile_error(t)) {
             diagnostics.compile_errors += 1;
             if diagnostics.first_error.is_none() {
@@ -2018,7 +2038,9 @@ impl Summary {
     /// Compact status block printed after agent-mode runs.
     pub fn agent_footer(&self, hidden: &crate::agent_output::Hidden) -> String {
         let mut out = String::from("\n");
-        let verdict = if let (true, Some(fault)) = (
+        let verdict = if self.diagnostics.compiler_panicked && self.exit == 0 {
+            "FAILED: the compiler panicked (ICE) even though cargo exited 0; do not trust this result, see the ICE above".to_owned()
+        } else if let (true, Some(fault)) = (
             self.diagnostics.compile_failed,
             self.diagnostics.environment_fault.as_ref(),
         ) {
@@ -2082,7 +2104,11 @@ impl Summary {
     /// Keep this derived from the recorded command so old summaries get the
     /// same truthful status without a schema or cache-key change.
     fn compile_only_status(&self) -> Option<&'static str> {
-        if self.exit != 0 || self.diagnostics.compile_failed || self.tests.has_results() {
+        if self.exit != 0
+            || self.diagnostics.compile_failed
+            || self.diagnostics.compiler_panicked
+            || self.tests.has_results()
+        {
             return None;
         }
         match self.subcommand.as_str() {
@@ -2583,6 +2609,50 @@ mod tests {
             );
             assert!(summary.one_line().contains(expected));
         }
+    }
+
+    #[test]
+    fn compiler_panic_with_exit_zero_is_never_ok() {
+        // Run 20261204-171136374-2541608: the resident compiler ICEd, the
+        // fallback compile passed, cargo exited 0 and the verdict said ok.
+        let mut summary = Summary {
+            subcommand: "check".into(),
+            ..Default::default()
+        };
+        summary.diagnostics.compiler_panicked = true;
+        assert_eq!(summary.compile_only_status(), None);
+        let footer = summary.agent_footer(&Default::default());
+        assert!(
+            footer.starts_with("\njustrust: FAILED: the compiler panicked"),
+            "{footer}"
+        );
+        assert!(!summary.one_line().contains("ok:"));
+        assert!(is_ice_line(
+            "error: the compiler unexpectedly panicked. This is a bug"
+        ));
+        assert!(is_ice_line("error: internal compiler error: boom"));
+        assert!(is_ice_line(
+            "thread 'rustc' (3820150) panicked at compiler/rustc_errors/src/lib.rs:464:17:"
+        ));
+        assert!(!is_ice_line("thread 'main' panicked at src/lib.rs:1:1:"));
+    }
+
+    #[test]
+    fn resident_checking_line_counts_as_compiled_when_traced() {
+        let line = |t: f64, l: &str| crate::record::OutputLine {
+            t,
+            s: "e".into(),
+            l: l.into(),
+        };
+        let lines = vec![
+            line(0.1, "    Checking kernel v0.1.0 (/w/crates/kernel)"),
+            line(1.7, "    Finished `dev` profile"),
+        ];
+        assert!(units_from_resident_output(&[], &lines, &[], false).is_empty());
+        let units = units_from_resident_output(&[], &lines, &[], true);
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].package, "kernel");
+        assert!(units[0].local);
     }
 
     #[test]
@@ -3395,7 +3465,7 @@ mod tests {
             ),
             line(57.9, "     Running `/w/target/debug/deps/jcode_tui-d6`"),
         ];
-        let units = units_from_resident_output(std::slice::from_ref(&worker), &lines, &[]);
+        let units = units_from_resident_output(std::slice::from_ref(&worker), &lines, &[], false);
         assert_eq!(units.len(), 1);
         let u = &units[0];
         assert_eq!(
@@ -3407,8 +3477,8 @@ mod tests {
         assert_eq!(u.user, 55.6);
         assert_eq!(u.phase_coverage, "resident-output");
         // Without a worker, or when the shim already recorded the unit, nothing is added.
-        assert!(units_from_resident_output(&[], &lines, &[]).is_empty());
-        assert!(units_from_resident_output(&[worker], &lines, &units).is_empty());
+        assert!(units_from_resident_output(&[], &lines, &[], false).is_empty());
+        assert!(units_from_resident_output(&[worker], &lines, &units, false).is_empty());
     }
 
     #[test]

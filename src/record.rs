@@ -1238,7 +1238,22 @@ fn finish(
     )?;
     let mut units = summary::load_units(run_dir);
     units.extend(summary::units_from_wrapper_procs(procs, run_dir));
-    let resident = summary::units_from_resident_output(procs, lines, &units);
+    // Read the resident trace first: on hosted runs the worker process may not
+    // be observed, but its trace still proves cargo's `Checking`/`Compiling`
+    // unit ran (and was not fresh).
+    let resident_report = RESIDENT_TRACE
+        .lock()
+        .unwrap()
+        .take()
+        .and_then(|(path, offset)| crate::resident_trace::read_since(&path, offset));
+    let resident = summary::units_from_resident_output(
+        procs,
+        lines,
+        &units,
+        resident_report
+            .as_ref()
+            .is_some_and(|r| !r.crates.is_empty()),
+    );
     units.extend(resident);
     let mut s = summary::build(
         meta,
@@ -1263,9 +1278,7 @@ fn finish(
     } else if let Ok(log) = std::fs::read_to_string(run_dir.join(CUTOFF_LOG)) {
         s.apply_cutoff_log(&log);
     }
-    if let Some((path, offset)) = RESIDENT_TRACE.lock().unwrap().take() {
-        s.resident = crate::resident_trace::read_since(&path, offset);
-    }
+    s.resident = resident_report;
     if let Some((pre_id, waited)) = crate::buildd::waited_prebuild() {
         // Its record is next to this run's: it exited before this run began.
         let pre = run_dir
