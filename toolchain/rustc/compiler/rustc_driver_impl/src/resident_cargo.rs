@@ -17,11 +17,18 @@ mod input_watch;
 use input_watch::InputWatch;
 
 const MAX_REQUEST: usize = 1024 * 1024;
-const IDLE_MS: i32 = 60_000;
+// Agents think for minutes between edits. A 60 s idle exit lost the parked
+// session before most next edits (46% of <1 min gaps, 86% of 1-5 min gaps on
+// hosted, 2026-12-02..04). Idle workers now stay until memory is needed.
+const DEFAULT_IDLE_SECS: u64 = 30 * 60;
+// How often an idle worker re-checks host memory pressure.
+const PRESSURE_POLL_MS: u64 = 10_000;
 // Linked workspace test crates retain 2.4-2.7 GiB after parking. A 2 GiB
 // ceiling retired every measured jcode-tui worker before its next body edit.
 // Keep a finite per-worker bound and the existing explicit lower-limit override.
 const DEFAULT_RSS_LIMIT: usize = (2 * 1024 * 1024 * 1024usize).saturating_mul(2);
+// Bigger machines get a bigger per-worker budget: MemTotal/6, within [4, 12] GiB.
+const MAX_AUTO_RSS_LIMIT: usize = 12 * 1024 * 1024 * 1024;
 const MAX_REVISIONS: usize = 64;
 
 // Single-byte precommit refusals. Keep in sync with Cargo's refusal_reason.
@@ -114,12 +121,21 @@ fn eligible(args: &[String], external: bool) -> Result<(), String> {
 // Watches only request retirement. A quiet watch never replaces full manifest
 // recapture before commit or verification after compilation.
 fn poll_request(listener: i32, watch: Option<&InputWatch>) -> Result<bool, String> {
-    let deadline = Instant::now() + Duration::from_millis(IDLE_MS as u64);
+    let idle_since = Instant::now();
+    let deadline =
+        idle_since + idle_limit(std::env::var_os("JUSTRUST_CARGO_RESIDENT_IDLE_SECS").as_deref());
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
             return Ok(false);
         }
+        if let Some((available, total)) = meminfo()
+            && retire_for_pressure(available, total, now - idle_since)
+        {
+            return Ok(false);
+        }
+        let remaining = remaining.min(Duration::from_millis(PRESSURE_POLL_MS));
         let mut fds = [
             libc::pollfd { fd: listener, events: libc::POLLIN, revents: 0 },
             libc::pollfd {
@@ -137,7 +153,7 @@ fn poll_request(listener: i32, watch: Option<&InputWatch>) -> Result<bool, Strin
             return Err(error());
         }
         if result == 0 {
-            return Ok(false);
+            continue;
         }
         if fds[1].revents != 0
             && (fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
@@ -168,9 +184,7 @@ struct Request {
 /// caller-selected subset of dependency files. Recapture before admission.
 fn capture_external(args: &[String], cwd: &std::path::Path) -> Result<Option<Manifest>, String> {
     let macros_enabled = !matches!(
-        std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACROS")
-            .as_deref()
-            .and_then(|v| v.to_str()),
+        std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACROS").as_deref().and_then(|v| v.to_str()),
         Some("0" | "off" | "false" | "no")
     );
     if macros_enabled {
@@ -512,17 +526,69 @@ fn decoder_selection(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
     }
 }
 
+fn idle_limit(value: Option<&std::ffi::OsStr>) -> Duration {
+    Duration::from_secs(
+        value
+            .and_then(|v| v.to_str())
+            .and_then(|v| v.parse().ok())
+            .filter(|&s: &u64| s > 0)
+            .unwrap_or(DEFAULT_IDLE_SECS),
+    )
+}
+
+/// (MemAvailable, MemTotal) in bytes for this machine (or microVM).
+fn meminfo() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let field = |name: &str| -> Option<u64> {
+        let line = text.lines().find(|l| l.starts_with(name))?;
+        line[name.len()..]
+            .trim()
+            .trim_end_matches("kB")
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(|k| k * 1024)
+    };
+    Some((field("MemAvailable:")?, field("MemTotal:")?))
+}
+
+/// Approximate LRU eviction across independent workers: the tighter memory
+/// is, the shorter the idle time a worker may keep. Workers idle longest
+/// cross their threshold first, so they go first.
+fn retire_for_pressure(available: u64, total: u64, idle: Duration) -> bool {
+    if total == 0 {
+        return false;
+    }
+    let free = available as f64 / total as f64;
+    let keep = if free < 0.05 {
+        Duration::ZERO
+    } else if free < 0.10 {
+        Duration::from_secs(60)
+    } else if free < 0.20 {
+        Duration::from_secs(5 * 60)
+    } else {
+        return false;
+    };
+    idle >= keep
+}
+
+fn auto_rss_limit(total: Option<u64>) -> usize {
+    total
+        .map(|t| (t / 6) as usize)
+        .unwrap_or(DEFAULT_RSS_LIMIT)
+        .clamp(DEFAULT_RSS_LIMIT, MAX_AUTO_RSS_LIMIT)
+}
+
 fn rss_limit(value: Option<&std::ffi::OsStr>) -> Result<usize, String> {
     let Some(value) = value else {
-        return Ok(DEFAULT_RSS_LIMIT);
+        return Ok(auto_rss_limit(meminfo().map(|(_, t)| t)));
     };
     let mb: usize = value
         .to_str()
         .and_then(|s| s.parse().ok())
         .filter(|&mb| mb > 0)
         .ok_or_else(|| "resident RSS limit must be a positive integer in MiB".to_owned())?;
-    mb.checked_mul(1024 * 1024)
-        .ok_or_else(|| "resident RSS limit overflowed".to_owned())
+    mb.checked_mul(1024 * 1024).ok_or_else(|| "resident RSS limit overflowed".to_owned())
 }
 
 fn max_revisions(value: Option<&std::ffi::OsStr>) -> Result<usize, String> {
@@ -589,7 +655,11 @@ fn decoder_selection_is_strict_and_default_off() {
 #[test]
 fn rss_limit_and_max_revisions_are_bounded() {
     use std::ffi::OsStr;
-    assert_eq!(rss_limit(None), Ok(DEFAULT_RSS_LIMIT));
+    assert!(rss_limit(None).unwrap() >= DEFAULT_RSS_LIMIT);
+    assert_eq!(auto_rss_limit(None), DEFAULT_RSS_LIMIT);
+    assert_eq!(auto_rss_limit(Some(8 << 30)), DEFAULT_RSS_LIMIT);
+    assert_eq!(auto_rss_limit(Some(30 << 30)), 5 << 30);
+    assert_eq!(auto_rss_limit(Some(1 << 40)), MAX_AUTO_RSS_LIMIT);
     assert_eq!(DEFAULT_RSS_LIMIT, (2 * 1024 * 1024 * 1024usize).saturating_mul(2));
     assert_eq!(rss_limit(Some(OsStr::new("512"))), Ok(512 * 1024 * 1024));
     for invalid in ["", "0", "-1", "abc", "999999999999999999"] {
@@ -688,9 +758,7 @@ fn serve_requests(
         Some("0" | "off" | "false" | "no")
     );
     let macros_not_disabled = !matches!(
-        std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACROS")
-            .as_deref()
-            .and_then(|v| v.to_str()),
+        std::env::var_os("JUSTRUST_CARGO_RESIDENT_MACROS").as_deref().and_then(|v| v.to_str()),
         Some("0" | "off" | "false" | "no")
     );
     let macro_helpers = if inproc_requested && macros_not_disabled {
@@ -935,9 +1003,7 @@ fn serve_requests(
                     } else {
                         None
                     };
-                    let result = if batch.is_none()
-                        && crate::resident_body::is_check_argv(&argv)
-                    {
+                    let result = if batch.is_none() && crate::resident_body::is_check_argv(&argv) {
                         let (status, new_handle) = crate::resident_body::run_and_maybe_park(
                             argv.clone(),
                             worker_cwd.clone(),
@@ -1181,6 +1247,27 @@ mod tests {
     }
 
     #[test]
+    fn pressure_evicts_longest_idle_first() {
+        let g = 1u64 << 30;
+        let m = Duration::from_secs(60);
+        assert!(!retire_for_pressure(10 * g, 30 * g, 60 * m));
+        assert!(!retire_for_pressure(4 * g, 30 * g, 4 * m));
+        assert!(retire_for_pressure(4 * g, 30 * g, 5 * m));
+        assert!(!retire_for_pressure(2 * g, 30 * g, Duration::from_secs(30)));
+        assert!(retire_for_pressure(2 * g, 30 * g, m));
+        assert!(retire_for_pressure(g, 30 * g, Duration::ZERO));
+        assert!(!retire_for_pressure(0, 0, 60 * m));
+    }
+
+    #[test]
+    fn idle_limit_defaults_and_overrides() {
+        use std::ffi::OsStr;
+        assert_eq!(idle_limit(None), Duration::from_secs(DEFAULT_IDLE_SECS));
+        assert_eq!(idle_limit(Some(OsStr::new("90"))), Duration::from_secs(90));
+        assert_eq!(idle_limit(Some(OsStr::new("x"))), Duration::from_secs(DEFAULT_IDLE_SECS));
+    }
+
+    #[test]
     fn idle_without_input_watch_accepts_ready_request() {
         let (mut writer, reader) = UnixStream::pair().unwrap();
         writer.write_all(b"request").unwrap();
@@ -1200,13 +1287,10 @@ mod tests {
         std::fs::write(&dependency, b"first").unwrap();
         let mut args = args();
         args.push(format!("--extern=dep={}", dependency.display()));
-        let manifest = jr_resident_inputs::capture_with_macros(
-            &args,
-            &root,
-            &std::env::vars_os().collect(),
-        )
-        .unwrap()
-        .unwrap();
+        let manifest =
+            jr_resident_inputs::capture_with_macros(&args, &root, &std::env::vars_os().collect())
+                .unwrap()
+                .unwrap();
         let request = serde_json::json!({"id":1,"args":args,"external":manifest});
         let bytes = serde_json::to_vec(&request).unwrap();
         assert!(decode_request(&bytes, true, &root).is_ok());
@@ -1243,7 +1327,11 @@ mod tests {
             a.push(extra.into());
             assert!(eligible(&a, false).is_err(), "{extra}");
         }
-        assert!(eligible(&args()[..2], false).is_err());
+        // Omitted --jobs-linker defaults to the serial pool (7c3b7e650).
+        assert!(eligible(&args()[..2], false).is_ok());
+        let mut dup = args();
+        dup.push("--jobs-linker=1".into());
+        assert!(eligible(&dup, false).is_err());
     }
     #[test]
     fn watcher_normal_shutdown_is_joined() {
