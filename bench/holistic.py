@@ -53,6 +53,11 @@ from suite import upload_result  # noqa: E402
 
 ROOT = uv.scratch_root() / 'holistic'
 STOCK_CARGO = '/usr/bin/cargo'
+# Frozen at startup by pin_stack(): a client release or toolchain promotion
+# during a run must not change what is measured (2026-12-03: toolchain 0.1.37
+# shipped mid-run and rebuilt 79 crates in one paced sample).
+JUSTRUST = 'justrust'
+PINNED_TOOLCHAIN: str | None = None
 
 REPOS = {
     'jcode': {
@@ -182,6 +187,8 @@ def hosted_env(run_id: str, namespace: str | None = None) -> dict[str, str]:
     env = dict(os.environ)
     env['JUSTRUST_RUN_ID'] = run_id
     env['JUSTRUST_REMOTE'] = 'force'
+    if PINNED_TOOLCHAIN:
+        env['JUSTRUST_TOOLCHAIN'] = PINNED_TOOLCHAIN
     if namespace is not None:
         env['JUSTRUST_DEPCACHE_NAMESPACE'] = namespace
     else:
@@ -196,7 +203,7 @@ def run_cmd(stack: str, cwd: Path, sub: str, args: list[str],
         cmd = [STOCK_CARGO, sub, *args]
         env = stock_env()
     else:
-        cmd = ['justrust', sub, '--remote', *args]
+        cmd = [JUSTRUST, sub, '--remote', *args]
         env = hosted_env(run_id, namespace=namespace)
     pw = power_state()
     t0 = time.monotonic()
@@ -237,6 +244,9 @@ def run_cmd(stack: str, cwd: Path, sub: str, args: list[str],
                 rem = s.get('remote') or {}
                 rec['machine'] = rem.get('machine')
                 rec['toolchain'] = s.get('toolchain')
+                if PINNED_TOOLCHAIN and s.get('toolchain') != PINNED_TOOLCHAIN:
+                    rec['errors'].append(
+                        f"toolchain {s.get('toolchain')} != pinned {PINNED_TOOLCHAIN}")
                 rec['client_version'] = s.get('client_version')
                 rec['host_wall'] = s.get('wall')
                 rec['resident'] = resident_tier(s)
@@ -277,7 +287,7 @@ def verify_marker(rec: dict, marker: str) -> None:
         return
     haystack = rec.get('_out', '')
     if rec['stack'] == 'remote' and marker not in haystack and rec.get('run_id'):
-        log = sp.run(['justrust', 'log', rec['run_id']], capture_output=True, text=True)
+        log = sp.run([JUSTRUST, 'log', rec['run_id']], capture_output=True, text=True)
         haystack += '\n' + log.stdout + '\n' + log.stderr
     if marker not in haystack:
         rec['errors'].append(f'marker {marker} not found in compiler output')
@@ -713,6 +723,28 @@ def save_stock_baseline(key: dict, samples: list[dict], expected_rounds) -> None
     STOCK_BASELINE.write_text(json.dumps({'key': key, 'scenarios': scen}, indent=2) + '\n')
 
 
+def pin_stack() -> tuple[str, str | None]:
+    """Freeze the client binary and hosted compiler for the whole run."""
+    global JUSTRUST, PINNED_TOOLCHAIN
+    src = shutil.which('justrust')
+    if src:
+        ver = sp.check_output([src, '--version'], text=True).strip().replace(' ', '-')
+        dst = ROOT / f'pinned-{ver}'
+        if not dst.exists():
+            tmp = dst.with_suffix('.tmp')
+            shutil.copy2(src, tmp)
+            tmp.rename(dst)
+        JUSTRUST = str(dst)
+    # Refreshes ~/.justrust/toolchain-policy.json, the service's active compiler.
+    sp.run([JUSTRUST, 'remote', 'status'], capture_output=True, text=True)
+    try:
+        tc = json.loads((Path.home() / '.justrust' / 'toolchain-policy.json').read_text())['toolchain']
+        PINNED_TOOLCHAIN = tc if tc.startswith('jr-') else None
+    except (OSError, ValueError, KeyError):
+        PINNED_TOOLCHAIN = None
+    return JUSTRUST, PINNED_TOOLCHAIN
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument('--only', default='cold-clone,worktree,swarm-4,warm-heavy,warm-tiny,agent-paced')
@@ -734,7 +766,9 @@ def main() -> None:
     if not pw['ac'] or pw['epp'] != 'performance':
         print("WARNING: Laptop is not on AC + epp=performance; stock numbers may be throttled!")
 
-    jr_ver = sp.check_output(['justrust', '--version'], text=True).strip()
+    client, toolchain = pin_stack()
+    print(f"Pinned client {client} | hosted toolchain {toolchain or '(service default, unpinned)'}")
+    jr_ver = sp.check_output([JUSTRUST, '--version'], text=True).strip()
     stock_ver = sp.check_output([STOCK_CARGO, '--version'], text=True).strip()
     print(f"Client: {jr_ver} | Stock: {stock_ver}")
 
@@ -747,6 +781,7 @@ def main() -> None:
         'host': platform.node(),
         'justrust_version': jr_ver,
         'stock_cargo_version': stock_ver,
+        'hosted_toolchain': toolchain,
         'samples': [],
     }
 

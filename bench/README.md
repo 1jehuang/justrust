@@ -15,6 +15,12 @@ machine-local `bench/results/stock-baseline.json`. The baseline is keyed
 by host, stock cargo version, repo pins, rounds and think gap, and any
 change to those remeasures it. `--remeasure-stock` forces a fresh baseline.
 
+Each run also freezes its stack at startup: it copies the current
+`justrust` binary and pins the service's active hosted compiler
+(`JUSTRUST_TOOLCHAIN=jr-...`). Client releases and toolchain promotions
+during a run no longer change what is measured, and any hosted sample built
+with a different compiler is rejected.
+
 Three layers, from "what agents actually wait for" to "why":
 
 | | tool | question | output |
