@@ -125,7 +125,7 @@ pub(crate) fn write_live_cpu(dir: &Path, cpu: &LiveCpu) {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct ProcRecord {
     pub pid: i32,
     pub comm: String,

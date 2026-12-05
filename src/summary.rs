@@ -779,6 +779,40 @@ pub fn is_ice_line(t: &str) -> bool {
         || t.starts_with("thread 'rustc'") && t.contains("panicked at")
 }
 
+/// `rustc-ice-2026-12-05T01_10_58-3819458.txt` -> (UTC epoch secs, pid).
+fn ice_file_stamp(line: &str) -> Option<(f64, i32)> {
+    let i = line.find("rustc-ice-")?;
+    let rest = &line[i + "rustc-ice-".len()..];
+    let end = rest.find(".txt")?;
+    let (stamp, pid) = rest[..end].rsplit_once('-')?;
+    let t = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H_%M_%S").ok()?;
+    Some((t.and_utc().timestamp() as f64, pid.parse().ok()?))
+}
+
+/// Whether a rustc of *this* run panicked. Cargo and justrust caches can
+/// replay an old ICE (its `rustc-ice-<time>-<pid>.txt` note predates the run
+/// and names a process this run never saw); that must not fail a passing
+/// run. An ICE with no file note, a note from during the run, or a pid this
+/// run observed counts.
+pub fn run_compiler_panicked(lines: &[OutputLine], start: f64, procs: &[ProcRecord]) -> bool {
+    let stderr: Vec<&str> = lines
+        .iter()
+        .filter(|l| l.s == "e")
+        .map(|l| l.l.trim_start())
+        .collect();
+    if !stderr.iter().any(|t| is_ice_line(t)) {
+        return false;
+    }
+    let stamps: Vec<(f64, i32)> = stderr.iter().filter_map(|t| ice_file_stamp(t)).collect();
+    if stamps.is_empty() {
+        return true;
+    }
+    // ICE file names have one-second resolution.
+    stamps
+        .iter()
+        .any(|&(t, pid)| t >= start.floor() - 1.0 || procs.iter().any(|p| p.pid == pid))
+}
+
 /// Map rustc `-Ztime-passes` output onto frontend/codegen/link/incremental.
 ///
 /// Passes nest, so only passes that run directly on the main thread and do not
@@ -1536,9 +1570,6 @@ pub fn build(
     let mut diagnostics = Diagnostics::default();
     for l in lines {
         let t = l.l.trim_start();
-        if l.s == "e" && is_ice_line(t) {
-            diagnostics.compiler_panicked = true;
-        }
         if t.starts_with("error[E") || (t.starts_with("error:") && is_compile_error(t)) {
             diagnostics.compile_errors += 1;
             if diagnostics.first_error.is_none() {
@@ -1551,6 +1582,7 @@ pub fn build(
             diagnostics.warnings += 1;
         }
     }
+    diagnostics.compiler_panicked = run_compiler_panicked(lines, start, procs);
     // Nested compiler probes can fail intentionally inside successful tests or
     // build scripts. Preserve their records and diagnostics, but only classify
     // the outer command as a compile failure when that command failed too.
@@ -2635,6 +2667,59 @@ mod tests {
             "thread 'rustc' (3820150) panicked at compiler/rustc_errors/src/lib.rs:464:17:"
         ));
         assert!(!is_ice_line("thread 'main' panicked at src/lib.rs:1:1:"));
+    }
+
+    #[test]
+    fn replayed_ice_is_ignored_but_fresh_ice_fails() {
+        let line = |l: &str| OutputLine {
+            t: 0.0,
+            s: "e".into(),
+            l: l.into(),
+        };
+        let note = |stamp: &str| {
+            vec![
+                line("error: the compiler unexpectedly panicked. This is a bug"),
+                line(&format!(
+                    "note: please attach the file at `/w/rustc-ice-{stamp}-3819458.txt` to your bug report"
+                )),
+            ]
+        };
+        // 2026-12-05T01:11:36Z
+        let start = 1_796_433_096.2;
+        assert_eq!(
+            ice_file_stamp("`/w/rustc-ice-2026-12-05T01_11_36-7.txt`"),
+            Some((1_796_433_096.0, 7))
+        );
+        // Replayed from an earlier run: older stamp, pid not seen this run.
+        assert!(!run_compiler_panicked(
+            &note("2026-12-05T01_10_58"),
+            start,
+            &[]
+        ));
+        // Fresh: stamped during this run.
+        assert!(run_compiler_panicked(
+            &note("2026-12-05T01_11_37"),
+            start,
+            &[]
+        ));
+        // Fresh: an older stamp, but from a process this run observed
+        // (a long-lived compiler names the file with its own start time).
+        let proc = ProcRecord {
+            pid: 3819458,
+            ..Default::default()
+        };
+        assert!(run_compiler_panicked(
+            &note("2026-12-05T01_10_58"),
+            start,
+            &[proc]
+        ));
+        // No ICE file note: never assume it is stale.
+        assert!(run_compiler_panicked(&note("x")[..1], start, &[]));
+        assert!(!run_compiler_panicked(
+            &[line("warning: unused")],
+            start,
+            &[]
+        ));
     }
 
     #[test]
