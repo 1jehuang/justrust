@@ -1,3 +1,4 @@
 started,commit,client,status,weighted,unweighted,rejected,result
 20261203-182700,b02755507128,justrust 0.1.99,partial,1.57,0.91,8,holistic-20261203-182700.json
 20261204-153115,7efbf06c0639,justrust 0.1.106,partial,2.99,3.36,8,holistic-20261204-153115.json
+20261204-172153,5e1cc831d690,justrust 0.1.106 + justrust 0.1.107,complete,3.41,3.97,0,holistic-table-20261204-172153.json
