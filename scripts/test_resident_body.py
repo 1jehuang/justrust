@@ -162,7 +162,13 @@ class NativeBodyTests(unittest.TestCase):
                 self.addCleanup(worker.close)
                 result, output = worker.request(source('--budget', False))
                 self.assertEqual(result['status'], 0, output)
-                self.assertEqual(result['rss_limit_bytes'], (4096 if limit_mb is None else limit_mb) * 1024**2)
+                if limit_mb is None:
+                    # Auto cap: MemTotal/6 clamped to [4, 12] GiB.
+                    total = int(next(l.split()[1] for l in open('/proc/meminfo') if l.startswith('MemTotal:'))) * 1024
+                    expected = min(max(total // 6, 4 << 30), 12 << 30)
+                    self.assertEqual(result['rss_limit_bytes'], expected)
+                else:
+                    self.assertEqual(result['rss_limit_bytes'], limit_mb * 1024**2)
                 self.assertFalse(result['retire'], result)
 
     def test_link_repeated_plain_edits_and_error_recovery(self):
