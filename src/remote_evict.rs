@@ -225,8 +225,10 @@ pub fn target_of(root: &Path) -> Result<PathBuf, Skip> {
 
 /// Delta bases are only a transfer optimization: under disk pressure keep
 /// just the last hour instead of three days (a full disk fails every build).
+#[cfg(unix)]
 pub const SENT_PRESSURE_AGE: Duration = Duration::from_secs(3600);
 
+#[cfg(unix)]
 pub fn sent_max_age(probe: &dyn Probe, home: &Path) -> Duration {
     match probe.disk(home) {
         Some((free, total)) if deficit(free, total) > 0 => SENT_PRESSURE_AGE,
@@ -1235,6 +1237,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn sent_age_shrinks_under_pressure() {
         let mut f = Fake {
