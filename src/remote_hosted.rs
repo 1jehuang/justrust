@@ -2058,9 +2058,29 @@ fn connect_with_mode(
     poll: Duration,
     timeout: Duration,
     native_mode: Option<bool>,
-    mut progress: impl FnMut(&str),
+    progress: impl FnMut(&str),
 ) -> Result<Ready> {
-    let start = Instant::now();
+    connect_with_clock(
+        c,
+        public_key,
+        poll,
+        timeout,
+        native_mode,
+        progress,
+        (Instant::now, std::thread::sleep),
+    )
+}
+
+fn connect_with_clock(
+    c: &Creds,
+    public_key: &str,
+    poll: Duration,
+    timeout: Duration,
+    native_mode: Option<bool>,
+    mut progress: impl FnMut(&str),
+    (clock, sleep): (impl Fn() -> Instant, impl Fn(Duration)),
+) -> Result<Ready> {
+    let start = clock();
     let platform = crate::remote_windows::selected_platform()?;
     let windows = platform == "windows";
     let macos = platform == "macos";
@@ -2078,8 +2098,9 @@ fn connect_with_mode(
     let mut polled = start;
     loop {
         let r = request(c, "POST", "build/host/connect", Some(&body))?;
-        let since = polled.elapsed();
-        polled = Instant::now();
+        let current = clock();
+        let since = current.duration_since(polled);
+        polled = current;
         if (200..=299).contains(&r.code) && r.body["state"] == "stopping" {
             stopping = (stopping + since).min(STOP_WAIT);
         }
@@ -2125,7 +2146,7 @@ fn connect_with_mode(
             }
             503 if r.body["error"]["code"] == "build_unavailable"
                 && !retried_unavailable
-                && start.elapsed().saturating_add(poll) < timeout =>
+                && clock().duration_since(start).saturating_add(poll) < timeout =>
             {
                 // Connect already polls with this exact key. No build has been submitted.
                 retried_unavailable = true;
@@ -2144,7 +2165,7 @@ fn connect_with_mode(
             }
             _ => return Err(api_error(&r)),
         }
-        let spent = start.elapsed().saturating_sub(stopping);
+        let spent = clock().duration_since(start).saturating_sub(stopping);
         if spent >= timeout {
             bail!(
                 "{}",
@@ -2157,7 +2178,7 @@ fn connect_with_mode(
                 )
             );
         }
-        std::thread::sleep(poll_wait(&r.body, poll, timeout.saturating_sub(spent)));
+        sleep(poll_wait(&r.body, poll, timeout.saturating_sub(spent)));
     }
 }
 
@@ -3362,6 +3383,12 @@ mod tests {
     /// gave up. Nothing polled after that, so the host stayed down four hours.
     #[test]
     fn waiting_out_a_host_stop_does_not_use_the_start_budget() {
+        // Only polling advances time, regardless of runner load or HTTP latency.
+        let time = std::cell::Cell::new(Instant::now());
+        let clock = (
+            || time.get(),
+            |delay: Duration| time.set(time.get() + delay),
+        );
         let stopping = r#"{"state":"stopping","ready":false,"message":"finishing an idle stop","retry_after_ms":100}"#;
         let booting = r#"{"state":"booting","ready":false,"message":"booting","retry_after_ms":1}"#;
         let mut replies = vec![(202, stopping); 4];
@@ -3371,25 +3398,29 @@ mod tests {
         let mut msgs = Vec::new();
         // The stop outlasts the budget: 300 ms of stopping polls against
         // 250 ms, of which only the last 100 ms wait counts as starting.
-        connect_with(
+        connect_with_clock(
             &c,
             "k",
             Duration::from_millis(1),
             Duration::from_millis(250),
+            native_setting(),
             |m| msgs.push(m.to_string()),
+            clock,
         )
         .unwrap();
         assert_eq!(seen.lock().unwrap().len(), 6);
         assert_eq!(msgs, ["finishing an idle stop", "booting"]);
 
         // A start that is slow on its own still times out.
-        let (c, _) = mock(vec![(202, booting); 400]);
-        let e = connect_with(
+        let (c, _) = mock(vec![(202, booting); 21]);
+        let e = connect_with_clock(
             &c,
             "k",
             Duration::from_millis(1),
             Duration::from_millis(20),
+            native_setting(),
             |_| {},
+            clock,
         )
         .unwrap_err()
         .to_string();
