@@ -977,6 +977,20 @@ mod tests {
         (format!("http://{addr}"), hits)
     }
 
+    // Accept one connection and close it without sending an HTTP response.
+    // Dropping the listener before starting the proxy lets the OS assign the
+    // upstream port to the proxy itself (or another parallel test).
+    fn disconnecting_store() -> (String, mpsc::Receiver<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, request) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(listener.accept().unwrap());
+            let _ = tx.send(());
+        });
+        (format!("http://{addr}"), request)
+    }
+
     fn test_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "justrust-prebuilt-proxy-{tag}-{}",
@@ -1290,11 +1304,7 @@ mod tests {
             vec![(format!("/v1/o/{k}.jrdc"), b"bundle".to_vec())],
             Duration::ZERO,
         );
-        // A port nothing listens on.
-        let dead = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}", l.local_addr().unwrap())
-        };
+        let (dead, request) = disconnecting_store();
         let tmp = test_dir("dead");
         let base = start_with(
             vec![
@@ -1316,6 +1326,7 @@ mod tests {
             depcache_prebuilt::Got::Ok
         ));
         assert_eq!(std::fs::read(&dst).unwrap(), b"bundle");
+        request.recv_timeout(Duration::from_secs(5)).unwrap();
         // No authoritative source: refuse to start rather than report
         // replication lag as "not in the store".
         assert!(
@@ -1622,10 +1633,7 @@ mod tests {
     }
 
     fn offline_index_is_served(tag: &str, prepare: impl Fn(&Path)) {
-        // Bound and immediately closed: connections are refused.
-        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
-        let store = format!("http://{}", dead.local_addr().unwrap());
-        drop(dead);
+        let (store, request) = disconnecting_store();
         let dir = test_dir(tag);
         let body = format!("{}\n", key(1)).into_bytes();
         prepare(&dir);
@@ -1635,6 +1643,7 @@ mod tests {
             depcache_prebuilt::get(&base, "index", &dst, 5, 1 << 20),
             depcache_prebuilt::Got::Ok
         ));
+        request.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), body);
         let _ = std::fs::remove_dir_all(&dir);
     }
