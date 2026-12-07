@@ -418,6 +418,23 @@ pub fn sweep_mirror_namespaces(
     probe: &dyn Probe,
 ) -> (usize, u64) {
     use std::os::unix::fs::MetadataExt;
+    // Serialize scans across agent processes, not just across threads.
+    use std::os::fd::AsRawFd;
+    let Ok(guard) = std::fs::File::open(dir) else {
+        return (0, 0);
+    };
+    if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return (0, 0);
+    }
+    // A six-hour backlog can exhaust the disk. Live pins and change checks
+    // still apply even at the critical watermark.
+    let pressure_idle = if need > 0 {
+        probe.disk(dir).map_or(pressure_idle, |(free, total)| {
+            super::pressure_grace(free, total, pressure_idle)
+        })
+    } else {
+        pressure_idle
+    };
     let uid = unsafe { libc::geteuid() };
     let Ok(rd) = std::fs::read_dir(dir) else {
         return (0, 0);
@@ -780,6 +797,57 @@ mod tests {
         assert!(base.join(&fresh_inside).exists());
         assert!(base.join("not-a-token").exists());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn critical_namespace_sweep_keeps_live_and_fresh_mirrors() {
+        struct Critical(P);
+        impl Probe for Critical {
+            fn disk(&self, _: &Path) -> Option<(u64, u64)> {
+                Some((3, 100))
+            }
+            fn now(&self) -> u64 {
+                self.0.now()
+            }
+            fn size(&self, p: &Path) -> u64 {
+                self.0.size(p)
+            }
+            fn in_use_by_other(&self, p: &Path) -> bool {
+                self.0.in_use_by_other(p)
+            }
+        }
+        let base = super::super::tests::scratch("critical-ns");
+        let now = SystemTime::now();
+        let paths = ["a", "b", "c"].map(|s| base.join(s.repeat(32)));
+        for (p, minutes) in paths.iter().zip([90, 90, 5]) {
+            std::fs::create_dir(p).unwrap();
+            std::fs::File::open(p)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(minutes * 60))
+                .unwrap();
+        }
+        let probe = Critical(P(secs(now), vec![paths[1].clone()]));
+        let sweep = || {
+            sweep_mirror_namespaces(
+                &base,
+                MIRROR_NAMESPACE_MAX_AGE,
+                100,
+                ORPHAN_IDLE,
+                now,
+                &probe,
+            )
+        };
+        use std::os::fd::AsRawFd;
+        let lock = std::fs::File::open(&base).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert_eq!(sweep(), (0, 0));
+        drop(lock);
+        assert_eq!(sweep(), (1, 10));
+        assert!(!paths[0].exists() && paths[1].exists() && paths[2].exists());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
