@@ -91,6 +91,12 @@ class ExactGateTests(unittest.TestCase):
                         gate.gate(self.root, self.sha, invoke=self.invoke)
                 self.assertFalse(self.paths[-1].exists())
 
+    def test_timed_witness_requires_exact_success(self):
+        for suffix in ('', ' <0.031s>'):
+            self.assertTrue(gate.witness_passed('test exact_a ... ok' + suffix, 'exact_a'))
+        for line in ('test exact_b ... ok', 'test exact_a ... FAILED', 'test exact_a ... ok extra'):
+            self.assertFalse(gate.witness_passed(line, 'exact_a'))
+
     def test_missing_committed_blob_never_invokes_client(self):
         oid = subprocess.check_output(['git', 'rev-parse', f'{self.sha}:{self.member}'],
                                       cwd=self.root, text=True).strip()

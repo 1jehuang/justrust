@@ -140,6 +140,11 @@ def install_witness(directory, sha, inventory):
     return name
 
 
+def witness_passed(log, name):
+    line = re.escape(f'test {name} ... ok') + r'(?: <[0-9]+(?:\.[0-9]+)?s>)?'
+    return any(re.fullmatch(line, entry) for entry in log.splitlines())
+
+
 def gate(root, sha, *, client='justrust', invoke=subprocess.run):
     env = dict(os.environ, JUSTRUST_NO_UPDATE='1', JUSTRUST_REMOTE_REQUIRED='1', JUSTRUST_TEST_REUSE='0')
     with tempfile.TemporaryDirectory(prefix=f'jr-release-{sha}-', dir=os.getenv('JCODE_SCRATCH_DIR')) as tmp:
@@ -161,7 +166,7 @@ def gate(root, sha, *, client='justrust', invoke=subprocess.run):
                 or not re.fullmatch(r'[A-Za-z0-9_-]+', row.get('id', ''))):
             raise ValueError('expected successful hosted run identity')
         log = command('log', row['id'], '--grep', name, capture=True)
-        if f'test {name} ... ok' not in log.splitlines():
+        if not witness_passed(log, name):
             raise ValueError('hosted source witness missing or mismatched')
         print(f'Exact hosted gate passed: source={sha} witness={name} run={row["id"]}', flush=True)
         return sha
