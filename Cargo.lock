@@ -1064,7 +1064,7 @@ dependencies = [
 
 [[package]]
 name = "justrust"
-version = "0.1.111"
+version = "0.1.112"
 dependencies = [
  "anyhow",
  "chrono",
