@@ -329,6 +329,7 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
         std::fs::create_dir_all(&prefix)?;
         let _ =
             std::fs::File::open(&prefix).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        #[cfg(unix)]
         crate::remote_evict::orphans::own_namespace(Path::new(&prefix));
         std::fs::File::open(&prefix).ok()
     };
