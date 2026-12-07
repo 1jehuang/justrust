@@ -117,7 +117,15 @@ fn write(path: &Path, policy: &Policy, now: f64) {
 }
 
 fn fetch() -> Option<Policy> {
-    let url = format!("{}/toolchain/current", crate::remote_hosted::build_base());
+    fetch_at(&crate::remote_hosted::build_base())
+}
+
+pub(crate) fn live_production() -> Option<Policy> {
+    fetch_at(crate::remote_hosted::DEFAULT_BUILD_BASE)
+}
+
+fn fetch_at(base: &str) -> Option<Policy> {
+    let url = format!("{base}/toolchain/current");
     let out = Command::new("curl")
         .args([
             "-fsS",

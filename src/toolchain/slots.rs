@@ -16,6 +16,8 @@ pub enum Command {
     Validate { active: String },
     /// Explicitly discard an unused failed candidate, retaining the known-good compiler.
     Discard { failed: String },
+    /// Restore the retained live production compiler without deleting either prefix.
+    Reconcile { live: String, validated: String },
     /// Print durable manager state as JSON.
     Status,
     /// Delete only a retired managed compiler, once all usage has drained.
@@ -28,6 +30,7 @@ fn arguments(command: Command) -> Vec<String> {
         Command::Begin { next } => vec!["begin".into(), next],
         Command::Validate { active } => vec!["validate".into(), active],
         Command::Discard { failed } => vec!["discard".into(), failed],
+        Command::Reconcile { live, validated } => vec!["reconcile".into(), live, validated],
         Command::Status => vec!["status".into()],
         Command::Cleanup => vec!["cleanup".into()],
     }
@@ -470,6 +473,35 @@ fn still_installed(slot: &Slot) -> bool {
         .is_some_and(|info| info.id == slot.id)
 }
 
+/// Metadata only. The caller holds the lifecycle and installer locks.
+fn reconcile(
+    state: &mut State,
+    live: &str,
+    validated: &str,
+    policy: &crate::toolchain_policy::Policy,
+) -> Result<()> {
+    id(live)?;
+    id(validated)?;
+    policy.check().map_err(anyhow::Error::msg)?;
+    if policy.toolchain != live
+        || live == validated
+        || state.active.id != validated
+        || state.last_good != validated
+    {
+        bail!("expected validated slot and live production pin do not match");
+    }
+    let retained = state
+        .previous
+        .as_mut()
+        .context("missing retained production slot")?;
+    if retained.id != live || !still_installed(retained) || !still_installed(&state.active) {
+        bail!("both exact compiler prefixes must be retained");
+    }
+    std::mem::swap(&mut state.active, retained);
+    state.last_good = live.into();
+    Ok(())
+}
+
 fn run_at(
     root: &Path,
     command: Command,
@@ -524,6 +556,17 @@ fn run_at(
             validate_allowed(s, &active)?;
             install(&active)?;
             s.last_good = active;
+        }
+        Command::Reconcile { live, validated } => {
+            let policy = crate::toolchain_policy::live_production()
+                .context("live compiler policy unavailable; not using cached policy")?;
+            reconcile(
+                state.as_mut().context("initialize slots first")?,
+                &live,
+                &validated,
+                &policy,
+            )?;
+            outcome = "reconciled";
         }
         Command::Discard { failed } => {
             id(&failed)?;
@@ -655,6 +698,35 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn reconcile_requires_live_retained_and_validated_pair_preserves_both() {
+        let f = Fixture::new();
+        let live = "jr-aaaaaaa";
+        let candidate = "jr-bbbbbbb";
+        let mut policy = crate::toolchain_policy::Policy {
+            toolchain: live.into(),
+            protocol: 1,
+        };
+        f.init();
+        f.begin();
+        let mut state = read(&f.0).unwrap().unwrap();
+        assert!(reconcile(&mut state, live, candidate, &policy).is_err());
+        f.validate();
+        let mut state = read(&f.0).unwrap().unwrap();
+        policy.toolchain = candidate.into();
+        assert!(reconcile(&mut state, live, candidate, &policy).is_err());
+        policy.toolchain = live.into();
+        assert!(reconcile(&mut state, live, "jr-ccccccc", &policy).is_err());
+        reconcile(&mut state, live, candidate, &policy).unwrap();
+        assert_eq!(state.last_good, live);
+        assert_eq!(state.active.id, live);
+        assert_eq!(state.previous.as_ref().unwrap().id, candidate);
+        assert!(
+            still_installed(&state.active) && still_installed(state.previous.as_ref().unwrap())
+        );
+        assert!(reconcile(&mut state, live, candidate, &policy).is_err());
     }
 
     #[test]
