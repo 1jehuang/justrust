@@ -212,6 +212,32 @@ mod linux {
         Ok(())
     }
 
+    // Linux resolves /proc/self/fd/N relative to this process at bind/connect
+    // time. Keep the real socket in the same validated private namespace even
+    // when its absolute pathname does not fit sockaddr_un.sun_path.
+    fn socket_address(directory: &Path, name: &str) -> CargoResult<(PathBuf, Option<File>)> {
+        let path = directory.join(name);
+        if path.as_os_str().as_bytes().len() < 108 {
+            return Ok((path, None));
+        }
+        private_dir(directory)?;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(directory)?;
+        let meta = dir.metadata()?;
+        ensure!(
+            meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o7777 == 0o700,
+            "untrusted resident socket directory"
+        );
+        Ok((
+            Path::new("/proc/self/fd")
+                .join(dir.as_raw_fd().to_string())
+                .join(name),
+            Some(dir),
+        ))
+    }
+
     fn check_socket(path: &Path) -> CargoResult<()> {
         let meta = fs::symlink_metadata(path)?;
         ensure!(
@@ -348,11 +374,8 @@ mod linux {
             field(&mut hash, v.as_bytes());
         }
         let key = hash.finalize().to_hex().to_string();
-        let socket = directory.join(format!("{}.sock", &key[..32]));
-        ensure!(
-            socket.as_os_str().as_bytes().len() < 108,
-            "resident socket path too long"
-        );
+        let name = format!("{}.sock", &key[..32]);
+        let (socket, _socket_dir) = socket_address(&directory, &name)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -906,6 +929,27 @@ mod linux {
             );
             assert!(result.unwrap_err().to_string().contains("completion"));
             server.join().unwrap();
+        }
+
+        #[test]
+        fn long_private_socket_reconnects_across_independent_directory_handles() {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("nested".repeat(24));
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let name = "0123456789abcdef0123456789abcdef.sock";
+            let (bound, held) = socket_address(&dir, name).unwrap();
+            let listener = UnixListener::bind(bound).unwrap();
+            drop(held);
+            let (address, _held) = socket_address(&dir, name).unwrap();
+            let _peer = UnixStream::connect(address).unwrap();
+            listener.accept().unwrap();
+            assert!(
+                fs::symlink_metadata(dir.join(name))
+                    .unwrap()
+                    .file_type()
+                    .is_socket()
+            );
         }
 
         #[test]
