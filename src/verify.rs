@@ -434,6 +434,7 @@ pub fn per_job_mib(explicit_gb: Option<u64>, learned_mib: Option<u64>) -> u64 {
 }
 
 /// Jobs that fit: `requested` capped by `avail_mib / per_job_mib` (min 1).
+#[cfg(test)]
 pub fn memory_jobs_mib(requested: usize, avail_mib: u64, per_job_mib: u64) -> usize {
     let fit = (avail_mib / per_job_mib.max(1)).max(1) as usize;
     requested.max(1).min(fit)
@@ -605,8 +606,24 @@ fn run_local(args: Vec<String>) -> Result<i32> {
     let mut store = PeakStore::load();
     let learned = store.learned_mib(&project);
     let per_job_mib = per_job_mib(explicit_gb, learned);
+    // Concurrent verify runs on one machine (parallel agents on one hosted
+    // slot) each used to size --jobs for all of MemAvailable and then
+    // OOM-kill each other's CBMC minutes in. Reserve in the shared ledger.
+    let max_wait = std::time::Duration::from_secs(
+        std::env::var("JUSTRUST_KANI_MAX_WAIT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1800),
+    );
+    let (mut jobs, _reservation, waited) =
+        crate::memgov::admit_verify(per_job_mib, requested, &mem_usable_mb, max_wait);
+    if waited.as_secs() >= 1 {
+        eprintln!(
+            "justrust verify: waited {:.0}s for other verify runs' memory",
+            waited.as_secs_f64()
+        );
+    }
     let avail_mib = mem_usable_mb();
-    let mut jobs = avail_mib.map_or(requested, |a| memory_jobs_mib(requested, a, per_job_mib));
     let source = match (explicit_gb, learned) {
         (Some(_), _) => "explicit".to_string(),
         (None, Some(p)) => format!("measured peak {p} MiB + 25%"),

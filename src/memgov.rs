@@ -496,6 +496,47 @@ pub(crate) fn admit(unit: &Unit, args: &[std::ffi::OsString], run_dir: &std::pat
     linux::admit(unit, args, run_dir).unwrap_or_else(Ticket::none)
 }
 
+/// Jobs a whole-run reservation of `per_job_mb` each can take now, or `None`
+/// to wait. `usable_mb` is what this run could use alone (MemAvailable plus
+/// balloon, capped by cgroup). `pending_mb` is what other admitted holders
+/// were promised and have not used yet: they will take it back from
+/// `usable_mb` as they grow. With nothing else admitted a run always starts.
+pub(crate) fn verify_jobs(
+    per_job_mb: u64,
+    max_jobs: usize,
+    usable_mb: u64,
+    pending_mb: u64,
+    others: usize,
+) -> Option<usize> {
+    let room = usable_mb.saturating_sub(pending_mb);
+    let fit = (room / per_job_mb.max(1)) as usize;
+    match (fit.min(max_jobs.max(1)), others) {
+        (0, 0) => Some(1),
+        (0, _) => None,
+        (n, _) => Some(n),
+    }
+}
+
+/// Reserve memory for a whole verification run (Kani/CBMC) in the
+/// machine-wide ledger the compiler governor uses, so concurrent runs of
+/// this user size their `--jobs` against each other instead of each sizing
+/// for the whole machine and OOM-killing the others' solvers. Waits while
+/// other holders' promises leave no room for one job, up to `max_wait`,
+/// then runs with one job anyway. Returns the job count and a ticket that
+/// frees the reservation when dropped.
+pub(crate) fn admit_verify(
+    per_job_mb: u64,
+    max_jobs: usize,
+    usable: &dyn Fn() -> Option<u64>,
+    max_wait: std::time::Duration,
+) -> (usize, Ticket, std::time::Duration) {
+    linux::admit_verify(per_job_mb, max_jobs, usable, max_wait).unwrap_or((
+        max_jobs.max(1),
+        Ticket::none(),
+        std::time::Duration::ZERO,
+    ))
+}
+
 /// Remember what `unit` peaked at, for the next estimate.
 pub(crate) fn learn(unit: &Unit) {
     if !enabled() || unit.exit != 0 || unit.max_rss_mb < 1.0 {
@@ -691,6 +732,86 @@ mod linux {
         std::env::var(name).ok()?.trim().parse().ok()
     }
 
+    pub(super) fn admit_verify(
+        per_job_mb: u64,
+        max_jobs: usize,
+        usable: &dyn Fn() -> Option<u64>,
+        max_wait: std::time::Duration,
+    ) -> Option<(usize, Ticket, std::time::Duration)> {
+        let pid = std::process::id() as i32;
+        let start_ticks = crate::procfs::read_stat(pid)?.start_ticks;
+        let build = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            ("verify", pid, start_ticks).hash(&mut h);
+            h.finish()
+        };
+        let mut ledger = Dir {
+            dir: ledger_dir()?,
+            lock: None,
+        };
+        let mut probe = Machine {
+            started: std::time::Instant::now(),
+        };
+        let mut warned = false;
+        let jobs = loop {
+            if ledger.try_lock() {
+                let holders: Vec<Holder> =
+                    ledger.list().into_iter().filter(|h| h.pid != pid).collect();
+                let mut pending = 0u64;
+                let mut live = 0usize;
+                for (h, used) in holders.iter().zip(probe.realized(&holders)) {
+                    match used {
+                        Some(mb) => {
+                            live += 1;
+                            pending += h.need_mb.saturating_sub(mb);
+                        }
+                        None => ledger.remove(h),
+                    }
+                }
+                let timed_out = probe.elapsed() >= max_wait;
+                let pick = usable()
+                    .and_then(|u| verify_jobs(per_job_mb, max_jobs, u, pending, live))
+                    .or(timed_out.then_some(1));
+                if let Some(jobs) = pick {
+                    let me = Holder {
+                        pid,
+                        start_ticks,
+                        need_mb: per_job_mb.saturating_mul(jobs as u64),
+                        build,
+                    };
+                    ledger.add(&me);
+                    ledger.unlock();
+                    let path = ledger.dir.join(me.file_name());
+                    return Some((
+                        jobs,
+                        Ticket {
+                            path: Some(path),
+                            why: Some(if timed_out {
+                                Admit::TimedOut
+                            } else {
+                                Admit::Fits
+                            }),
+                        },
+                        probe.elapsed(),
+                    ));
+                }
+                ledger.unlock();
+                if !warned {
+                    warned = true;
+                    eprintln!(
+                        "justrust verify: waiting for memory: {live} other run(s) on this machine hold {pending} MiB not yet used; one harness needs {per_job_mb} MiB"
+                    );
+                }
+            } else if probe.elapsed() >= max_wait.saturating_add(std::time::Duration::from_secs(30))
+            {
+                break 1;
+            }
+            probe.sleep(std::time::Duration::from_secs(1));
+        };
+        Some((jobs, Ticket::none(), probe.elapsed()))
+    }
+
     pub(super) fn admit(
         unit: &Unit,
         args: &[std::ffi::OsString],
@@ -857,6 +978,19 @@ mod tests {
     }
 
     const SLOT_MB: u64 = 29_577; // the hosted slot: MemTotal 30287028 kB
+
+    #[test]
+    fn concurrent_verify_runs_size_jobs_against_each_others_promises() {
+        // Alone on a 31 GiB slot at 6 GiB a harness: 5 jobs.
+        assert_eq!(verify_jobs(6144, 96, 31 * 1024, 0, 0), Some(5));
+        // A second run while the first has used 2 of its 30 GiB: wait.
+        assert_eq!(verify_jobs(6144, 96, 29 * 1024, 28 * 1024, 1), None);
+        // Room for one more harness beside it: run with one, not five.
+        assert_eq!(verify_jobs(6144, 96, 29 * 1024, 22 * 1024, 1), Some(1));
+        // Requested jobs still cap; nothing else running always starts.
+        assert_eq!(verify_jobs(6144, 2, 200 * 1024, 0, 0), Some(2));
+        assert_eq!(verify_jobs(40_000, 8, 31 * 1024, 0, 0), Some(1));
+    }
 
     #[test]
     fn reserve_is_a_tenth_and_at_least_two_gib() {

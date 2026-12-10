@@ -3656,80 +3656,84 @@ mod depcache_proofs {
         let expect = len == 16 && bytes[..len].iter().all(|b| b.is_ascii_hexdigit());
         assert_eq!(is_unit_hash(s), expect);
     }
+}
 
-    fn any_token() -> String {
-        let pick: u8 = kani::any();
-        kani::assume(pick < 12);
-        [
-            "linker=x",
-            "link-arg=y",
-            "link-args=z",
-            "codegen-units=1",
-            "strip=none",
-            "opt-level=3",
-            "-Zthreads=8",
-            "-Zthreads",
-            "-Z",
-            "threads=4",
-            "threads",
-            "-Zfoo",
-        ][pick as usize]
-            .to_string()
-    }
+/// Exhaustive checks over fixed token lists. These were Kani harnesses, but
+/// CBMC spent minutes per run on std string searching for inputs a loop
+/// covers in microseconds.
+#[cfg(test)]
+mod depcache_exhaustive {
+    use super::*;
+
+    const TOKENS: [&str; 12] = [
+        "linker=x",
+        "link-arg=y",
+        "link-args=z",
+        "codegen-units=1",
+        "strip=none",
+        "opt-level=3",
+        "-Zthreads=8",
+        "-Zthreads",
+        "-Z",
+        "threads=4",
+        "threads",
+        "-Zfoo",
+    ];
 
     /// Link-only codegen flags are exactly linker/link-arg/link-args, and
     /// metadata-only ignores are exactly codegen-units/strip; the two sets are
     /// disjoint from flags that change output (opt-level).
-    #[kani::proof]
+    #[test]
     fn ignored_codegen_rules_are_exact() {
-        let v = any_token();
-        let link =
-            v.starts_with("linker=") || v.starts_with("link-arg=") || v.starts_with("link-args=");
-        assert_eq!(is_ignored_link_codegen(&v), link);
-        let meta = v.starts_with("codegen-units=") || v.starts_with("strip=");
-        assert_eq!(is_ignored_metadata_only_codegen(&v), meta);
+        for v in TOKENS {
+            let link = v.starts_with("linker=")
+                || v.starts_with("link-arg=")
+                || v.starts_with("link-args=");
+            assert_eq!(is_ignored_link_codegen(v), link, "{v}");
+            let meta = v.starts_with("codegen-units=") || v.starts_with("strip=");
+            assert_eq!(is_ignored_metadata_only_codegen(v), meta, "{v}");
+        }
         assert!(!is_ignored_link_codegen("opt-level=3"));
         assert!(!is_ignored_metadata_only_codegen("opt-level=3"));
     }
 
     /// The `-Zthreads` rule skips only thread-count tokens and never another `-Z`.
-    #[kani::proof]
+    #[test]
     fn z_threads_skips_only_threads() {
-        let a = any_token();
-        let has_next: bool = kani::any();
-        let n = any_token();
-        let next = has_next.then_some(n.as_str());
-        match ignored_z_threads_step(&a, next) {
-            Some(1) => assert!(a == "-Zthreads" || a.starts_with("-Zthreads=")),
-            Some(2) => {
-                assert_eq!(a, "-Z");
-                let n = next.unwrap();
-                assert!(n == "threads" || n.starts_with("threads="));
+        let nexts = TOKENS.iter().map(|n| Some(*n)).chain([None]);
+        for a in TOKENS {
+            for next in nexts.clone() {
+                match ignored_z_threads_step(a, next) {
+                    Some(1) => assert!(a == "-Zthreads" || a.starts_with("-Zthreads=")),
+                    Some(2) => {
+                        assert_eq!(a, "-Z");
+                        let n = next.unwrap();
+                        assert!(n == "threads" || n.starts_with("threads="));
+                    }
+                    Some(k) => panic!("{a} {next:?} skipped {k}"),
+                    None => assert!(a != "-Zthreads" && !a.starts_with("-Zthreads=")),
+                }
             }
-            Some(_) => panic!(),
-            None => assert!(a != "-Zthreads" && !a.starts_with("-Zthreads=")),
         }
     }
 
     /// `metadata_only` is true iff some `--emit` asks for metadata and none for link.
-    #[kani::proof]
-    #[kani::unwind(6)]
+    #[test]
     fn metadata_only_matches_union() {
-        let pick = |p: u8| {
-            [
-                "--emit=link",
-                "--emit=metadata",
-                "--emit=dep-info,metadata",
-                "--emit=metadata,link",
-                "-O",
-            ][p as usize]
-                .to_string()
-        };
-        let (p, q): (u8, u8) = (kani::any(), kani::any());
-        kani::assume(p < 5 && q < 5);
-        let args = vec![pick(p), pick(q)];
-        let link = args.iter().any(|a| a.contains("link"));
-        let meta = args.iter().any(|a| a.contains("metadata"));
-        assert_eq!(metadata_only(&args), meta && !link);
+        let picks = [
+            "--emit=link",
+            "--emit=metadata",
+            "--emit=dep-info,metadata",
+            "--emit=metadata,link",
+            "-O",
+        ];
+        for p in picks {
+            for q in picks {
+                let args = vec![p.to_string(), q.to_string()];
+                let link = args.iter().any(|a| a.contains("link"));
+                let meta = args.iter().any(|a| a.contains("metadata"));
+                assert_eq!(metadata_only(&args), meta && !link, "{args:?}");
+            }
+        }
     }
 }

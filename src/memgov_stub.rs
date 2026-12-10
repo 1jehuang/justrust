@@ -30,3 +30,13 @@ pub(crate) fn admit(_: &Unit, _: &[std::ffi::OsString], _: &std::path::Path) -> 
 }
 
 pub(crate) fn learn(_: &Unit) {}
+
+/// Nothing to coordinate with: run at the requested jobs.
+pub(crate) fn admit_verify(
+    _: u64,
+    max_jobs: usize,
+    _: &dyn Fn() -> Option<u64>,
+    _: std::time::Duration,
+) -> (usize, Ticket, std::time::Duration) {
+    (max_jobs.max(1), Ticket, std::time::Duration::ZERO)
+}
