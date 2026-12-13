@@ -568,6 +568,22 @@ fn serve_dir(dir: &Path, req: &Request, sent_root: &Path, out: impl Write) -> Re
     serve_selected_dir(dir, req, sent_root, out, None)
 }
 
+// Self-managed SSH hosts may lack the parallel CLI encoder. Emit the same
+// checksummed wire format there, including raw --patch-from prefixes.
+fn encode_bundled(snapshot: &Path, reference: Option<&Path>, dest: &Path) -> Result<()> {
+    let prefix = reference
+        .map(|p| prediction::read_prefix(p, 1 << 31))
+        .transpose()?
+        .unwrap_or_default();
+    let mut input = std::fs::File::open(snapshot)?;
+    let mut encoder = zstd::Encoder::with_ref_prefix(std::fs::File::create(dest)?, 3, &prefix)?;
+    encoder.include_checksum(true)?;
+    encoder.set_pledged_src_size(Some(input.metadata()?.len()))?;
+    std::io::copy(&mut input, &mut encoder)?;
+    encoder.finish()?;
+    Ok(())
+}
+
 fn serve_selected_dir(
     dir: &Path,
     req: &Request,
@@ -822,13 +838,20 @@ fn produce_files(
             if let Some(from) = reference {
                 c.arg(format!("--patch-from={}", from.display()));
             }
-            Ok(c.arg(&snap)
+            match c
+                .arg(&snap)
                 .arg("-o")
                 .arg(&zst)
                 .stdin(Stdio::null())
                 .status()
-                .context("zstd on the build machine")?
-                .success())
+            {
+                Ok(status) => Ok(status.success()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    encode_bundled(&snap, reference, &zst)?;
+                    Ok(true)
+                }
+                Err(e) => Err(e).context("zstd on the build machine"),
+            }
         };
         // Older zstd versions and memory-constrained hosts keep the existing
         // compatible encoder. No frame is emitted until compression succeeds.
@@ -1259,11 +1282,6 @@ fn apply_frame(
         || parent.join(format!(".{file}.jrtmp")),
         |s| s.0.join("output"),
     );
-    let mut c = Command::new("zstd");
-    c.args(["-q", "-d", "-f", "--long=31"]);
-    if let Some(Basis::Zstd(from)) = from {
-        c.arg(format!("--patch-from={}", from.display()));
-    }
     let res = (|| {
         let receiving = Instant::now();
         let len = frame.limit();
@@ -1282,25 +1300,27 @@ fn apply_frame(
             prediction::expand(old, size, frame, file)
                 .context("could not decode artifact (delta)")?;
         } else {
-            let mut child = c
-                .arg("-")
-                .arg("-o")
-                .arg(&tmp)
-                .stdin(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("zstd")?;
-            // Never consume bytes from the following frame. Drop stdin before waiting,
-            // including on a short read, and reap the decoder before touching its output.
-            let copied = std::io::copy(&mut frame, &mut child.stdin.take().expect("piped stdin"));
-            let status = child.wait().context("zstd")?;
-            if !status.success() {
-                bail!(
-                    "could not decode {name}{}",
-                    if patch { " (delta)" } else { "" }
-                );
+            // Bound the input before buffering so the next protocol header stays
+            // untouched. Read through EOF (including the checksum) but never
+            // expand more than one byte beyond the advertised output size.
+            let prefix = match from {
+                Some(Basis::Zstd(path)) => prediction::read_prefix(path, 1 << 31)
+                    .context("reading artifact basis (delta)")?,
+                _ => Vec::new(),
+            };
+            let mut decoder = zstd::Decoder::with_ref_prefix(BufReader::new(&mut frame), &prefix)?;
+            decoder.window_log_max(31)?;
+            let mut output = std::fs::File::create_new(&tmp)?;
+            let written = std::io::copy(&mut decoder.take(size.saturating_add(1)), &mut output)
+                .with_context(|| {
+                    format!(
+                        "could not decode {name}{}",
+                        if patch { " (delta)" } else { "" }
+                    )
+                })?;
+            if written > size {
+                bail!("{name}: decoded artifact exceeds {size} bytes");
             }
-            copied.context("copy compressed artifact frame")?;
             if len != stream::TAG && frame.limit() != 0 {
                 bail!("truncated compressed artifact frame for {name}");
             }
@@ -1309,9 +1329,8 @@ fn apply_frame(
         if got != size {
             bail!("{name}: {got} bytes, expected {size}");
         }
-        // Client-wall partition, not network transit or decoder CPU time. The
-        // decoder works concurrently with reads. Its exposed work includes
-        // pipe backpressure, startup, file I/O and its tail after the last byte.
+        // Client-wall partition: time spent reading the wire versus decoding
+        // and writing the artifact, excluding the separate digest check.
         let receive = (receiving.elapsed().as_secs_f64() - checked).max(0.0);
         let read = input.reads.as_secs_f64().min(receive);
         crate::e2e::note("artifacts.receive", receive);
@@ -1324,7 +1343,7 @@ fn apply_frame(
         let bytes: &[u8] = if matches!(validation, Validation::NativeBuild) {
             &[]
         } else if len == stream::TAG {
-            // The decoder has exited. This is our private scratch inode, not
+            // Decoding has finished. This is our private scratch inode, not
             // a mutable build output or the published destination.
             mapped = unsafe { memmap2::Mmap::map(&std::fs::File::open(&tmp)?)? };
             &mapped
@@ -1849,8 +1868,9 @@ fn fetch_inner(
     ))
 }
 
-/// `zstd` is needed on this machine to unpack artifacts.
-pub fn available() -> bool {
+/// Interoperability fixtures use the build machine’s CLI encoder.
+#[cfg(test)]
+fn available() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| {
         Command::new("zstd")
@@ -2286,10 +2306,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn bundled_prefix_round_trip_rejects_bad_frames_before_publication() {
+        let root = std::env::temp_dir().join(format!("jr-prefix-{}", crate::record::new_run_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let basis = root.join("app");
+        let src = root.join("input");
+        let payload = root.join("payload");
+        let mut data: Vec<u8> = (0u32..8192).flat_map(u32::to_le_bytes).collect();
+        std::fs::write(&basis, &data).unwrap();
+        data[1024] ^= 1;
+        std::fs::write(&src, &data).unwrap();
+        encode_bundled(&src, Some(&basis), &payload).unwrap();
+        let encoded = std::fs::read(payload).unwrap();
+        assert!(encoded.len() < 256);
+        let unpack = |bytes: &[u8], size| {
+            apply(
+                &root,
+                "app",
+                0o644,
+                size,
+                Some(&basis),
+                bytes,
+                Validation::NativeBuild,
+            )
+        };
+        let size = data.len() as u64;
+        let mut corrupt = encoded.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(is_delta_failure(&unpack(&corrupt, size).unwrap_err()));
+        assert!(unpack(&encoded[..encoded.len() - 1], size).is_err());
+        assert!(unpack(&encoded, size - 1).is_err());
+        unpack(&encoded, size).unwrap();
+        assert_eq!(std::fs::read(basis).unwrap(), data);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn wasm_bin_round_trip_checks_module_before_replacing() {
-        if !available() {
-            return;
-        }
         let root = std::env::temp_dir().join(format!("jr-wasm-{}", crate::record::new_run_id()));
         std::fs::create_dir_all(&root).unwrap();
         let args = [
@@ -2301,19 +2355,16 @@ mod tests {
         for body in [module, b"not wasm"] {
             let src = root.join("input");
             std::fs::write(&src, body).unwrap();
-            let encoded = Command::new("zstd")
-                .args(["-q", "-c"])
-                .arg(src)
-                .output()
-                .unwrap();
-            assert!(encoded.status.success());
+            let compressed = root.join("payload.zst");
+            encode_bundled(&root.join("input"), None, &compressed).unwrap();
+            let encoded = std::fs::read(compressed).unwrap();
             let result = apply(
                 &root,
                 "app.wasm",
                 0o644,
                 body.len() as u64,
                 None,
-                &encoded.stdout,
+                &encoded,
                 Validation::Wasm,
             );
             assert_eq!(result.is_ok(), body == module);

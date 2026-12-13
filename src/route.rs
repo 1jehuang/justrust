@@ -868,11 +868,9 @@ pub fn maybe_remote(full: &[OsString]) {
             "ssh remote machine has a different OS/arch; un-targeted build stays local so the binary runs on this host",
         );
     }
-    if (build || compile_only) && !(compatible && crate::remote_artifacts::available()) {
+    if (build || compile_only) && !compatible {
         warm_if_up(full);
-        return say_local(
-            "remote artifact return requires a compatible target and zstd installed locally",
-        );
+        return say_local("remote artifact return requires a compatible target");
     }
     if !routable(sub) && !build {
         // `run` and debug `build` stay here, but their dependencies may

@@ -31,6 +31,8 @@ toml = "1.1.6"
 toml_edit = "0.25"
 flate2 = "1.1.10"
 tar = "0.4"
+# Statically bundled for artifact downloads, including zstd --patch-from.
+zstd = { version = "0.13.3", default-features = false }
 memchr = "2"
 object = { version = "=0.37.3", default-features = false, features = ["read_core", "elf", "pe", "macho", "std", "unaligned"] }
 memmap2 = "0.9.11"

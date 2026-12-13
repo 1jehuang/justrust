@@ -1877,16 +1877,6 @@ if ! command -v rustc >/dev/null 2>&1; then
   curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable -c clippy,rustfmt
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
-if ! command -v zstd >/dev/null 2>&1; then
-  if [ "$(uname -s)" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
-    brew install zstd
-  fi
-fi
-# Checks, lints and tests work without zstd. Only returning executables
-# from `build` and `test --no-run` needs it.
-if ! command -v zstd >/dev/null 2>&1; then
-  echo "justrust remote: zstd is not installed on this machine: check, clippy and test work, but remote build cannot return executables. Install it (macOS: brew install zstd, Debian/Ubuntu: sudo apt-get install zstd)" >&2
-fi
 "#;
     let status = t.command().arg(setup).status()?;
     if !status.success() {

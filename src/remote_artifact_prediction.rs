@@ -26,11 +26,15 @@ pub(super) fn medium_elf(path: &Path, size: u64) -> bool {
 }
 
 fn read_basis(path: &Path) -> Result<Vec<u8>> {
+    read_prefix(path, MAX)
+}
+
+pub(super) fn read_prefix(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut f = File::open(path)?;
     let metadata = f.metadata()?;
     ensure!(metadata.is_file(), "delta basis is not a regular file");
     let size = metadata.len();
-    ensure!(size <= MAX, "oversized delta basis");
+    ensure!(size <= limit, "oversized delta basis");
     let mut data = Vec::new();
     data.try_reserve_exact(size as usize)?;
     data.resize(size as usize, 0);
@@ -226,35 +230,9 @@ pub(super) fn expand<R: Read>(
 ) -> Result<()> {
     ensure!(size <= MAX, "oversized prediction");
     let basis = read_basis(old)?;
-    let mut child = Command::new("zstd")
-        .args(["-q", "-d", "-c", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().context("zstd stdin")?;
-    let stdout = child.stdout.take().context("zstd stdout")?;
-    // Concurrently drain stdout. On a malformed recipe decode returns and drops
-    // its pipe, so the decoder exits rather than blocking on more output.
-    let decoded = std::thread::scope(|scope| -> Result<()> {
-        let join = std::thread::Builder::new().spawn_scoped(scope, move || {
-            decode(&basis, size, BufReader::new(stdout), output)
-        })?;
-        let copied = std::io::copy(&mut frame, &mut stdin);
-        drop(stdin);
-        join.join()
-            .map_err(|_| anyhow::anyhow!("prediction worker failed"))??;
-        copied?;
-        ensure!(frame.limit() == 0, "truncated prediction frame");
-        Ok(())
-    });
-    if decoded.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    decoded?;
-    if !status.success() {
-        bail!("prediction decompression failed");
-    }
+    let decoder = zstd::Decoder::new(&mut frame)?;
+    decode(&basis, size, BufReader::new(decoder), output)?;
+    ensure!(frame.limit() == 0, "truncated prediction frame");
     Ok(())
 }
 
@@ -442,34 +420,9 @@ pub(super) fn expand_v2<R: Read>(
         .write(true)
         .create_new(true)
         .open(tmp)?;
-    let mut child = Command::new("zstd")
-        .args(["-q", "-d", "-c", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().context("zstd stdin")?;
-    let stdout = child.stdout.take().context("zstd stdout")?;
-    let decoded = std::thread::scope(|scope| -> Result<[u8; 32]> {
-        let join = std::thread::Builder::new().spawn_scoped(scope, || {
-            decode_v2(&basis, size, BufReader::new(stdout), &output)
-        })?;
-        let copied = std::io::copy(&mut frame, &mut stdin);
-        drop(stdin);
-        let expected = join
-            .join()
-            .map_err(|_| anyhow::anyhow!("prediction worker failed"))??;
-        copied?;
-        ensure!(frame.limit() == 0, "truncated prediction frame");
-        Ok(expected)
-    });
-    if decoded.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    let expected = decoded?;
-    if !status.success() {
-        bail!("prediction decompression failed");
-    }
+    let decoder = zstd::Decoder::new(&mut frame)?;
+    let expected = decode_v2(&basis, size, BufReader::new(decoder), &output)?;
+    ensure!(frame.limit() == 0, "truncated prediction frame");
     // End to end: hash what is in the file now, not what was meant to go in.
     let checking = std::time::Instant::now();
     output.rewind()?;
