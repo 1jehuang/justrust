@@ -145,6 +145,16 @@ fn extra_zig_target(target: &str) -> bool {
     crate::remote_artifacts::glibc_target(target) || crate::darwin_tools::supported(target)
 }
 
+// Only explicit, single-target commands have a portable output path. Never
+// infer a target from the environment for artifact return or run wasm tests.
+fn portable_wasm(args: &[String]) -> bool {
+    matches!(
+        args.first().map(String::as_str),
+        Some("build" | "check" | "clippy")
+    ) && crate::remote_artifacts::build_target(args) == Some(crate::remote_artifacts::WASM)
+        && !custom_target_dir(args)
+}
+
 fn unsupported_hosted_target(args: &[OsString], env_target: Option<OsString>) -> bool {
     const HOSTED_NATIVE: &str = "x86_64-unknown-linux-gnu";
     let musl_build = args
@@ -154,6 +164,9 @@ fn unsupported_hosted_target(args: &[OsString], env_target: Option<OsString>) ->
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    if portable_wasm(&strings) {
+        return false;
+    }
     let windows_compile = crate::remote_artifacts::build_target(&strings)
         == Some(crate::cross_tools::WINDOWS_GNU)
         && (args.first().is_some_and(|a| a == "build")
@@ -187,7 +200,7 @@ fn macos_platform_selected() -> bool {
 
 /// A `build` whose outputs can be returned efficiently: optimized native
 /// builds and explicitly managed cross-release targets. Unmanaged cross builds
-/// and debug binaries stay local, except the explicit Windows GNU path.
+/// and debug binaries stay local, except explicit Windows GNU and Wasm builds.
 fn routable_build(args: &[String]) -> bool {
     let zig = args.first().map(String::as_str) == Some("zigbuild");
     if !zig && args.first().map(String::as_str) != Some("build") {
@@ -212,7 +225,7 @@ fn routable_build(args: &[String]) -> bool {
             return crate::slots::profile_dir(&os).file_name()
                 != Some(std::ffi::OsStr::new("debug"));
         }
-        if target == crate::cross_tools::WINDOWS_GNU {
+        if target == crate::cross_tools::WINDOWS_GNU || target == crate::remote_artifacts::WASM {
             // Explicit cross artifacts are requested locally even for debug.
             return true;
         }
@@ -835,10 +848,11 @@ pub fn maybe_remote(full: &[OsString]) {
     let Some(sub) = args.first() else { return };
     let backend = remote_backend::load();
     let is_ssh_backend = matches!(backend, Some(Backend::Ssh { .. }));
-    // Hosted and AWS remote machines are Linux: a check there sees Linux cfgs
-    // and tests run on the wrong OS. Only an explicit force or an SSH backend
-    // sends a macOS build.
-    if !cfg!(target_os = "linux") && !is_ssh_backend && m != Mode::Force {
+    // Native checks and tests must see the local OS unless explicitly forced.
+    let compatible = cfg!(target_os = "linux")
+        || is_ssh_backend
+        || (backend == Some(Backend::Hosted) && portable_wasm(&args));
+    if !compatible && m != Mode::Force {
         return say_local("remote machines build for Linux, this host is not Linux");
     }
     let build = routable_build(&args);
@@ -854,12 +868,10 @@ pub fn maybe_remote(full: &[OsString]) {
             "ssh remote machine has a different OS/arch; un-targeted build stays local so the binary runs on this host",
         );
     }
-    if (build || compile_only)
-        && !((cfg!(target_os = "linux") || is_ssh_backend) && crate::remote_artifacts::available())
-    {
+    if (build || compile_only) && !(compatible && crate::remote_artifacts::available()) {
         warm_if_up(full);
         return say_local(
-            "remote build or compile-only test needs Linux (or an ssh backend) and zstd to return executables",
+            "remote artifact return requires a compatible target and zstd installed locally",
         );
     }
     if !routable(sub) && !build {
@@ -1144,6 +1156,31 @@ mod tests {
     }
 
     #[test]
+    fn wasm_requires_a_single_explicit_portable_target() {
+        let target = "--target=wasm32-unknown-unknown";
+        for args in [
+            vec!["test"],
+            vec!["test", target],
+            vec!["test", "--no-run", target],
+            vec!["build", "--", target],
+            vec!["build", target, target],
+            vec!["build", target, "--target-dir=out"],
+        ] {
+            assert!(
+                !portable_wasm(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()),
+                "{args:?}"
+            );
+        }
+        let args = [
+            "build".into(),
+            "--target".into(),
+            crate::remote_artifacts::WASM.into(),
+        ];
+        assert!(portable_wasm(&args));
+        assert!(routable_build(&args));
+    }
+
+    #[test]
     fn hosted_cross_targets_are_preflighted_before_submission() {
         let native = "x86_64-unknown-linux-gnu";
         assert!(!unsupported_hosted_target(&["check".into()], None));
@@ -1152,10 +1189,13 @@ mod tests {
             None
         ));
         for sub in ["check", "clippy", "test", "build"] {
-            assert!(unsupported_hosted_target(
-                &[sub.into(), "--target=wasm32-unknown-unknown".into()],
-                None
-            ));
+            assert_eq!(
+                sub == "test",
+                unsupported_hosted_target(
+                    &[sub.into(), "--target=wasm32-unknown-unknown".into()],
+                    None
+                )
+            );
         }
         assert!(unsupported_hosted_target(
             &["check".into()],
@@ -1214,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn release_build_accepts_only_native_gnu_target() {
+    fn release_build_accepts_native_and_managed_targets() {
         let native = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
         let args = |target: &str| {
             vec![
@@ -1229,7 +1269,7 @@ mod tests {
             format!("--target={native}")
         ]));
         assert!(routable_build(&args("x86_64-unknown-linux-musl")));
-        assert!(!routable_build(&args("wasm32-unknown-unknown")));
+        assert!(routable_build(&args("wasm32-unknown-unknown")));
         assert!(!routable_build(&args("../custom.json")));
         let mut multiple = args(&native);
         multiple.push(format!("--target={native}"));
@@ -1481,7 +1521,7 @@ mod tests {
         // Remote clearly faster: remote.
         let h = vec![rel(25.0, false), rel(12.0, true)];
         assert!(is_remote(&run(&["build", "--release"], &h)));
-        // Custom optimized profile counts, cross and debug builds do not.
+        // Custom optimized profiles and explicit wasm builds count, native debug builds do not.
         let p = vec![e(&["build", "--profile", "dist"], 30.0, false, 10.0)];
         assert!(is_remote(&run(&["build", "--profile", "dist"], &p)));
         let x = vec![e(
@@ -1490,7 +1530,7 @@ mod tests {
             false,
             10.0,
         )];
-        assert!(!is_remote(&run(
+        assert!(is_remote(&run(
             &["build", "--release", "--target", "wasm32-unknown-unknown"],
             &x
         )));

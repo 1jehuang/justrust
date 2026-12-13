@@ -49,12 +49,13 @@ fn hosted_transport_defaults_on_with_strict_explicit_rollback_policy() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    assert!(enabled_value(None));
-    assert!(enabled_value(Some(OsStr::new("1"))));
+    assert!(enabled_value(None, true));
+    assert!(!enabled_value(None, false));
+    assert!(enabled_value(Some(OsStr::new("1")), false));
     for value in ["0", "", "true", "false", "01", " 1", "1 ", "unexpected"] {
-        assert!(!enabled_value(Some(OsStr::new(value))), "{value:?}");
+        assert!(!enabled_value(Some(OsStr::new(value)), true), "{value:?}");
     }
-    assert!(!enabled_value(Some(OsStr::from_bytes(&[0xff]))));
+    assert!(!enabled_value(Some(OsStr::from_bytes(&[0xff])), true));
 }
 
 #[test]

@@ -636,7 +636,9 @@ fn compatible_toolchain(
     ) {
         for target in &targets {
             if let Some(target_name) = target.to_str()
-                && (crate::remote_artifacts::musl_target(target_name)
+                && ((target_name == crate::remote_artifacts::WASM
+                    && std::env::var_os(crate::route::ON_AGENT).is_some())
+                    || crate::remote_artifacts::musl_target(target_name)
                     || crate::remote_artifacts::glibc_target(target_name)
                     || crate::darwin_tools::supported(target_name)
                     // Unmanaged local iOS builds keep the caller's toolchain.

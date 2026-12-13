@@ -144,7 +144,8 @@ fn artifact_name(n: &str, mode: u32) -> bool {
     {
         return false;
     }
-    n.ends_with(".so")
+    n.ends_with(".wasm")
+        || n.ends_with(".so")
         || n.contains(".so.")
         || n.ends_with(".dylib")
         || n.ends_with(".exe")
@@ -232,7 +233,9 @@ fn exclusive_bins(args: &[String]) -> Option<Vec<String>> {
             let windows = build_target(args)
                 .map(|target| target.contains("windows"))
                 .unwrap_or(cfg!(windows));
-            bins.push(if windows {
+            bins.push(if build_target(args) == Some(WASM) {
+                format!("{bin}.wasm")
+            } else if windows {
                 format!("{bin}.exe")
             } else {
                 bin.into()
@@ -326,7 +329,9 @@ fn ensure_requested_bins(dir: &Path, args: &[String]) -> Result<()> {
             arg.strip_prefix("--bin=")
         };
         if let Some(bin) = bin {
-            let name = if build_target(args).is_some_and(|target| target.contains("windows")) {
+            let name = if build_target(args) == Some(WASM) {
+                format!("{bin}.wasm")
+            } else if build_target(args).is_some_and(|target| target.contains("windows")) {
                 format!("{bin}.exe")
             } else {
                 bin.to_owned()
@@ -458,6 +463,15 @@ pub(crate) fn build_target(args: &[String]) -> Option<&str> {
         }
     }
     target
+}
+
+pub(crate) const WASM: &str = "wasm32-unknown-unknown";
+
+fn check_wasm(name: &str, data: &[u8]) -> Result<()> {
+    if !name.ends_with(".wasm") || !data.starts_with(b"\0asm\x01\0\0\0") {
+        bail!("expected a WebAssembly module: {name}");
+    }
+    Ok(())
 }
 
 pub(crate) const GLIBC_217_TARGET: &str = "x86_64-unknown-linux-gnu.2.17";
@@ -1163,6 +1177,7 @@ fn check_glibc_version(version: &[u8]) -> Result<()> {
 }
 
 enum Validation<'a> {
+    Wasm,
     NativeBuild,
     Glibc217,
     Musl(&'a str),
@@ -1318,6 +1333,7 @@ fn apply_frame(
             &owned
         };
         match validation {
+            Validation::Wasm => check_wasm(name, bytes)?,
             Validation::Glibc217 => check_glibc_217(bytes)?,
             Validation::Test => check_native_test(bytes)?,
             Validation::Musl(target) => check_static_musl(bytes, target)?,
@@ -1448,6 +1464,7 @@ fn fetch_inner(
     } else {
         profile_dir(&cwd, args)?
     };
+    let wasm = build_target(args) == Some(WASM) && test_run.is_none();
     let musl = build_target(args).filter(|target| musl_target(target));
     let glibc = build_target(args).is_some_and(glibc_target);
     let windows = build_target(args).filter(|target| {
@@ -1475,15 +1492,23 @@ fn fetch_inner(
     }
     .into_iter()
     .filter(|h| {
-        (musl.is_none() && windows.is_none() && !glibc && darwin.is_none() && !arm64 && !foreign)
+        (!wasm
+            && musl.is_none()
+            && windows.is_none()
+            && !glibc
+            && darwin.is_none()
+            && !arm64
+            && !foreign)
             || h.id.is_some()
     })
     .filter(|h| {
-        if !glibc && darwin.is_none() && !arm64 && windows.is_none() {
+        if !wasm && !glibc && darwin.is_none() && !arm64 && windows.is_none() {
             return true;
         }
         let validate = |data: &[u8]| {
-            if glibc {
+            if wasm {
+                check_wasm(&h.name, data)
+            } else if glibc {
                 check_glibc_217(data)
             } else if let Some(target) = darwin {
                 check_darwin(data, target)
@@ -1560,7 +1585,8 @@ fn fetch_inner(
             }
             match frame {
                 Frame::Hello { arch, os, dir } => {
-                    let cross_darwin_ssh = is_ssh_backend
+                    let cross_darwin_ssh = !wasm
+                        && is_ssh_backend
                         && test_run.is_none()
                         && os == "macos"
                         && std::env::consts::OS != "macos";
@@ -1577,6 +1603,7 @@ fn fetch_inner(
                         && darwin.is_none()
                         && !arm64
                         && remote_darwin_target.is_none()
+                        && !wasm
                         && arch != std::env::consts::ARCH
                     {
                         bail!(
@@ -1659,7 +1686,9 @@ fn fetch_inner(
                     {
                         bail!("unselected test artifact {name:?}");
                     }
-                    let validation = if let Some(target) = windows {
+                    let validation = if wasm {
+                        Validation::Wasm
+                    } else if let Some(target) = windows {
                         if test_run.is_some() {
                             Validation::WindowsTest(target)
                         } else {
@@ -2253,6 +2282,46 @@ mod tests {
         let mut image = macho_fixture(0x0100000c);
         image[96..100].copy_from_slice(&0u32.to_le_bytes());
         check_darwin(&image, "aarch64-apple-ios").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wasm_bin_round_trip_checks_module_before_replacing() {
+        if !available() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("jr-wasm-{}", crate::record::new_run_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let args = [
+            "build".into(),
+            format!("--target={WASM}"),
+            "--bin=app".into(),
+        ];
+        let module = b"\0asm\x01\0\0\0";
+        for body in [module, b"not wasm"] {
+            let src = root.join("input");
+            std::fs::write(&src, body).unwrap();
+            let encoded = Command::new("zstd")
+                .args(["-q", "-c"])
+                .arg(src)
+                .output()
+                .unwrap();
+            assert!(encoded.status.success());
+            let result = apply(
+                &root,
+                "app.wasm",
+                0o644,
+                body.len() as u64,
+                None,
+                &encoded.stdout,
+                Validation::Wasm,
+            );
+            assert_eq!(result.is_ok(), body == module);
+            assert_eq!(std::fs::read(root.join("app.wasm")).unwrap(), module);
+        }
+        ensure_requested_bins(&root, &args).unwrap();
+        assert_eq!(build_candidates(&root, &args)[0].0, "app.wasm");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

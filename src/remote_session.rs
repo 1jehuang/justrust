@@ -1284,15 +1284,18 @@ fn bridge(target: Target, prefix: String, executable: PinnedSessionExecutable) -
     }
 }
 
-// Hosted callers use durable transport by default. Only the exact value "1"
+// Only Linux x86_64 clients can upload their own executable to the hosted fleet. Only the exact value "1"
 // opts in explicitly. "0" or any unexpected/non-Unicode value selects the
 // legacy direct transport, providing a strict rollback policy without guessing.
-fn enabled_value(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_none_or(|value| value == "1")
+fn enabled_value(value: Option<&std::ffi::OsStr>, compatible: bool) -> bool {
+    value.map_or(compatible, |value| value == "1")
 }
 
 pub fn enabled() -> bool {
-    enabled_value(std::env::var_os("JUSTRUST_HOSTED_SESSION").as_deref())
+    enabled_value(
+        std::env::var_os("JUSTRUST_HOSTED_SESSION").as_deref(),
+        cfg!(all(target_os = "linux", target_arch = "x86_64")),
+    )
 }
 
 pub fn command(target: &Target, prefix: &str) -> Result<Command> {

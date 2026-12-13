@@ -1022,7 +1022,8 @@ pub fn add_component(tc: &Toolchain, name: &str, log: &mut dyn std::io::Write) -
 /// Publish only the target directory after the download checksum and layout
 /// have been verified. In particular, never copy libraries from system rustup.
 pub(crate) fn add_target(tc: &Toolchain, target: &str, log: &mut dyn std::io::Write) -> Result<()> {
-    if !crate::remote_artifacts::musl_target(target)
+    if target != crate::remote_artifacts::WASM
+        && !crate::remote_artifacts::musl_target(target)
         && !crate::cross_tools::supported(target)
         && !crate::remote_artifacts::glibc_target(target)
         && !crate::darwin_tools::supported(target)
