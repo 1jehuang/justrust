@@ -72,6 +72,8 @@ pub struct Input<'a> {
     pub units_ran: usize,
 }
 
+const RESIDENT_FAILURE: &str = "Cargo resident commit or completion failed";
+
 const TOOLCHAIN: &[(&str, &str)] = &[
     ("internal compiler error", "rustc internal compiler error"),
     (
@@ -205,6 +207,9 @@ fn error_code(line: &str) -> Option<&str> {
 pub fn verdict_tag(f: &Failure) -> String {
     match f.class {
         Class::UserCode => format!("your code: {}", f.reason),
+        Class::Toolchain if f.reason == RESIDENT_FAILURE => format!(
+            "NOT your code: justrust/toolchain fault ({RESIDENT_FAILURE}); no automatic replay; retry manually with JUSTRUST_CARGO_RESIDENT=off"
+        ),
         Class::Toolchain => format!(
             "NOT your code: justrust/toolchain fault ({}); retry with JUSTRUST_TOOLCHAIN=system JUSTRUST_REMOTE=off JUSTRUST_LOCAL_REASON=toolchain-fault",
             f.reason
@@ -247,6 +252,19 @@ pub fn classify(i: &Input) -> Option<Failure> {
         })
     };
 
+    // jr_resident::committed errors can appear as bare Cargo cause lines.
+    if let Some(line) = i.lines.iter().map(|l| l.trim()).find(|line| {
+        matches!(
+            line.strip_prefix("error: ").unwrap_or(line),
+            "resident commit failed, request will not be replayed"
+                | "resident completion lost, request will not be replayed"
+                | "truncated resident completion, request will not be replayed"
+                | "resident completion id mismatch"
+                | "resident completion missing status"
+        )
+    }) {
+        return mk(Class::Toolchain, RESIDENT_FAILURE, Some(line.to_owned()));
+    }
     if let Some((why, line)) = find(TOOLCHAIN) {
         return mk(Class::Toolchain, why, Some(line));
     }
@@ -410,6 +428,42 @@ mod tests {
     #[test]
     fn success_is_unclassified() {
         assert_eq!(run(0, "test", &["error: whatever"]), None);
+    }
+
+    #[test]
+    fn resident_failure_beats_compile_error_and_preserves_hosted_retry() {
+        let cause = "  truncated resident completion, request will not be replayed";
+        let lines = ["error: could not compile `app`", "Caused by:", cause];
+        for output in [&lines[..], &lines[2..]] {
+            let f = run(101, "test", output).unwrap();
+            assert_eq!(f.class, Class::Toolchain);
+            assert_eq!(f.evidence.as_deref(), Some(cause.trim()));
+            let tag = verdict_tag(&f);
+            assert!(tag.contains("JUSTRUST_CARGO_RESIDENT=off"));
+            assert!(tag.contains("no automatic replay"));
+            assert!(!tag.contains("JUSTRUST_REMOTE") && !tag.contains("JUSTRUST_LOCAL"));
+        }
+        assert_eq!(run(0, "test", &lines), None);
+    }
+
+    #[test]
+    fn resident_diagnostics_require_exact_lines() {
+        for line in [
+            "error: resident commit failed, request will not be replayed",
+            "resident completion lost, request will not be replayed",
+            "resident completion id mismatch",
+            "resident completion missing status",
+        ] {
+            assert_eq!(run(101, "test", &[line]).unwrap().class, Class::Toolchain);
+        }
+        for line in [
+            "warning: truncated resident completion, request will not be replayed",
+            "note: resident completion id mismatch",
+            "resident completion missing status example",
+            "resident refused request before commit: frozen_mismatch",
+        ] {
+            assert_ne!(run(101, "test", &[line]).unwrap().class, Class::Toolchain);
+        }
     }
 
     #[test]
