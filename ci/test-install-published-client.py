@@ -129,8 +129,19 @@ class InstallerTests(unittest.TestCase):
         data = archive([(f"justrust-{installer.TRIPLE}", tarfile.DIRTYPE, 0o755, b""),
                         (NAME, tarfile.REGTYPE, 0o755, b"executable"),
                         (f"justrust-{installer.TRIPLE}/README.md", tarfile.REGTYPE, 0o644, b"readme"),
-                        (f"justrust-{installer.TRIPLE}/LICENSE", tarfile.REGTYPE, 0o644, b"license")])
+                        (f"justrust-{installer.TRIPLE}/LICENSE", tarfile.REGTYPE, 0o644, b"license"),
+                        (f"justrust-{installer.TRIPLE}/LICENSE-ZSTD", tarfile.REGTYPE, 0o644, b"notice")])
         self.assertEqual(installer.executable(data, hashlib.sha256(data).hexdigest()), b"executable")
+
+    def test_bundled_notice_is_exact_regular_and_bounded(self):
+        name = f"justrust-{installer.TRIPLE}/LICENSE-ZSTD"
+        for path, kind, content in [(name + ".other", tarfile.REGTYPE, b"notice"),
+                                    (name, tarfile.SYMTYPE, b""),
+                                    (name, tarfile.REGTYPE, b"x" * (1024 * 1024 + 1))]:
+            data = archive([(NAME, tarfile.REGTYPE, 0o755, b"executable"),
+                            (path, kind, 0o644, content)])
+            with self.subTest(path=path, kind=kind), self.assertRaises(ValueError):
+                installer.executable(data, hashlib.sha256(data).hexdigest())
 
     def test_archive_size_bound(self):
         data = archive()

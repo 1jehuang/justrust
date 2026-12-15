@@ -110,7 +110,9 @@ def executable(archive, sha256):
                 raise ValueError("too many release archive members")
             if member.isdir() and member.name.rstrip("/") == root:
                 continue
-            if (member.name in (f"{root}/README.md", f"{root}/LICENSE")
+            # v0.1.117 added the bundled Zstandard notice. Keep the list
+            # exact: packaging copies LICENSE*, but we do not trust a glob.
+            if (member.name in (f"{root}/README.md", f"{root}/LICENSE", f"{root}/LICENSE-ZSTD")
                     and member.isfile() and 0 <= member.size <= 1024 * 1024):
                 continue
             if (member.name != f"{root}/justrust" or not member.isfile()
