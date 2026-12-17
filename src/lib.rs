@@ -789,6 +789,22 @@ fn passthrough_split(argv: &[OsString]) -> Option<(&'static str, Vec<OsString>)>
     Some((sub, argv[2..].to_vec()))
 }
 
+/// Select the hosted platform before routing nested Cargo commands. Give
+/// clap its own delimiter so it never consumes Cargo's leading `--`.
+fn remote_cli_args(mut argv: Vec<OsString>) -> anyhow::Result<Vec<OsString>> {
+    if argv.get(1).is_some_and(|a| a == "remote")
+        && matches!(
+            argv.get(2).and_then(|a| a.to_str()),
+            Some("check" | "test" | "build" | "clippy")
+        )
+    {
+        let args = remote_windows::take_platform_flags(argv.split_off(3))?;
+        argv.push("--".into());
+        argv.extend(args);
+    }
+    Ok(argv)
+}
+
 /// `--local` / `--remote` / `--auto` before any `--`: aliases for
 /// JUSTRUST_REMOTE=off|force|auto (the router). `--local=<why>` also
 /// records why (JUSTRUST_LOCAL_REASON), see `route::require_local_reason`.
@@ -1054,7 +1070,7 @@ pub fn main() -> anyhow::Result<()> {
         agent(sub, rest);
     }
 
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(remote_cli_args(argv)?);
     if !matches!(
         cli.command,
         Command::Login { .. }
@@ -1407,6 +1423,30 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
 #[cfg(test)]
 mod passthrough_tests {
     use super::*;
+
+    #[test]
+    fn remote_cargo_keeps_separators_and_inner_platform_arguments() {
+        for args in [
+            vec![],
+            vec!["--", "--host-platform=not-a-worker", "--no-run"],
+            vec!["-p", "crate", "--", "--", "--skip", "test"],
+            vec!["--help"],
+        ] {
+            let argv = ["justrust", "remote", "test"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(OsString::from)
+                .collect();
+            let cli = Cli::try_parse_from(remote_cli_args(argv).unwrap()).unwrap();
+            let Command::Remote {
+                cmd: RemoteCmd::Test(parsed),
+            } = cli.command
+            else {
+                panic!("expected remote test")
+            };
+            assert_eq!(parsed.args, args);
+        }
+    }
 
     #[test]
     fn local_flag_carries_reason() {

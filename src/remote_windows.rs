@@ -48,6 +48,9 @@ pub fn selected() -> Result<bool> {
 
 pub fn select(value: &str) -> Result<()> {
     platform_value(value)?;
+    // Before changing platform or backend, stop the daemon at the old
+    // platform's credential-scoped socket, not the one we are selecting.
+    crate::remote_daemon::stop();
     let dir = crate::remote::dir()?;
     let file = dir.join("hosted-platform.json");
     let tmp = dir.join("hosted-platform.json.tmp");

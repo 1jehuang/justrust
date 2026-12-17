@@ -47,6 +47,50 @@ fn stderr(output: &Output) -> String {
 }
 
 #[test]
+fn remote_subcommand_checks_explicit_mac_before_selecting_transport() {
+    let f = Fixture::new();
+    let remote = f.0.join("state/remote");
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::write(
+        remote.join("backend.json"),
+        r#"{"kind":"ssh","host":"unused.invalid","opts":[]}"#,
+    )
+    .unwrap();
+    for sub in ["check", "test", "clippy", "build"] {
+        let out = f
+            .command()
+            .args([
+                "remote",
+                sub,
+                "--host-platform=macos",
+                "--",
+                "--host-platform=windows",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("requires the hosted backend"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    let out = f
+        .command()
+        .args([
+            "remote",
+            "test",
+            "--host-platform=macos",
+            "--host-platform=linux",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("duplicate --host-platform"));
+    f.assert_no_local_build();
+}
+
+#[test]
 fn macos_requires_the_hosted_backend_before_cargo_or_ssh() {
     let f = Fixture::new();
     for sub in ["check", "test", "clippy", "build"] {

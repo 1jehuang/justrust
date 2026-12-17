@@ -416,7 +416,10 @@ pub fn use_command(kind: &str, args: &[String]) -> Result<()> {
         }
         other => bail!("unknown backend {other}: use hosted, aws, ssh, or off"),
     };
-    crate::remote_daemon::stop();
+    // Hosted selection already stopped the daemon before switching platforms.
+    if b != Backend::Hosted {
+        crate::remote_daemon::stop();
+    }
     save(&b)?;
     println!("remote builds use {}", b.label());
     Ok(())

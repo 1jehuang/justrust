@@ -1834,7 +1834,6 @@ fn client(stream: UnixStream, d: &Arc<Daemon>) -> Result<()> {
                 let res = run(
                     d, &mut r, &mut w, cwd, args, env, roots, start, run_id, pipeline,
                 );
-                d.set_info(|i| i.active = i.active.saturating_sub(1));
                 if let Err(e) = res {
                     let _ = write_frame(
                         &mut w,
@@ -1845,6 +1844,9 @@ fn client(stream: UnixStream, d: &Arc<Daemon>) -> Result<()> {
                         &[],
                     );
                 }
+                // Keep the final client active until its error has been sent:
+                // a failed Mac sync may already have started draining us.
+                d.set_info(|i| i.active = i.active.saturating_sub(1));
                 return Ok(());
             }
             _ => {}
@@ -3887,7 +3889,7 @@ fn source_receipt(st: &mut Sync, roots: &[PathBuf]) -> Result<String> {
 
 #[allow(clippy::too_many_arguments)]
 fn run(
-    d: &Daemon,
+    d: &Arc<Daemon>,
     r: &mut BufReader<UnixStream>,
     w: &mut BufWriter<UnixStream>,
     cwd: String,
@@ -4096,6 +4098,13 @@ fn run(
                 }
                 if st.link.as_ref().is_some_and(|l| !l.alive()) {
                     drop_link(d, &mut st);
+                } else if d.scope.macos().is_some() && st.link.is_some() {
+                    // The agent remembers rejected writes across ALL roots on
+                    // this connection, including ones sent before a failed
+                    // barrier. A later Mac admission may not repair them. Stop
+                    // accepting runs before releasing the lock. A new daemon
+                    // has a fresh agent and mirror, while old runs can finish.
+                    d.shutdown();
                 }
                 return Err(e);
             }
@@ -4842,6 +4851,39 @@ mod tests {
             "/linux"
         );
 
+        // Swapping platforms must retire this socket, not the new platform's.
+        let old = UnixListener::bind(&socket).unwrap();
+        old.set_nonblocking(true).unwrap();
+        let switch = std::thread::spawn(|| crate::remote_windows::select("linux"));
+        let start = Instant::now();
+        let mut connection = loop {
+            match old.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(3),
+                        "old daemon not stopped"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert!(matches!(
+            read_frame(&mut connection).unwrap(),
+            Some((Msg::Shutdown, _))
+        ));
+        assert_eq!(DaemonScope::current().unwrap().macos(), Some(id));
+        drop(connection);
+        switch.join().unwrap().unwrap();
+        drop(old);
+        std::fs::remove_file(&socket).unwrap();
+        assert_eq!(
+            DaemonScope::current().unwrap().socket().unwrap(),
+            linux.socket().unwrap()
+        );
+        crate::remote_windows::select("macos").unwrap();
+
         let expected = id.to_owned();
         std::thread::spawn(move || daemon(Some(&expected)).unwrap());
         let start = Instant::now();
@@ -4915,6 +4957,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn daemon_transport_policy_drain_preserves_active_route_without_resubmission() {
+        assert_drain_preserves_active_route(DaemonScope::Other("linux"));
+        assert_drain_preserves_active_route(DaemonScope::Macos("test-scope".into()));
+    }
+
+    #[cfg(unix)]
+    fn assert_drain_preserves_active_route(scope: DaemonScope) {
         let base = std::env::temp_dir().join(format!("jr-policy-drain-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         let sock = base.join("daemon.sock");
@@ -4950,8 +4998,8 @@ mod tests {
         let reader = std::thread::spawn(move || read_agent(&reader_link, stdout, None));
         let (tx, rx) = channel();
         link.routes.lock().unwrap().runs.insert(77, tx);
-        let d = Daemon {
-            scope: DaemonScope::Other("linux"),
+        let d = Arc::new(Daemon {
+            scope,
             status_hint: None,
             sync: SyncQueue::new(Sync {
                 install_retry: Default::default(),
@@ -4979,7 +5027,7 @@ mod tests {
             warm_admit: Mutex::default(),
             leases: Arc::default(),
             relink: None,
-        };
+        });
         // Simulate a sync already in progress. Retirement must not wait on it
         // or replace its link, kill its process, cancel, or resubmit its run.
         let held = d.sync.lock().unwrap();
