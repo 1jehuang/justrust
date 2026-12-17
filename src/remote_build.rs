@@ -5,9 +5,9 @@
 //!    dependency outside it (for Jcode Desktop, the sibling `~/jcode`), each
 //!    widened to its git repository root. Cached per lockfile.
 //! 2. Hand the run to the sync daemon (`remote_daemon`). It keeps those
-//!    roots mirrored at the *same absolute paths* on the machine, pushing
-//!    edits as they are saved, so by the time a build asks there is usually
-//!    nothing left to send.
+//!    roots mirrored at their absolute paths under a per-connection prefix
+//!    (possibly empty), pushing edits as they are saved. The run's `Flushed`
+//!    frame identifies the same mirror for the return trip.
 //! 3. The machine runs `justrust <sub> <args>` and its compact output
 //!    streams back. The run is recorded locally too (`justrust runs`,
 //!    `justrust show`), marked as remote, so routing can learn from it.
@@ -2610,9 +2610,7 @@ fn run_remote_inner(
                 if !note.is_empty() {
                     eprintln!("justrust remote: {note}");
                 }
-                if !prefix.is_empty() {
-                    remote_prefix = prefix;
-                }
+                remote_prefix = prefix;
                 mark("flushed");
                 crate::e2e::mark("flushed");
                 sync_timing = timing;
@@ -2691,6 +2689,10 @@ fn run_remote_inner(
                         );
                     }
                 }
+                // Flushed identifies the mirror used by this run. A parallel
+                // daemon can be building the same workspace under a different
+                // prefix, including no prefix at all. Never use its state.
+                let artifact_cwd = || format!("{remote_prefix}{}", cwd.display());
                 if compile_only {
                     compile_stdout.finish(&mut so, &mut se, json_output)?;
                     // A prebuild only warms the machine's target dir: the
@@ -2701,7 +2703,10 @@ fn run_remote_inner(
                         diagnostic.stage = "remote_artifacts";
                         diagnostic.transport_phase = "artifact_download";
                         let (line, artifacts) = crate::remote_artifacts::fetch_tests(
-                            &full, started_at, run_id,
+                            &full,
+                            started_at,
+                            run_id,
+                            &artifact_cwd(),
                         )
                         .context(
                             "compiled tests remotely, but returning selected executables failed",
@@ -2741,10 +2746,7 @@ fn run_remote_inner(
                 {
                     diagnostic.stage = "remote_artifacts";
                     diagnostic.transport_phase = "artifact_download";
-                    // Flushed identifies this run's mirror. Another daemon
-                    // can replace the global active prefix during compilation.
-                    let remote_cwd = format!("{remote_prefix}{}", cwd.display());
-                    crate::remote_artifacts::fetch_macos_link(&full, run_id, remote_cwd, scope)
+                    crate::remote_artifacts::fetch_macos_link(&full, run_id, artifact_cwd(), scope)
                         .context(
                             "compiled remotely, but returning the macOS link package failed",
                         )?;
@@ -2753,7 +2755,7 @@ fn run_remote_inner(
                     diagnostic.stage = "remote_artifacts";
                     diagnostic.transport_phase = "artifact_download";
                     crate::remote_macos::verify_scope(macos_scope)?;
-                    match crate::remote_artifacts::fetch(&full, started_at) {
+                    match crate::remote_artifacts::fetch(&full, started_at, &artifact_cwd()) {
                         Ok(line) => eprintln!("justrust remote: {line}"),
                         Err(e) => {
                             return Ok(Err(Infra(format!(

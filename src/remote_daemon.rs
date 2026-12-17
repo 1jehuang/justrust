@@ -141,7 +141,7 @@ impl DaemonScope {
         }
     }
 
-    /// The old status, log and artifact paths are shared on non-Mac backends.
+    /// The old status and log paths are shared on non-Mac backends.
     fn state(&self, name: &str) -> Result<PathBuf> {
         if self.macos().is_some() {
             self.file(name)
@@ -2282,27 +2282,6 @@ fn drop_link(d: &Daemon, st: &mut Sync) {
     d.set_info(|i| i.connected = false);
 }
 
-/// Active mirror prefix on the connected remote machine (empty when paths
-/// are mirrored at `/` without rebasing).
-pub fn active_prefix() -> String {
-    DaemonScope::current()
-        .and_then(|scope| scope.state("active-prefix"))
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
-}
-
-fn save_active_prefix(scope: &DaemonScope, prefix: &str) {
-    if let Ok(p) = scope.state("active-prefix") {
-        if prefix.is_empty() {
-            let _ = std::fs::remove_file(p);
-        } else {
-            let _ = std::fs::write(p, prefix);
-        }
-    }
-}
-
 /// Each daemon owns its hosted source tree for its lifetime, including reconnects.
 /// Checkpoints cannot exclude another writer after a build has started.
 fn hosted_mirror_script(namespace: &str) -> String {
@@ -2697,7 +2676,6 @@ fn open_link(d: &Daemon, backend: &Backend, install_retry: &mut InstallRetry) ->
 /// Make an opened agent the daemon's link. Under the mirror lock.
 fn publish_link(d: &Daemon, st: &mut Sync, opened: Opened) -> Arc<Link> {
     let Opened { link, dest, parts } = opened;
-    save_active_prefix(&d.scope, &link.mirror.prefix);
     st.link_parts = Some(parts);
     log(&format!(
         "connected to {dest} in {:.2}s: ready {:.2}s, install {:.2}s, session {:.2}s",
@@ -4793,7 +4771,11 @@ mod tests {
         assert!(!linux.isolated_mirror());
         assert!(hosted_leases_enabled(&linux));
         assert!(crate::remote_session::enabled());
-        save_active_prefix(&linux, "/linux");
+        let status_hint = || {
+            let path = DaemonScope::current().ok()?.state("daemon-status").ok()?;
+            std::fs::read_to_string(path).ok()
+        };
+        std::fs::write(linux.state("daemon-status").unwrap(), "linux").unwrap();
         crate::remote_windows::select("macos").unwrap();
         let first = DaemonScope::current().unwrap();
         let id = first.macos().unwrap();
@@ -4805,12 +4787,12 @@ mod tests {
             first.file("daemon.lock").unwrap(),
             private.join("daemon.lock")
         );
-        for name in ["daemon.log", "daemon-status", "active-prefix"] {
+        for name in ["daemon.log", "daemon-status"] {
             assert_eq!(first.state(name).unwrap(), private.join(name));
         }
-        assert!(active_prefix().is_empty());
-        save_active_prefix(&first, "/mac-one");
-        assert_eq!(active_prefix(), "/mac-one");
+        assert!(status_hint().is_none());
+        std::fs::write(first.state("daemon-status").unwrap(), "mac-one").unwrap();
+        assert_eq!(status_hint().as_deref(), Some("mac-one"));
         let target = remote_backend::Target {
             dest: "jrbuild@macos-test.invalid".into(),
             opts: vec![
@@ -4834,21 +4816,21 @@ mod tests {
         assert!(second.check_target(&target).is_err());
         assert!(first.verify().is_err());
         assert!(connect_for_run(Some(id)).is_err());
-        assert!(active_prefix().is_empty());
+        assert!(status_hint().is_none());
         login("key-two", "other");
         assert!(second.verify().is_err());
         assert_ne!(second.macos(), DaemonScope::current().unwrap().macos());
         std::fs::remove_file(&config).unwrap();
         assert!(DaemonScope::current().is_err());
-        assert!(active_prefix().is_empty());
+        assert!(status_hint().is_none());
         login("key-one", "first");
         remote_backend::save(&Backend::Aws).unwrap();
         assert!(first.verify().is_err());
         remote_backend::save(&Backend::Hosted).unwrap();
-        assert_eq!(active_prefix(), "/mac-one");
+        assert_eq!(status_hint().as_deref(), Some("mac-one"));
         assert_eq!(
-            std::fs::read_to_string(dir.join("active-prefix")).unwrap(),
-            "/linux"
+            std::fs::read_to_string(dir.join("daemon-status")).unwrap(),
+            "linux"
         );
 
         // Swapping platforms must retire this socket, not the new platform's.

@@ -1,6 +1,88 @@
 //! Transfer regression tests, separate from platform/format validation fixtures.
 use super::*;
 
+#[test]
+fn artifact_requests_keep_the_run_mirror_across_daemons_and_retries() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Isolate both the old shared state and the transport. The fake SSH
+    // records the actual JSON and simulates a second daemon connecting
+    // between the delta and full transfer. Never contact a real host.
+    const CHILD: &str = "JUSTRUST_TEST_MIRROR_RECEIPT";
+    if std::env::var_os(CHILD).is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let script = |name: &str, body: &str| {
+            let file = root.join(name);
+            fs::write(&file, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        script("cargo", r#"echo '{"target_directory":"target"}'"#);
+        script(
+            "ssh",
+            r#"
+if [ ! -f first ]; then
+    /bin/cat > first
+    echo /other > remote/active-prefix
+    echo '{"t":"File","name":"app","id":"a","mode":493,"size":1,"len":1,"patch":false,"base":"missing"}'
+elif [ ! -f retry ]; then
+    /bin/cat > retry
+    echo '{"t":"End"}'
+else
+    /bin/cat > tests
+    echo '{"t":"Hello","arch":"x86_64","dir":"/remote/target"}'
+    echo '{"t":"Selected","artifacts":[]}'
+    echo '{"t":"End"}'
+fi"#,
+        );
+        fs::create_dir(root.join("remote")).unwrap();
+        fs::write(
+            root.join("remote/backend.json"),
+            r#"{"kind":"ssh","host":"fixture.invalid"}"#,
+        )
+        .unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "remote_artifacts::transfer_tests::artifact_requests_keep_the_run_mirror_across_daemons_and_retries", "--nocapture"])
+            .current_dir(root)
+            .env(CHILD, "1")
+            .env("JUSTRUST_HOME", root)
+            .env("JUSTRUST_REAL_CARGO", root.join("cargo"))
+            .env("JUSTRUST_TOOLCHAIN", "system")
+            .env("JUSTRUST_HOST_PLATFORM", "linux")
+            .env("PATH", root)
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let read =
+            |name| serde_json::from_slice::<Request>(&fs::read(root.join(name)).unwrap()).unwrap();
+        let (first, retry, tests) = (read("first"), read("retry"), read("tests"));
+        let cwd = root.canonicalize().unwrap();
+        assert_eq!(first.cwd, format!("/isolated{}", cwd.display()));
+        assert_eq!(retry.cwd, first.cwd);
+        assert!(first.anchors && !retry.anchors && retry.have.is_empty());
+        assert_eq!(tests.cwd, cwd.to_str().unwrap());
+        assert_eq!(tests.test_run.as_deref(), Some("run-2"));
+        assert!(tests.anchors);
+        return;
+    }
+
+    let cwd = std::env::current_dir().unwrap().display().to_string();
+    let target = "--target=x86_64-apple-darwin";
+    fetch(
+        &["build", target].map(String::from),
+        0.0,
+        &format!("/isolated{cwd}"),
+    )
+    .unwrap();
+    fetch_tests(
+        &["test", target, "--no-run"].map(String::from),
+        0.0,
+        "run-2",
+        &cwd,
+    )
+    .unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 #[ignore = "measures a real executable through a local stream, run alone with --nocapture"]

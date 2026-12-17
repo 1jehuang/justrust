@@ -15,6 +15,8 @@ All notable changes. Versions follow [semver](https://semver.org); while in
   Building against Apple headers,
   running the output, signing and notarization remain separate steps.
   See [Build macOS binaries on hosted Linux](docs/macos-linux.md).
+- Remote builds and `test --no-run` now fetch artifacts from the mirror used
+  by that build, even when a second daemon connects during compilation.
 - Hosted failure telemetry now correlates failures with their run ID, including
   speculative `-pre` runs, and reports a fixed transport cause and last reached
   phase instead of only `remote_transport`. Typed I/O and malformed-frame causes

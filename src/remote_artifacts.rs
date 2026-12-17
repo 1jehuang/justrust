@@ -1557,28 +1557,23 @@ fn apply_frame(
 
 /// Client side: bring back what the remote `build` (args, subcommand
 /// first) produced. Returns a one-line summary.
-pub fn fetch(args: &[String], start: f64) -> Result<String> {
-    retry_full(|| fetch_inner(args, start, None)).map(|(line, _)| line)
+pub fn fetch(args: &[String], start: f64, remote_cwd: &str) -> Result<String> {
+    retry_full(|full| fetch_inner(args, start, None, remote_cwd, full)).map(|(line, _)| line)
 }
 
 /// A delta only decodes against the exact base the machine remembers. When
 /// the local copy changed under it (another build, a concurrent fetch), the
 /// decode fails: ask once more, advertising nothing, so the machine sends
 /// full copies instead of the whole build failing.
-fn retry_full<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
-    match f() {
+fn retry_full<T>(mut f: impl FnMut(bool) -> Result<T>) -> Result<T> {
+    match f(false) {
         Err(e) if is_delta_failure(&e) => {
             eprintln!("justrust remote: delta did not apply ({e:#}); fetching full copies");
-            FORCE_FULL.store(true, std::sync::atomic::Ordering::Relaxed);
-            let r = f();
-            FORCE_FULL.store(false, std::sync::atomic::Ordering::Relaxed);
-            r
+            f(true)
         }
         r => r,
     }
 }
-
-static FORCE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn is_delta_failure(e: &anyhow::Error) -> bool {
     if e.is::<stream::TransferFailure>() {
@@ -1594,8 +1589,9 @@ pub(crate) fn fetch_tests(
     args: &[String],
     start: f64,
     run_id: &str,
+    remote_cwd: &str,
 ) -> Result<(String, Vec<serde_json::Value>)> {
-    retry_full(|| fetch_inner(args, start, Some(run_id)))
+    retry_full(|full| fetch_inner(args, start, Some(run_id), remote_cwd, full))
 }
 
 /// Selected tests may have no File frame only when we advertised this copy.
@@ -1709,6 +1705,8 @@ fn fetch_inner(
     args: &[String],
     start: f64,
     test_run: Option<&str>,
+    remote_cwd: &str,
+    force_full: bool,
 ) -> Result<(String, Vec<serde_json::Value>)> {
     let t0 = Instant::now();
     let cwd = std::env::current_dir()?;
@@ -1731,13 +1729,14 @@ fn fetch_inner(
     let mut records = load_records();
     // A newer locally built file is not evidence that it is this hosted
     // release. Only reuse files with known remote provenance for musl.
-    let have = if test_run.is_some() {
+    let have = if force_full {
+        Vec::new()
+    } else if test_run.is_some() {
         recorded_have_list(&dir, &records)
     } else {
         have_list(&dir, &records)
     }
     .into_iter()
-    .filter(|_| !FORCE_FULL.load(std::sync::atomic::Ordering::Relaxed))
     .filter(|h| (matches!(validation, Validation::NativeBuild) && !foreign) || h.id.is_some())
     .filter(|h| {
         // Only the manifest tells us which cached tests are being reused.
@@ -1753,23 +1752,17 @@ fn fetch_inner(
     let backend = crate::remote_backend::load().context("no remote machine configured")?;
     let is_ssh_backend = matches!(backend, crate::remote_backend::Backend::Ssh { .. });
     let t = backend.ensure_ready()?;
-    let active_prefix = crate::remote_daemon::active_prefix();
-    let remote_cwd = if active_prefix.is_empty() {
-        cwd.display().to_string()
-    } else {
-        format!("{active_prefix}{}", cwd.display())
-    };
     let req = Request {
-        cwd: remote_cwd,
+        cwd: remote_cwd.to_owned(),
         args: artifact_args(args),
         start,
         have,
         test_run: test_run.map(str::to_owned),
-        prediction_v1: !FORCE_FULL.load(std::sync::atomic::Ordering::Relaxed)
+        prediction_v1: !force_full
             && crate::procfs::meminfo().is_some_and(|mem| mem.available_mb >= 1024),
-        prediction_v2: !FORCE_FULL.load(std::sync::atomic::Ordering::Relaxed),
+        prediction_v2: !force_full,
         stream_full_v1: test_run.is_none(),
-        anchors: !FORCE_FULL.load(std::sync::atomic::Ordering::Relaxed),
+        anchors: !force_full,
     };
     let mut child = start_request(&t, "", &req)?;
     let mut files = 0;
@@ -2652,8 +2645,8 @@ mod tests {
     #[test]
     fn delta_failure_retries_once_with_full_copies() {
         let mut calls = Vec::new();
-        let r: Result<u32> = retry_full(|| {
-            calls.push(FORCE_FULL.load(std::sync::atomic::Ordering::Relaxed));
+        let r: Result<u32> = retry_full(|full| {
+            calls.push(full);
             if calls.len() == 1 {
                 bail!("could not decode jcode (delta)")
             }
@@ -2661,10 +2654,10 @@ mod tests {
         });
         assert_eq!(r.unwrap(), 7);
         assert_eq!(calls, vec![false, true]);
-        assert!(!FORCE_FULL.load(std::sync::atomic::Ordering::Relaxed));
         // Other failures are not retried.
         let mut n = 0;
-        let r: Result<()> = retry_full(|| {
+        let r: Result<()> = retry_full(|full| {
+            assert!(!full);
             n += 1;
             bail!("could not decode jcode")
         });
