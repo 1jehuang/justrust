@@ -510,10 +510,10 @@ fn apply_cross_tools(
         && let Some(target) = target
             .to_str()
             .filter(|t| crate::darwin_tools::supported(t))
-        && matches!(
+        && (matches!(
             subcommand(args).as_deref(),
             Some("build" | "check" | "clippy" | "test")
-        )
+        ) || crate::macos_link::capturing(args))
         && let Some(tc) = pinned
         && std::env::var_os(crate::route::ON_AGENT).is_some()
     {
@@ -643,13 +643,15 @@ fn compatible_toolchain(
     // Custom JSON targets may use build-std. Leave their policy to Cargo.
     // Zig release builds use the selected compiler's own official target
     // libraries, never the host's default rustup toolchain or borrowed std.
-    if matches!(
+    if (matches!(
         subcommand(args).as_deref(),
         Some("zigbuild" | "build" | "test" | "check" | "clippy")
-    ) && !matches!(
-        std::env::var("JUSTRUST_TOOLCHAIN_AUTO_INSTALL").as_deref(),
-        Ok("0" | "off" | "false")
-    ) {
+    ) || crate::macos_link::capturing(args))
+        && !matches!(
+            std::env::var("JUSTRUST_TOOLCHAIN_AUTO_INSTALL").as_deref(),
+            Ok("0" | "off" | "false")
+        )
+    {
         for target in &targets {
             if let Some(target_name) = target.to_str()
                 && ((target_name == crate::remote_artifacts::WASM

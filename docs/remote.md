@@ -12,6 +12,10 @@ machine you can reach over ssh, Linux or macOS (Apple Silicon or Intel),
 with no account: `justrust remote use ssh <[user@]host> [ssh options]`.
 See [Your own machine over ssh](#your-own-machine-over-ssh).
 
+For macOS targets you can also [compile on hosted Linux](macos-linux.md).
+Portable binaries link there. For SDK framework imports, transfer just the
+compiled inputs to a Mac you manage for the final link.
+
 ```text
 justrust login                      sign in: selects hosted builds
 justrust remote up                  start the machine (hosted, or create the AWS one)

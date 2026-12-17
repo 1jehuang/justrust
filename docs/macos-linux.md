@@ -1,0 +1,85 @@
+# Build macOS binaries on hosted Linux
+
+Use `justrust build` for a finished Mach-O binary if your program only needs
+`libSystem`. If it needs Apple frameworks **only at the final link**, use
+`justrust macos-link` to compile on hosted Linux and link on a Mac you manage.
+If build scripts need Xcode or Apple SDK headers, build natively on a Mac instead.
+
+At the workspace root, replace `myapp` with your Cargo binary name. Choose
+`aarch64-apple-darwin` for Apple Silicon or `x86_64-apple-darwin` for Intel.
+The worker platform and the output target are separate:
+
+```sh
+justrust login                         # if not already signed in
+justrust remote use hosted --platform linux
+target=aarch64-apple-darwin
+```
+
+Both routes sync source and run build scripts on hosted Linux. Keep signing
+keys and SDKs out of the workspace. If set, `JUSTRUST_HOST_PLATFORM` must be
+`linux`.
+
+## Compile and link on Linux
+
+```sh
+justrust check --remote --target "$target"
+justrust clippy --remote --target "$target"
+justrust build --remote --target "$target" --release --bin myapp
+file "target/$target/release/myapp"
+justrust test --remote --target "$target" --no-run
+```
+
+The worker uses Rust's Mach-O linker and Zig's `libSystem` stub, not a full
+Apple SDK. Omit `--release` for a debug build. `test --no-run` returns the
+selected test executables and prints their paths. It does **not** run them.
+Run and test on a compatible Mac.
+
+Pass exactly one `--target`. Use the default target directory: omit `--config`
+and `--target-dir`, and leave `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR`
+unset.
+
+## Compile on Linux, link on your Mac
+
+Request this explicitly. A normal `build` never substitutes an unlinked package
+for an executable. `prepare` takes one `--bin` and uses a release-based profile:
+
+```sh
+justrust macos-link prepare --target "$target" --bin myapp
+```
+
+`prepare` prints the path to `macos.jrlink`. Transfer that file to your Mac or
+macOS CI runner over an authenticated channel. It contains objects, archives
+and link instructions, not an executable. The limit is 512 MiB and 4,096
+inputs. The package supports SDK framework names and selected system libraries,
+not arbitrary linker flags or search paths.
+
+**Only link packages from builds you trust.** The checksum detects corruption
+but does not authenticate the producer. The linker is not a sandbox.
+
+On the Mac, install justrust and Xcode Command Line Tools. Review the run ID,
+target, minimum macOS version and imports before finishing:
+
+```sh
+justrust macos-link inspect macos.jrlink
+justrust macos-link finish macos.jrlink --out ./myapp
+```
+
+`finish` uses the Mac's SDK and linker without rebuilding Rust or running the
+result. It requires a new output path and respects `justrust local off`.
+
+## Sign separately for distribution
+
+Treat both outputs as unsigned for distribution. An ad hoc linker signature
+is not a Developer ID signature. On your Mac with Python 3, set `DEVELOPER_ID`
+to your full Developer ID Application identity and `APPROVED_SHA256` to the
+trusted digest of the **executable**, not the link package. For example, preview
+signing an Apple Silicon binary copied or linked as `./myapp`:
+
+```sh
+justrust sign-release --target aarch64-apple-darwin --input ./myapp \
+  --output ./myapp-signed --sha256 "$APPROVED_SHA256" \
+  --identity "$DEVELOPER_ID" --identifier com.example.myapp
+```
+
+Use your own identifier. Add `--execute` to sign and verify a new copy using
+the Mac's keychain. Notarization is a separate step.

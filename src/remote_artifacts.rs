@@ -30,10 +30,13 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+#[path = "remote_artifacts_macos_link.rs"]
+mod macos_link;
 #[path = "remote_artifact_prediction.rs"]
 mod prediction;
 #[path = "remote_artifact_stream.rs"]
 mod stream;
+pub(crate) use macos_link::fetch_macos_link;
 
 /// Hidden subcommand the machine runs (`justrust __artifacts`).
 pub const ARG: &str = "__artifacts";
@@ -553,6 +556,9 @@ pub fn serve_main() -> ! {
 fn serve(mut inp: impl Read, out: impl Write) -> Result<()> {
     let mut s = String::new();
     inp.read_to_string(&mut s)?;
+    if let Some(request) = s.strip_prefix(macos_link::PREFIX) {
+        return macos_link::serve(request, out);
+    }
     let req: Request = serde_json::from_str(&s).context("bad request")?;
     let (dir, selected) = if req.test_run.is_some() {
         let (dir, artifacts) = selected_run(&req)?;
@@ -1679,6 +1685,26 @@ fn artifact_command_response<T>(
     Ok((response, status, diagnostics))
 }
 
+fn start_request(
+    t: &crate::remote_backend::Target,
+    prefix: &str,
+    request: &impl Serialize,
+) -> Result<std::process::Child> {
+    let command = artifact_command(std::env::var("JUSTRUST_TOOLCHAIN").ok().as_deref());
+    let mut child = t
+        .command()
+        .arg(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting artifact transport")?;
+    let mut si = child.stdin.take().context("stdin")?;
+    si.write_all(prefix.as_bytes())?;
+    serde_json::to_writer(&mut si, request)?;
+    Ok(child)
+}
+
 fn fetch_inner(
     args: &[String],
     start: f64,
@@ -1745,19 +1771,7 @@ fn fetch_inner(
         stream_full_v1: test_run.is_none(),
         anchors: !FORCE_FULL.load(std::sync::atomic::Ordering::Relaxed),
     };
-    let command = artifact_command(std::env::var("JUSTRUST_TOOLCHAIN").ok().as_deref());
-    let mut child = t
-        .command()
-        .arg(command)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("ssh")?;
-    {
-        let mut si = child.stdin.take().context("stdin")?;
-        serde_json::to_writer(&mut si, &req)?;
-    }
+    let mut child = start_request(&t, "", &req)?;
     let mut files = 0;
     let mut patched = 0;
     let mut bytes = 0u64;

@@ -2711,6 +2711,13 @@ fn run_remote_inner(
                 }
                 // A build is only done once its outputs are here. Counted in
                 // the client wall the router compares against local.
+                if code == 0 && sub == crate::macos_link::ARG {
+                    diagnostic.stage = "remote_artifacts";
+                    diagnostic.transport_phase = "artifact_download";
+                    crate::remote_artifacts::fetch_macos_link(&full, run_id).context(
+                        "compiled remotely, but returning the macOS link package failed",
+                    )?;
+                }
                 if code == 0 && matches!(sub, "build" | "zigbuild") {
                     diagnostic.stage = "remote_artifacts";
                     diagnostic.transport_phase = "artifact_download";

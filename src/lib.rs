@@ -43,6 +43,7 @@ mod linker;
 mod live;
 mod localcache;
 mod log_journal;
+mod macos_link;
 mod mcp;
 // The governor exists on build hosts, which are Linux. Elsewhere the shim
 // gets a stub that never waits, so none of it is dead code there.
@@ -204,6 +205,11 @@ enum Command {
     TestBundle {
         #[command(subcommand)]
         cmd: test_bundle::BundleCmd,
+    },
+    /// Compile a macOS binary on Linux and finish just the Apple SDK link on a trusted Mac.
+    MacosLink {
+        #[command(subcommand)]
+        cmd: macos_link::Command,
     },
     /// `cargo check` with compact agent output and a timing profile.
     #[command(disable_help_flag = true)]
@@ -965,6 +971,12 @@ pub fn main() -> anyhow::Result<()> {
     e2e::init();
     let argv0 = std::env::args_os().next().unwrap_or_default();
     let name = sys::program_name(&argv0);
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("-flavor"))
+        && std::env::var_os(macos_link::CAPTURE).is_some()
+    {
+        return macos_link::capture();
+    }
     // `justrust __build-script <real> ...`: the build-script run wrapper.
     let mut rest = std::env::args_os().skip(1);
     if rest.next().as_deref() == Some(std::ffi::OsStr::new("__build-script"))
@@ -1017,6 +1029,8 @@ pub fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         Some(remote_session::ARG) => remote_session::main(),
         Some(remote_artifacts::ARG) => remote_artifacts::serve_main(),
+        #[cfg(target_os = "linux")]
+        Some(macos_link::ARG) => return macos_link::compile(),
         Some(localcache::FINISH_ARG) => localcache::finish_main(
             std::env::args_os()
                 .nth(2)
@@ -1121,6 +1135,7 @@ fn command_name(c: &Command) -> Option<&'static str> {
         Command::SignRelease { .. } => "sign-release",
         Command::Setup { .. } => "setup",
         Command::TestBundle { .. } => "test-bundle",
+        Command::MacosLink { .. } => "macos-link",
         Command::Log { .. } => "log",
         Command::Interactive { .. } => "interactive",
         Command::Runs { .. } => "runs",
@@ -1174,6 +1189,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             command: InteractiveCommand::Dashboard,
         } => dashboard::run()?,
         Command::TestBundle { cmd } => test_bundle::main(cmd),
+        Command::MacosLink { cmd } => macos_link::run(cmd)?,
         Command::Check(p) => agent("check", p.args),
         Command::Test(p) => agent("test", p.args),
         Command::Build(p) => agent("build", p.args),
