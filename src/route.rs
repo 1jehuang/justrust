@@ -1055,6 +1055,11 @@ pub fn maybe_remote(full: &[OsString]) {
             std::process::exit(o.code)
         }
         Ok(Err(Infra(msg))) => {
+            // No build ran. Even in strict mode a declined prediction is
+            // not a verdict: let the foreground request try for itself.
+            if crate::buildd::is_guess() {
+                std::process::exit(crate::buildd::GUESS_DROPPED);
+            }
             let strict = remote_required();
             if strict
                 || reason == ON_BATTERY
@@ -1064,11 +1069,6 @@ pub fn maybe_remote(full: &[OsString]) {
                     backend == Backend::Hosted && crate::remote_hosted::signed_in(),
                 )
             {
-                // A prebuild is a guess nobody waits for: the agent's own
-                // request reports the failure.
-                if !strict && crate::buildd::is_guess() {
-                    std::process::exit(crate::buildd::GUESS_DROPPED);
-                }
                 let infra = Infra(msg.clone());
                 // No local build follows, so the message must not say one does.
                 let msg = crate::nolocal::without_local_promise(&msg);
@@ -1091,11 +1091,6 @@ pub fn maybe_remote(full: &[OsString]) {
                     crate::nolocal::triage(fault, crate::nolocal::disabled())
                 );
                 std::process::exit(1);
-            }
-            // The agent's own request decides about a local fallback.
-            if crate::buildd::is_guess() {
-                // Silent: the daemon must not replay this as a build result.
-                std::process::exit(crate::buildd::GUESS_DROPPED);
             }
             if let Some(f) = fail_file().filter(|_| !Infra(msg.clone()).is_client_side()) {
                 let _ = std::fs::write(f, format!("{now} {msg}\n"));

@@ -1025,6 +1025,9 @@ fn admit_run_labeled_for(
                 }
             }
             Ok(Err(err)) => return Err(err),
+            // Don't charge a speculative run via curl when it can't use
+            // the daemon that would carry it.
+            Err(err) if crate::buildd::is_guess() => return Err(err.to_string()),
             Err(_) => request(c, "POST", "build/runs", Some(&body)).map_err(|e| e.to_string())?,
         }
     } else {

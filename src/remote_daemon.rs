@@ -510,6 +510,22 @@ pub fn connect() -> Result<UnixStream> {
     connect_for_run(None)
 }
 
+/// An inherited prebuild can carry an old transport policy. It must not
+/// retire a foreground connection, even if the daemon is too busy to pong.
+/// This applies equally to admission, speculative sync and the run itself.
+fn reuse_daemon(s: UnixStream, me: &str, guess: bool) -> Result<Option<UnixStream>> {
+    match ping(&s) {
+        Ok(p) if p.build == me => Ok(Some(s)),
+        _ if guess => bail!("prebuild declined to replace the sync daemon"),
+        _ => {
+            // No Run has been sent on this connection. Only a foreground
+            // client can retire an incompatible daemon and start its own.
+            shutdown_and_wait(&s);
+            Ok(None)
+        }
+    }
+}
+
 /// Only a foreground run with a matching admission may open a Mac daemon.
 /// In particular, `None` must not start a Mac daemon for warmup or pre-sync.
 pub(crate) fn connect_for_run(macos_scope: Option<&str>) -> Result<UnixStream> {
@@ -519,17 +535,11 @@ pub(crate) fn connect_for_run(macos_scope: Option<&str>) -> Result<UnixStream> {
     }
     let sock = scope.socket()?;
     let me = scope.identity();
-    if let Ok(s) = UnixStream::connect(&sock) {
-        match ping(&s) {
-            // Retire incompatible daemons, but retain their active sessions.
-            // No Run has been sent on this connection, so replacement cannot
-            // replay a build or make its execution status ambiguous.
-            Ok(p) if p.build == me => {
-                scope.verify()?;
-                return Ok(s);
-            }
-            _ => shutdown_and_wait(&s),
-        }
+    if let Ok(s) = UnixStream::connect(&sock)
+        && let Some(s) = reuse_daemon(s, &me, crate::buildd::is_guess())?
+    {
+        scope.verify()?;
+        return Ok(s);
     }
     // Shutdown's socket read can time out while the old daemon is still
     // saving manifests. Starting now would make the replacement lose the
@@ -716,6 +726,7 @@ fn spawn(scope: &DaemonScope) -> Result<()> {
         // build that happened to start it must not stick. Builds still opt
         // out on their own (their shims check `JUSTRUST_PEER_CACHE`).
         .env_remove("JUSTRUST_PEER_CACHE")
+        .env_remove(crate::buildd::GUESS_ENV)
         .env_remove("JUSTRUST_DEPCACHE")
         .env_remove("JUSTRUST_DEPCACHE_DIR")
         .env_remove("JUSTRUST_DEPCACHE_EXPLAIN")
@@ -4536,6 +4547,51 @@ mod tests {
             start.elapsed()
         );
     }
+    #[cfg(unix)]
+    #[test]
+    fn only_foreground_connections_may_retire_a_mismatched_daemon() {
+        for guess in [true, false] {
+            for policy in [Some("same"), Some("other"), None] {
+                let (client, mut server) = UnixStream::pair().unwrap();
+                server
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let peer = std::thread::spawn(move || {
+                    assert!(matches!(
+                        read_frame(&mut server).unwrap(),
+                        Some((Msg::Ping, _))
+                    ));
+                    let reply = match policy {
+                        Some(build) => Msg::Pong {
+                            roots: vec![],
+                            machine: String::new(),
+                            pushed: 0,
+                            connected: true,
+                            build: build.into(),
+                            active: 1,
+                            skipped: 0,
+                        },
+                        None => Msg::Ping, // invalid reply: never evict on a guess
+                    };
+                    write_frame(&mut server, &reply, &[]).unwrap();
+                    read_frame(&mut server).unwrap().map(|(msg, _)| msg)
+                });
+                let reused = reuse_daemon(client, "same", guess);
+                if policy == Some("same") {
+                    let mut live = reused.unwrap().unwrap();
+                    write_frame(&mut live, &Msg::Warm, &[]).unwrap();
+                    assert!(matches!(peer.join().unwrap(), Some(Msg::Warm)));
+                } else if guess {
+                    assert!(reused.is_err());
+                    assert!(peer.join().unwrap().is_none());
+                } else {
+                    assert!(reused.unwrap().is_none());
+                    assert!(matches!(peer.join().unwrap(), Some(Msg::Shutdown)));
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn daemon_startup_waits_for_shutdown_lock_after_socket_closes() {
