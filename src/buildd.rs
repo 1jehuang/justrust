@@ -1235,7 +1235,7 @@ struct Build {
     /// The daemon terminated it ([`stop`]): its exit is not a result.
     stopped: std::sync::atomic::AtomicBool,
     /// A prebuild's [`prebuild_claim`], held until it exits.
-    claim: Mutex<Option<std::fs::File>>,
+    claim: Mutex<Option<PrebuildClaim>>,
     log: Mutex<Log>,
     cv: Condvar,
 }
@@ -1910,6 +1910,17 @@ fn peer_closed(s: &UnixStream) -> bool {
 #[derive(Debug, PartialEq)]
 struct Busy;
 
+struct PrebuildClaim(std::fs::File);
+
+impl Drop for PrebuildClaim {
+    fn drop(&mut self) {
+        // A concurrent spawn can hold another reference to this open file
+        // between fork and exec. Don't wait for the last copy to close
+        // before another daemon can claim the next edit.
+        let _ = self.0.unlock();
+    }
+}
+
 /// The right to prebuild `req`'s command in its directory for its session
 /// (sessions build in separate slots). A daemon runs per client build, so
 /// several see the same edit, and requests that differ only in environment
@@ -1917,7 +1928,7 @@ struct Busy;
 /// but one waited for the build directory (252 of 270 doubled prebuilds on
 /// the hosted machine came from two daemons). The lock dies with its holder.
 /// Fails open: no claim file, no coordination.
-fn prebuild_claim(dir: &Path, req: &Request) -> Result<Option<std::fs::File>, Busy> {
+fn prebuild_claim(dir: &Path, req: &Request) -> Result<Option<PrebuildClaim>, Busy> {
     let mut h = crate::depcache::H128::new();
     h.field(req.cwd.as_bytes());
     for a in &req.argv {
@@ -1937,7 +1948,7 @@ fn prebuild_claim(dir: &Path, req: &Request) -> Result<Option<std::fs::File>, Bu
         return Ok(None);
     };
     match f.try_lock() {
-        Ok(()) => Ok(Some(f)),
+        Ok(()) => Ok(Some(PrebuildClaim(f))),
         Err(std::fs::TryLockError::WouldBlock) => Err(Busy),
         Err(std::fs::TryLockError::Error(_)) => Ok(None),
     }
@@ -2986,9 +2997,18 @@ mod tests {
         // Another command, or another session's slot, is not held back.
         assert!(prebuild_claim(&dir, &req(&["test"], "s", "1")).is_ok());
         assert!(prebuild_claim(&dir, &req(&["check"], "t", "1")).is_ok());
-        // The holder exited (or died: the lock goes with the file).
+        // Model another thread forking while the claim was held. A copy
+        // of the descriptor must not keep a finished prediction alive.
+        #[cfg(unix)]
+        let inherited = held.as_ref().unwrap().0.try_clone().unwrap();
         drop(held);
-        assert!(prebuild_claim(&dir, &req(&["check"], "s", "2")).is_ok());
+        assert!(
+            prebuild_claim(&dir, &req(&["check"], "s", "2"))
+                .unwrap()
+                .is_some()
+        );
+        #[cfg(unix)]
+        drop(inherited);
         // Nowhere to keep claims: prebuild anyway.
         let file = dir.join("not-a-directory");
         std::fs::write(&file, b"").unwrap();
