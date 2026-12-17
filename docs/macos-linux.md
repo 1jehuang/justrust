@@ -30,8 +30,10 @@ justrust test --remote --target "$target" --no-run
 ```
 
 The worker uses Rust's Mach-O linker and Zig's `libSystem` stub, not a full
-Apple SDK. Omit `--release` for a debug build. `test --no-run` returns the
-selected test executables and prints their paths. It does **not** run them.
+Apple SDK. The default hosted toolchain selection installs matching Rust
+target libraries. An explicit `JUSTRUST_TOOLCHAIN=system` opts out of
+managed cross tools. Omit `--release` for a debug build. `test --no-run` returns
+the selected test executables and prints their paths. It does **not** run them.
 Run and test on a compatible Mac.
 
 Pass exactly one `--target`. Use the default target directory: omit `--config`
@@ -52,7 +54,9 @@ as needed. To select the deployment version, set `MACOSX_DEPLOYMENT_TARGET`
 when preparing, not when finishing. For example, `MACOSX_DEPLOYMENT_TARGET=12.3`
 selects macOS 12.3 for either target. Each preparation gets a new run ID.
 
-`prepare` prints the path to `macos.jrlink`. Transfer that file to your Mac or
+`prepare` prints the path to `macos.jrlink`. It checks the hosted Linux
+account, service and build request before publishing the file. If you change
+accounts during a build, prepare a new package. Transfer that file to your Mac or
 macOS CI runner over an authenticated channel. It contains objects, archives
 and link instructions, not an executable. The limit is 512 MiB and 4,096
 inputs. Copy it before your build history is cleaned up. Static archives from
@@ -73,8 +77,20 @@ justrust macos-link inspect macos.jrlink
 justrust macos-link finish macos.jrlink --out ./myapp
 ```
 
-`finish` uses the Mac's SDK and linker without rebuilding Rust or running the
-result. It requires a new output path and respects `justrust local off`.
+`inspect` and `finish` work offline without a JustRust login. With the CLI and
+Command Line Tools installed, the Mac needs only the package, not your source
+tree, Cargo, or Rust. `finish` uses the Mac's SDK and linker without rebuilding
+Rust or running the result. It requires a new output path and respects
+`justrust local off`.
+
+For a small example, [the CI fixture](../ci/darwin-smoke/src/main.rs) calls a
+C function compiled on Linux. Its default build needs only `libSystem`.
+Enabling `--features framework` adds a call to CoreFoundation. To prepare
+that variant, run this from `ci/darwin-smoke`:
+
+```sh
+justrust macos-link prepare --target "$target" --bin darwin-smoke --features framework --locked
+```
 
 ## Sign separately for distribution
 

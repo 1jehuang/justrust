@@ -112,15 +112,43 @@ pub(crate) fn validate(data: &[u8], target: &str, job: &str) -> Result<()> {
     Ok(())
 }
 
+/// Local only. The digest covers both service endpoints and the account.
+/// Never forward it to Cargo, the worker, or the customer's Mac.
+#[derive(PartialEq, Eq)]
+pub(crate) struct PrepareScope(String);
+
+impl PrepareScope {
+    pub(crate) fn current() -> Result<Self> {
+        ensure!(
+            crate::remote_backend::load() == Some(crate::remote_backend::Backend::Hosted)
+                && crate::remote_windows::selected_platform()? == "linux"
+                && crate::route::mode() != crate::route::Mode::Off,
+            "macos-link prepare requires the hosted Linux backend, not a native Mac, SSH or local compile"
+        );
+        Self::for_host(&crate::remote_hosted::creds()?, "linux")
+    }
+
+    pub(crate) fn for_host(creds: &crate::remote_hosted::Creds, platform: &str) -> Result<Self> {
+        ensure!(platform == "linux", "expected hosted Linux admission");
+        Ok(Self(
+            creds
+                .dashboard_cache_scope()
+                .context(crate::remote_hosted::SIGNED_OUT)?,
+        ))
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        ensure!(
+            *self == Self::current()?,
+            "hosted account or service changed during macOS link preparation, retry the build"
+        );
+        Ok(())
+    }
+}
+
 pub(crate) fn run(command: Command) -> Result<()> {
     match command {
         Command::Prepare(p) => {
-            ensure!(
-                crate::remote_backend::load() == Some(crate::remote_backend::Backend::Hosted)
-                    && crate::remote_windows::selected_platform()? == "linux"
-                    && crate::route::mode() != crate::route::Mode::Off,
-                "macos-link prepare requires the hosted Linux backend, not a native Mac, SSH or local compile"
-            );
             let outcome = crate::remote_build::run_remote(ARG, &p.args()?, true)?
                 .map_err(|e| anyhow::anyhow!("hosted macOS link preparation failed: {}", e.0))?;
             if outcome.code != 0 {

@@ -77,6 +77,32 @@ pub(crate) fn sample_package(job: &str) -> Vec<u8> {
 }
 
 #[test]
+fn preparation_is_specific_to_linux_account_and_service() -> anyhow::Result<()> {
+    use super::PrepareScope;
+    use crate::remote_hosted::Creds;
+    let account = Creds::new("https://api.invalid".into(), "first".into())?;
+    let expected = PrepareScope::for_host(&account, "linux")?;
+    assert!(PrepareScope::for_host(&account, "linux")? == expected);
+    for platform in ["macos", "windows", ""] {
+        assert!(PrepareScope::for_host(&account, platform).is_err());
+    }
+    let signed_out = Creds::anonymous(account.base.clone())?;
+    assert!(PrepareScope::for_host(&signed_out, "linux").is_err());
+    let mut other_build = account.clone();
+    other_build.set_build_base("https://other.invalid".into())?;
+    let mut other_api = account.clone();
+    other_api.base = "https://other.invalid".into();
+    for changed in [
+        other_build,
+        other_api,
+        Creds::new(account.base, "second".into())?,
+    ] {
+        assert!(PrepareScope::for_host(&changed, "linux")? != expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn typed_round_trip_binds_run_and_target_and_extracts_by_position() {
     for (cpu, target, other) in [(CPU_TYPE_ARM64, ARM, INTEL), (CPU_TYPE_X86_64, INTEL, ARM)] {
         let obj = macho(cpu, MH_OBJECT, MACOS);

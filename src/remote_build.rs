@@ -21,6 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::macos_link::PrepareScope;
 use crate::remote_backend::{self, Target};
 use crate::remote_proto::{Msg, read_frame, write_frame};
 
@@ -1493,14 +1494,15 @@ type ChargeResult = Result<std::result::Result<AdmittedHost, String>>;
 /// Hosted only: authorize this run before anything runs remotely.
 fn charge_hosted(
     macos_scope: Option<&str>,
+    prepare: Option<&PrepareScope>,
     run_id: &str,
     cmd: &str,
     project: Option<&str>,
 ) -> ChargeResult {
     if remote_backend::load() != Some(remote_backend::Backend::Hosted) {
         anyhow::ensure!(
-            macos_scope.is_none(),
-            "Mac backend changed before admission"
+            macos_scope.is_none() && prepare.is_none(),
+            "hosted backend changed before admission"
         );
         return Ok(Ok(None));
     }
@@ -1515,6 +1517,12 @@ fn charge_hosted(
         );
     }
     let platform = crate::remote_windows::selected_platform()?;
+    if let Some(scope) = prepare {
+        anyhow::ensure!(
+            *scope == PrepareScope::for_host(&c, platform)?,
+            "hosted account or service changed before macOS link admission"
+        );
+    }
     anyhow::ensure!(
         (platform == "macos") == macos_scope.is_some(),
         "host platform changed before admission"
@@ -1522,6 +1530,9 @@ fn charge_hosted(
     let admission = await_hosted_admission(
         || {
             crate::remote_macos::verify_scope(macos_scope).map_err(|e| e.to_string())?;
+            if let Some(scope) = prepare {
+                scope.verify().map_err(|e| e.to_string())?;
+            }
             crate::remote_hosted::admit_run_labeled(&c, run_id, Some(cmd), project, platform)
         },
         crate::remote_hosted::current_update,
@@ -1857,6 +1868,9 @@ pub fn run_remote(
     args: &[String],
     start: bool,
 ) -> Result<std::result::Result<Outcome, Infra>> {
+    let prepare = (sub == crate::macos_link::ARG)
+        .then(PrepareScope::current)
+        .transpose()?;
     let macos_scope = crate::remote_macos::preflight(sub, args)?;
     let _cancel_guard = cancel_signal::Guard::install();
     let started = Instant::now();
@@ -1871,6 +1885,7 @@ pub fn run_remote(
         let attempt_started = crate::paths::now() as u64;
         let result = run_remote_inner(
             macos_scope.as_deref(),
+            prepare.as_ref(),
             sub,
             args,
             start,
@@ -2194,6 +2209,7 @@ fn settle_pending_overlap_admit(
 #[allow(clippy::too_many_arguments)]
 fn run_remote_inner(
     macos_scope: Option<&str>,
+    prepare: Option<&PrepareScope>,
     sub: &str,
     args: &[String],
     start: bool,
@@ -2240,20 +2256,19 @@ fn run_remote_inner(
     crate::e2e::mark("remote_roots");
     diagnostic.stage = "remote_admission";
     crate::remote_macos::verify_scope(macos_scope)?;
-    let overlap_admit = macos_scope.is_none()
+    // A link-only preparation must be admitted to the original account on
+    // Linux before sending source. Never speculate across platform changes.
+    let may_pre_sync = macos_scope.is_none()
+        && prepare.is_none()
         && admitted.is_none()
         && remote_backend::load() == Some(remote_backend::Backend::Hosted)
-        && !matches!(crate::remote_windows::selected(), Ok(true))
+        && !matches!(crate::remote_windows::selected(), Ok(true));
+    let overlap_admit = may_pre_sync
         && std::env::var("JUSTRUST_HOSTED_OVERLAP_ADMIT").as_deref() != Ok("0")
         && crate::remote_hosted::creds()
             .ok()
             .is_some_and(|c| c.warm_admit_ready());
-    if !overlap_admit
-        && macos_scope.is_none()
-        && admitted.is_none()
-        && remote_backend::load() == Some(remote_backend::Backend::Hosted)
-        && !matches!(crate::remote_windows::selected(), Ok(true))
-    {
+    if !overlap_admit && may_pre_sync {
         let pre_roots = roots.clone();
         std::thread::spawn(move || {
             let _ = crate::remote_daemon::pre_sync(&pre_roots);
@@ -2266,17 +2281,22 @@ fn run_remote_inner(
             let cmd = label.join(" ");
             let proj = project.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(charge_hosted(None, &rid, &cmd, proj.as_deref()));
+                let _ = tx.send(charge_hosted(None, None, &rid, &cmd, proj.as_deref()));
             });
             *overlap_admit_rx = Some(rx);
             mark("charged (overlapped)");
             crate::e2e::mark("admitted");
         } else {
-            let hosted =
-                match charge_hosted(macos_scope, run_id, &label.join(" "), project.as_deref())? {
-                    Ok(h) => h,
-                    Err(m) => return infra(m),
-                };
+            let hosted = match charge_hosted(
+                macos_scope,
+                prepare,
+                run_id,
+                &label.join(" "),
+                project.as_deref(),
+            )? {
+                Ok(h) => h,
+                Err(m) => return infra(m),
+            };
             *admitted = Some(HostedRun::new(hosted, run_id, total));
         }
     }
@@ -2284,7 +2304,9 @@ fn run_remote_inner(
         return Err(RemoteCancelled.into());
     }
     crate::remote_macos::verify_scope(macos_scope)?;
-    if crate::remote_windows::selected()? {
+    if let Some(scope) = prepare {
+        scope.verify()?;
+    } else if crate::remote_windows::selected()? {
         let hosted_run = admitted.as_mut().expect("windows run admitted above");
         if remote_backend::load() != Some(remote_backend::Backend::Hosted) {
             return infra(format!(
@@ -2396,6 +2418,9 @@ fn run_remote_inner(
         full.clone()
     };
     diagnostic.transport_phase = "request_send";
+    if let Some(scope) = prepare {
+        scope.verify()?;
+    }
     write_frame(
         &mut w,
         &Msg::RunSync {
@@ -2711,12 +2736,18 @@ fn run_remote_inner(
                 }
                 // A build is only done once its outputs are here. Counted in
                 // the client wall the router compares against local.
-                if code == 0 && sub == crate::macos_link::ARG {
+                if code == 0
+                    && let Some(scope) = prepare
+                {
                     diagnostic.stage = "remote_artifacts";
                     diagnostic.transport_phase = "artifact_download";
-                    crate::remote_artifacts::fetch_macos_link(&full, run_id).context(
-                        "compiled remotely, but returning the macOS link package failed",
-                    )?;
+                    // Flushed identifies this run's mirror. Another daemon
+                    // can replace the global active prefix during compilation.
+                    let remote_cwd = format!("{remote_prefix}{}", cwd.display());
+                    crate::remote_artifacts::fetch_macos_link(&full, run_id, remote_cwd, scope)
+                        .context(
+                            "compiled remotely, but returning the macOS link package failed",
+                        )?;
                 }
                 if code == 0 && matches!(sub, "build" | "zigbuild") {
                     diagnostic.stage = "remote_artifacts";

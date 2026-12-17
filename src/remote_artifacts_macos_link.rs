@@ -75,22 +75,20 @@ fn receive(mut input: impl Read, dir: &Path, req: &Request) -> Result<tempfile::
     Ok(file)
 }
 
-pub(crate) fn fetch_macos_link(args: &[String], job: &str) -> Result<()> {
+pub(crate) fn fetch_macos_link(
+    args: &[String],
+    job: &str,
+    cwd: String,
+    scope: &crate::macos_link::PrepareScope,
+) -> Result<()> {
     use crate::remote_backend::Backend;
-    ensure!(
-        crate::remote_backend::load() == Some(Backend::Hosted)
-            && crate::remote_windows::selected_platform()? == "linux",
-        "hosted Linux backend changed"
-    );
+    scope.verify()?;
     let dir = job_dir(job)?;
     let target = Backend::Hosted.ensure_ready()?;
+    scope.verify()?;
     let req = Request {
         job: job.into(),
-        cwd: format!(
-            "{}{}",
-            crate::remote_daemon::active_prefix(),
-            std::env::current_dir()?.display()
-        ),
+        cwd,
         args: args.to_vec(),
     };
     let mut child = start_request(&target, PREFIX, &req)?;
@@ -101,7 +99,9 @@ pub(crate) fn fetch_macos_link(args: &[String], job: &str) -> Result<()> {
         "link package transfer failed ({status}): {}",
         String::from_utf8_lossy(&err).trim()
     );
-    response?.persist_noclobber(dir.join(FILE))?;
+    let file = response?;
+    scope.verify()?;
+    file.persist_noclobber(dir.join(FILE))?;
     Ok(())
 }
 

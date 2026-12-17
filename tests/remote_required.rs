@@ -2,6 +2,65 @@
 use std::process::Command;
 
 #[test]
+fn macos_link_local_commands_stay_offline_and_prepare_requires_hosted_linux() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    // Account polling deletes an expired login. Neither offline command
+    // should touch it, even if telemetry is disabled in the test environment.
+    let pending = home.join("remote/hosted/pending-login.json");
+    std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    std::fs::write(
+        &pending,
+        r#"{"base":"https://api.invalid","device_code":"expired","url":"","interval":1,"expires_at":0}"#,
+    )
+    .unwrap();
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_justrust"));
+        cmd.current_dir(dir.path())
+            .arg("macos-link")
+            .env("JCODE_HOME", dir.path())
+            .env("JUSTRUST_HOME", &home)
+            .env_remove("JCODE_API_KEY")
+            .env_remove("JUSTRUST_ON_REMOTE_AGENT")
+            .env("JUSTRUST_NO_TELEMETRY", "1")
+            .env("JUSTRUST_NO_UPDATE", "1")
+            .env("JUSTRUST_LOCAL", "off");
+        cmd
+    };
+    for args in [
+        vec!["inspect", "missing"],
+        vec!["finish", "missing", "--out", "app"],
+    ] {
+        let out = cli().args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(pending.is_file());
+        assert!(!dir.path().join("app").exists());
+    }
+    for (platform, backend) in [
+        ("macos", r#"{"kind":"hosted"}"#),
+        ("windows", r#"{"kind":"hosted"}"#),
+        ("linux", r#"{"kind":"ssh","host":"not-used.invalid"}"#),
+    ] {
+        std::fs::write(home.join("remote/backend.json"), backend).unwrap();
+        let out = cli()
+            .args(["prepare", "--bin", "app"])
+            .env("JUSTRUST_HOST_PLATFORM", platform)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("requires the hosted Linux backend"),
+            "{out:?}"
+        );
+        assert!(!dir.path().join("target").exists());
+    }
+    assert!(
+        !pending.exists(),
+        "prepare goes through normal account startup"
+    );
+}
+
+#[test]
 fn strict_remote_rejects_local_and_unsupported_builds_before_cargo() {
     let root = std::env::temp_dir().join(format!("jr-required-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

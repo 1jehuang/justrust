@@ -1089,6 +1089,16 @@ pub fn main() -> anyhow::Result<()> {
     }
 
     let cli = Cli::parse_from(remote_cli_args(argv)?);
+    // A customer's link-only machine needs neither an account nor a network
+    // connection. Do not poll a pending login or start telemetry/updates.
+    if matches!(
+        cli.command,
+        Command::MacosLink {
+            cmd: macos_link::Command::Inspect { .. } | macos_link::Command::Finish { .. }
+        }
+    ) {
+        return dispatch(cli.command);
+    }
     if !matches!(
         cli.command,
         Command::Login { .. }
