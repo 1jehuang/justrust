@@ -2012,7 +2012,7 @@ fn fetch_inner(
 }
 
 /// Interoperability fixtures use the build machine’s CLI encoder.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn available() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| {
