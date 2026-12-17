@@ -153,6 +153,17 @@ pub fn creds() -> Result<Creds> {
     Ok(c)
 }
 
+/// Socket, key, and status namespaces must agree across the CLI and sync
+/// daemon. Resolve only credentials here, never the state directory itself.
+pub(crate) fn macos_scope() -> Result<String> {
+    macos_scope_for(&creds()?)
+}
+
+pub(crate) fn macos_scope_for(c: &Creds) -> Result<String> {
+    let digest = c.dashboard_cache_scope().context(SIGNED_OUT)?;
+    Ok(digest[..24].to_owned())
+}
+
 fn env_file_text() -> Option<String> {
     config_dir().and_then(|d| std::fs::read_to_string(d.join(ENV_FILE)).ok())
 }
@@ -592,7 +603,7 @@ pub fn request(c: &Creds, method: &str, path: &str, body: Option<&Value>) -> Res
                     "could not reach {host}: {}. Builds run locally.",
                     String::from_utf8_lossy(&out.stderr).trim()
                 ),
-                matches!(crate::remote_windows::selected(), Ok(true)),
+                crate::remote_windows::selected_platform().unwrap_or("linux"),
             )
         );
     }
@@ -629,12 +640,17 @@ pub(crate) fn retry_over_ipv6(code: Option<i32>) -> bool {
 pub fn api_error(r: &Resp) -> anyhow::Error {
     anyhow!(platform_guidance(
         api_error_unscoped(r).to_string(),
-        matches!(crate::remote_windows::selected(), Ok(true)),
+        crate::remote_windows::selected_platform().unwrap_or("linux"),
     ))
 }
 
-fn platform_guidance(message: String, windows: bool) -> String {
-    if windows && let Some((reason, _)) = message.split_once(" Builds run locally") {
+fn platform_guidance(message: String, platform: &str) -> String {
+    let label = match platform {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        _ => return message,
+    };
+    if let Some((reason, _)) = message.split_once(" Builds run locally") {
         let server = message
             .split_once(" (server:")
             .map_or("", |(_, detail)| detail);
@@ -643,7 +659,7 @@ fn platform_guidance(message: String, windows: bool) -> String {
         } else {
             format!(" (server:{server}")
         };
-        format!("{reason} Windows requests are not retried on the local host.{detail}")
+        format!("{reason} {label} requests are not retried on the local host.{detail}")
     } else {
         message
     }
@@ -925,8 +941,12 @@ pub fn admit_run_labeled(
     cmd: Option<&str>,
     project: Option<&str>,
 ) -> std::result::Result<RunAdmission, String> {
-    let windows = crate::remote_windows::selected().map_err(|e| e.to_string())?;
-    admit_run_labeled_for(c, run_id, cmd, project, windows)
+    let platform = crate::remote_windows::selected_platform().map_err(|e| e.to_string())?;
+    if platform == "macos" {
+        // Reject incompatible transport settings before charging this run.
+        macos_proxy().map_err(|e| e.to_string())?;
+    }
+    admit_run_labeled_for(c, run_id, cmd, project, platform)
 }
 
 fn admit_run_labeled_for(
@@ -934,12 +954,11 @@ fn admit_run_labeled_for(
     run_id: &str,
     cmd: Option<&str>,
     project: Option<&str>,
-    windows: bool,
+    platform: &str,
 ) -> std::result::Result<RunAdmission, String> {
     // Use the same selection as host connect so billing records join the
     // worker that actually runs the build, without a second admission.
-    let mut body =
-        json!({ "run_id": run_id, "platform": if windows { "windows" } else { "linux" } });
+    let mut body = json!({ "run_id": run_id, "platform": platform });
     if let Some(cmd) = cmd {
         body["cmd"] = json!(run_label(cmd, 160));
     }
@@ -960,7 +979,10 @@ fn admit_run_labeled_for(
     if agent != "none" {
         body["agent"] = json!(agent);
     }
-    let r = if c.base == DEFAULT_API_BASE
+    // The daemon's speculative build leases do not carry a platform. Each
+    // Mac run must get its own authenticated, maintenance-aware admission.
+    let r = if platform != "macos"
+        && c.base == DEFAULT_API_BASE
         && c.build_base == DEFAULT_BUILD_BASE
         && !c.key.is_empty()
         && !crate::telemetry::curl_customized()
@@ -1078,11 +1100,25 @@ pub fn report_run_event(
     let Ok(c) = creds() else {
         return;
     };
-    let Ok(windows) = crate::remote_windows::selected() else {
+    let Ok(platform) = crate::remote_windows::selected_platform() else {
         return;
     };
-    let body = hosted_run_event_body(event, exit_code, wall_s, failure, windows);
-    post_detached(&c, &format!("build/runs/{run_id}/event"), &body);
+    report_run_event_for(&c, platform, run_id, event, exit_code, wall_s, failure);
+}
+
+/// Use the original admission identity even when the account changes while
+/// a build is running. Never resolve a different API key for its heartbeat.
+pub(crate) fn report_run_event_for(
+    c: &Creds,
+    platform: &str,
+    run_id: &str,
+    event: &str,
+    exit_code: Option<i32>,
+    wall_s: Option<f64>,
+    failure: Option<&crate::failure::Wire>,
+) {
+    let body = hosted_run_event_body(event, exit_code, wall_s, failure, platform);
+    post_detached(c, &format!("build/runs/{run_id}/event"), &body);
 }
 
 fn hosted_run_event_body(
@@ -1090,10 +1126,10 @@ fn hosted_run_event_body(
     exit_code: Option<i32>,
     wall_s: Option<f64>,
     failure: Option<&crate::failure::Wire>,
-    windows: bool,
+    platform: &str,
 ) -> Value {
     let mut body = run_event_body(event, exit_code, wall_s, failure);
-    body["platform"] = json!(if windows { "windows" } else { "linux" });
+    body["platform"] = json!(platform);
     body
 }
 
@@ -1900,15 +1936,41 @@ fn native_only_requested(native_mode: Option<bool>) -> bool {
         )
 }
 
+/// Native *execution* on macOS uses certificate SSH inside the authenticated
+/// relay, not the Linux native TLS protocol or a public SSH listener.
+fn check_macos_mode(native: Option<bool>, only: bool, tunnel: Option<&str>) -> Result<()> {
+    if native == Some(true) || only {
+        bail!("macOS workers use the SSH relay, not the Linux native TLS transport");
+    }
+    if forced_tunnel(tunnel) == Some(false) {
+        bail!(
+            "macOS workers require the authenticated SSH relay; remove JUSTRUST_HOSTED_TUNNEL=off"
+        );
+    }
+    Ok(())
+}
+
+fn macos_proxy() -> Result<String> {
+    let native = native_setting();
+    check_macos_mode(
+        native,
+        native_only_requested(None),
+        setting("JUSTRUST_HOSTED_TUNNEL").as_deref(),
+    )?;
+    crate::remote_tunnel::proxy_command_platform("macos")
+        .context("cannot create the mandatory macOS SSH relay command")
+}
+
 /// Resolve local capabilities before requesting a lease or creating keys.
-/// Windows has a separate transfer path and explicit SSH must not run rsync.
+/// Only Linux supports native TLS. Windows, Mac, and explicit SSH must not
+/// require the Linux-native transfer capability.
 fn native_mode_with_rsync(
     native_mode: Option<bool>,
     native_only: bool,
-    windows: bool,
+    ssh_only: bool,
     supported: impl FnOnce() -> bool,
 ) -> Result<Option<bool>> {
-    if windows || native_mode == Some(false) || supported() {
+    if ssh_only || native_mode == Some(false) || supported() {
         return Ok(native_mode);
     }
     if native_mode == Some(true) || native_only {
@@ -1931,6 +1993,27 @@ fn safe_user(s: &str) -> bool {
         && !s.starts_with('-')
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+fn macos_destination(address: &str, user: &str, port: u16) -> bool {
+    if port != 443 || !safe_user(user) {
+        return false;
+    }
+    // The original private relay has a server-selected login. Isolated guest
+    // leases have a fixed build user and a lease-specific host key name.
+    if address == "macos-ssh.jcode.sh" {
+        return !user.eq_ignore_ascii_case("root") && user != "0";
+    }
+    user == "jrbuild"
+        && address
+            .strip_prefix("macos-")
+            .and_then(|s| s.strip_suffix(".jcode.sh"))
+            .is_some_and(|id| {
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
 }
 
 #[cfg(test)]
@@ -1960,6 +2043,16 @@ fn parse_ready_for_platform(b: &Value, expected: &str) -> Result<Ready> {
             && (b["platform"] != "macos"
                 || b["transport"] != crate::remote_windows::MACOS_TRANSPORT
                 || b["target"] != crate::remote_windows::MACOS_TARGET
+                || !macos_destination(
+                    b["address"].as_str().unwrap_or_default(),
+                    b["user"].as_str().unwrap_or_default(),
+                    b["port"]
+                        .as_u64()
+                        .and_then(|p| p.try_into().ok())
+                        .unwrap_or_default(),
+                )
+                || !b["native"].is_null()
+                || !b["native_only"].is_null()
                 || b["ssh_certificate"]
                     .as_str()
                     .is_none_or(|c| c.is_empty() || c.contains(['\r', '\n']))))
@@ -2049,7 +2142,14 @@ fn connect_with(
     timeout: Duration,
     progress: impl FnMut(&str),
 ) -> Result<Ready> {
-    connect_with_mode(c, public_key, poll, timeout, native_setting(), progress)
+    connect_with_mode(
+        c,
+        public_key,
+        poll,
+        timeout,
+        ("linux", native_setting()),
+        progress,
+    )
 }
 
 fn connect_with_mode(
@@ -2057,7 +2157,7 @@ fn connect_with_mode(
     public_key: &str,
     poll: Duration,
     timeout: Duration,
-    native_mode: Option<bool>,
+    mode: (&str, Option<bool>),
     progress: impl FnMut(&str),
 ) -> Result<Ready> {
     connect_with_clock(
@@ -2065,7 +2165,7 @@ fn connect_with_mode(
         public_key,
         poll,
         timeout,
-        native_mode,
+        mode,
         progress,
         (Instant::now, std::thread::sleep),
     )
@@ -2076,12 +2176,11 @@ fn connect_with_clock(
     public_key: &str,
     poll: Duration,
     timeout: Duration,
-    native_mode: Option<bool>,
+    (platform, native_mode): (&str, Option<bool>),
     mut progress: impl FnMut(&str),
     (clock, sleep): (impl Fn() -> Instant, impl Fn(Duration)),
 ) -> Result<Ready> {
     let start = clock();
-    let platform = crate::remote_windows::selected_platform()?;
     let windows = platform == "windows";
     let macos = platform == "macos";
     let mut body = if windows {
@@ -2121,15 +2220,16 @@ fn connect_with_clock(
         match r.code {
             200 if r.body["ready"].as_bool() != Some(false) => {
                 let ready = parse_ready_for_platform(&r.body, platform)?;
-                if windows {
+                if windows || macos {
                     crate::remote_windows::verify_certificate(
                         ready
                             .ssh_certificate
                             .as_deref()
-                            .context("Windows SSH certificate missing")?,
+                            .context("hosted SSH certificate missing")?,
                         public_key,
                         now(),
-                    )?;
+                    )
+                    .with_context(|| format!("invalid {platform} hosted SSH certificate"))?;
                 }
                 return Ok(ready);
             }
@@ -2174,7 +2274,7 @@ fn connect_with_clock(
                         "the hosted build machine did not become ready within {} s (last state: {last}). Builds run locally, retry later.",
                         timeout.as_secs()
                     ),
-                    windows,
+                    platform,
                 )
             );
         }
@@ -2232,13 +2332,27 @@ pub fn dev_mode() -> bool {
 }
 
 pub fn dir() -> Result<PathBuf> {
-    let d = match crate::remote_windows::selected_platform()? {
+    dir_for_platform(crate::remote_windows::selected_platform()?)
+}
+
+fn dir_for_platform(platform: &str) -> Result<PathBuf> {
+    let d = match platform {
         "windows" => crate::remote::dir()?.join("hosted/windows/x86_64-pc-windows-msvc"),
-        "macos" => crate::remote::dir()?.join("hosted/macos/aarch64-apple-darwin"),
+        "macos" => crate::remote::dir()?
+            .join("hosted/macos/aarch64-apple-darwin")
+            .join(macos_scope()?),
         _ => crate::remote::dir()?.join("hosted"),
     };
     std::fs::create_dir_all(&d)?;
-    set_mode(&d, 0o700);
+    if platform == "macos" {
+        let md = std::fs::symlink_metadata(&d)?;
+        if !md.is_dir() {
+            bail!("macOS hosted state is not a private directory");
+        }
+        crate::sys::set_mode(&d, 0o700)?;
+    } else {
+        set_mode(&d, 0o700);
+    }
     Ok(d)
 }
 
@@ -2262,20 +2376,27 @@ pub fn target(d: &Path, user: &str, address: &str, port: u16) -> Target {
     target_via(d, user, address, port, None)
 }
 
-/// [`target`], optionally through a `ProxyCommand` (the 443 relay). Host key
-/// pinning is unchanged: ssh still verifies `[address]:port` end to end.
-pub fn target_via(d: &Path, user: &str, address: &str, port: u16, proxy: Option<&str>) -> Target {
+fn pinned_ssh_options(d: &Path, certificate: bool) -> Vec<String> {
     let o = |s: String| ["-o".to_string(), s];
+    // Unlike -i, -o values are parsed again as OpenSSH config lines.
+    let config_path = |name: &str| {
+        let path = d.join(name).display().to_string();
+        if path.contains(char::is_whitespace) || path.contains(['\'', '"', '#']) {
+            format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+        } else {
+            path
+        }
+    };
     let mut opts: Vec<String> = vec!["-i".into(), d.join("id_ed25519").display().to_string()];
-    if d.join("id_ed25519-cert.pub").is_file() {
+    if certificate {
         opts.extend(o(format!(
             "CertificateFile={}",
-            d.join("id_ed25519-cert.pub").display()
+            config_path("id_ed25519-cert.pub")
         )));
     }
     for s in [
         "IdentitiesOnly=yes".to_string(),
-        format!("UserKnownHostsFile={}", d.join("known_hosts").display()),
+        format!("UserKnownHostsFile={}", config_path("known_hosts")),
         format!("GlobalKnownHostsFile={}", crate::sys::DEV_NULL),
         "StrictHostKeyChecking=yes".into(),
         "BatchMode=yes".into(),
@@ -2286,6 +2407,14 @@ pub fn target_via(d: &Path, user: &str, address: &str, port: u16, proxy: Option<
     ] {
         opts.extend(o(s));
     }
+    opts
+}
+
+/// [`target`], optionally through a `ProxyCommand` (the 443 relay). Host key
+/// pinning is unchanged: ssh still verifies `[address]:port` end to end.
+pub fn target_via(d: &Path, user: &str, address: &str, port: u16, proxy: Option<&str>) -> Target {
+    let o = |s: String| ["-o".to_string(), s];
+    let mut opts = pinned_ssh_options(d, d.join("id_ed25519-cert.pub").is_file());
     // Windows OpenSSH has no connection multiplexing (it rejects
     // ControlMaster): each command opens its own connection there.
     if cfg!(unix) {
@@ -2306,6 +2435,53 @@ pub fn target_via(d: &Path, user: &str, address: &str, port: u16, proxy: Option<
         opts,
         native: None,
     }
+}
+
+/// The Mac service has no direct SSH route. Keep agent and rsync on exactly
+/// the same pinned, certificate-only transport with no ambient SSH policy.
+fn macos_target(d: &Path, user: &str, address: &str, proxy: &str) -> Result<Target> {
+    let certificate = std::fs::read_to_string(d.join("id_ed25519-cert.pub"))?;
+    if certificate.trim().is_empty() || proxy.is_empty() || !macos_destination(address, user, 443) {
+        bail!("invalid macOS SSH relay target");
+    }
+    let dest = format!("{user}@{address}");
+    let mut opts = vec!["-F".to_owned(), "none".to_owned()];
+    opts.extend(pinned_ssh_options(d, true));
+    for s in [
+        // If -i disappears, OpenSSH must not try its default key files.
+        "IdentityFile=none",
+        "IdentityAgent=none",
+        "ForwardAgent=no",
+        "ForwardX11=no",
+        "ClearAllForwardings=yes",
+        "UpdateHostKeys=no",
+        "PreferredAuthentications=publickey",
+        "PubkeyAcceptedAlgorithms=ssh-ed25519-cert-v01@openssh.com",
+    ] {
+        opts.extend(["-o".into(), s.into()]);
+    }
+    #[cfg(unix)]
+    {
+        let socket = crate::remote_backend::macos_control_path(d, &dest, &certificate)?;
+        for s in [
+            "ControlMaster=auto".to_owned(),
+            format!("ControlPath={socket}"),
+            "ControlPersist=600".to_owned(),
+        ] {
+            opts.extend(["-o".into(), s]);
+        }
+    }
+    opts.extend([
+        "-o".into(),
+        format!("ProxyCommand={proxy}"),
+        "-p".into(),
+        "443".into(),
+    ]);
+    Ok(Target {
+        dest,
+        opts,
+        native: None,
+    })
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -2363,13 +2539,11 @@ fn direct_reachable(address: &str, port: u16) -> bool {
         .any(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok())
 }
 
-fn proxy_for(tunnel: bool) -> Option<String> {
+fn proxy_for(platform: &str, tunnel: bool) -> Option<String> {
     if !tunnel {
         return None;
     }
-    crate::remote_tunnel::proxy_command_platform(
-        crate::remote_windows::selected_platform().unwrap_or("linux"),
-    )
+    crate::remote_tunnel::proxy_command_platform(platform)
 }
 
 fn now() -> u64 {
@@ -2383,32 +2557,55 @@ fn state_file() -> Option<PathBuf> {
     Some(dir().ok()?.join("state.json"))
 }
 
-pub fn load_state() -> Option<State> {
-    let state: State = serde_json::from_slice(&std::fs::read(state_file()?).ok()?).ok()?;
+fn state_matches(state: &State, platform: &str) -> bool {
     if !safe_host(&state.address) || !safe_user(&state.user) || state.port == 0 {
-        return None;
+        return false;
     }
-    if crate::remote_windows::selected().ok()?
-        && (state.platform.as_deref() != Some("windows")
-            || state.target.as_deref() != Some(crate::remote_windows::TARGET)
-            || state.transport.as_deref() != Some(crate::remote_windows::TRANSPORT)
-            || state.user != "jrbuild")
-    {
-        return None;
+    match platform {
+        "macos" => {
+            state.platform.as_deref() == Some("macos")
+                && state.target.as_deref() == Some(crate::remote_windows::MACOS_TARGET)
+                && state.transport.as_deref() == Some(crate::remote_windows::MACOS_TRANSPORT)
+                && state.tunnel
+                && state.native.is_none()
+                && macos_destination(&state.address, &state.user, state.port)
+        }
+        "windows" => {
+            state.platform.as_deref() == Some("windows")
+                && state.target.as_deref() == Some(crate::remote_windows::TARGET)
+                && state.transport.as_deref() == Some(crate::remote_windows::TRANSPORT)
+                && state.user == "jrbuild"
+                && state.native.is_none()
+        }
+        "linux" => matches!(state.platform.as_deref(), None | Some("linux")),
+        _ => false,
     }
-    Some(state)
+}
+
+fn load_state_in(d: &Path, platform: &str) -> Option<State> {
+    let state = serde_json::from_slice(&std::fs::read(d.join("state.json")).ok()?).ok()?;
+    state_matches(&state, platform).then_some(state)
+}
+
+pub fn load_state() -> Option<State> {
+    let platform = crate::remote_windows::selected_platform().ok()?;
+    load_state_in(&dir_for_platform(platform).ok()?, platform)
 }
 
 /// The cached destination, without any network.
 pub fn cached_target() -> Option<Target> {
-    let st = load_state()?;
-    let d = state_file()?.parent()?.to_path_buf();
+    let platform = crate::remote_windows::selected_platform().ok()?;
+    let d = dir_for_platform(platform).ok()?;
+    let st = load_state_in(&d, platform)?;
+    if platform == "macos" {
+        return macos_target(&d, &st.user, &st.address, &macos_proxy().ok()?).ok();
+    }
     let mut target = target_via(
         &d,
         &st.user,
         &st.address,
         st.port,
-        proxy_for(st.tunnel).as_deref(),
+        proxy_for(platform, st.tunnel).as_deref(),
     );
     if native_setting() != Some(false) {
         target.native = st.native;
@@ -2512,7 +2709,7 @@ fn new_key(d: &Path) -> Result<String> {
 /// Open the ControlMaster while the key is still accepted. sshd may need a
 /// moment after the API reports ready, so retry inside the key window. The
 /// persisted master inherits stdio, so it gets a log file, not a pipe.
-fn open_master(t: &Target, d: &Path, window: Duration) -> Result<()> {
+fn open_master(t: &Target, d: &Path, window: Duration, platform: &str) -> Result<()> {
     if let Some(endpoint) = &t.native {
         let result = t
             .command()
@@ -2534,7 +2731,7 @@ fn open_master(t: &Target, d: &Path, window: Duration) -> Result<()> {
         );
         return Ok(());
     }
-    if crate::remote_windows::selected()? {
+    if platform == "windows" {
         return crate::remote_windows::probe(t);
     }
     let start = Instant::now();
@@ -2660,10 +2857,14 @@ pub fn ensure_ready_for_ssh() -> Result<Target> {
 }
 
 fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target> {
+    let platform = crate::remote_windows::selected_platform()?;
+    let windows = platform == "windows";
+    let macos = platform == "macos";
+    let mac_proxy = macos.then(macos_proxy).transpose()?;
     let effective_native_mode = native_mode_with_rsync(
         native_mode,
         native_only_requested(native_mode),
-        crate::remote_windows::selected()?,
+        windows || macos,
         crate::remote_sync::native_rsync_supported,
     )?;
     if effective_native_mode != native_mode {
@@ -2672,11 +2873,12 @@ fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target>
         );
     }
     let native_mode = effective_native_mode;
-    let d = dir()?;
+    let d = dir_for_platform(platform)?;
     let _lock = Lock::take(&d)?;
     cached_or_refresh(
         refresh
-            || crate::remote_windows::selected()?
+            || windows
+            || macos
             || native_mode == Some(true)
             || native_only_requested(native_mode),
         || {
@@ -2710,9 +2912,10 @@ fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target>
         },
         || {
             let c = creds()?;
-            if crate::remote_windows::selected()?
-                && let Some(old) = cached_target()
-            {
+            if macos && !d.ends_with(macos_scope_for(&c)?) {
+                bail!("macOS hosted credentials changed while waiting to connect, retry");
+            }
+            if windows && let Some(old) = cached_target() {
                 // A new short-lived certificate must be exercised on a new
                 // authenticated connection, not shadowed by an older master.
                 let _ = old
@@ -2725,8 +2928,8 @@ fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target>
             }
             let pubkey = new_key(&d)?;
             eprintln!("hosted: connecting to a build machine...");
-            let timeout = connect_timeout(crate::remote_windows::selected()?);
-            let r = connect_with_mode(&c, &pubkey, POLL, timeout, native_mode, |m| {
+            let timeout = connect_timeout(windows);
+            let r = connect_with_mode(&c, &pubkey, POLL, timeout, (platform, native_mode), |m| {
                 eprintln!("hosted: {m}")
             })?;
             write_private(&d.join("known_hosts"), known_hosts(&r).as_bytes())?;
@@ -2737,7 +2940,6 @@ fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target>
             let _ = std::fs::remove_file(d.join("state.json"));
             let _ = std::fs::remove_file(d.join("pool.json"));
             let _ = std::fs::remove_file(d.join("status.json"));
-            let direct = target(&d, &r.user, &r.address, r.port);
             let native = if native_mode == Some(false) {
                 None
             } else {
@@ -2749,31 +2951,35 @@ fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target>
                     "native hosted transport was required, but this worker does not advertise it"
                 );
             }
-            let mut tunnel = crate::remote_windows::selected_platform().unwrap_or("linux")
-                == "macos"
-                || (native.is_none()
+            let (mut t, tunnel) = if let Some(proxy) = mac_proxy {
+                (macos_target(&d, &r.user, &r.address, &proxy)?, true)
+            } else {
+                let direct = target(&d, &r.user, &r.address, r.port);
+                let relay = native.is_none()
                     && use_tunnel(setting("JUSTRUST_HOSTED_TUNNEL").as_deref(), || {
                         direct_reachable(&r.address, r.port)
-                    }));
-            let proxy = proxy_for(tunnel);
-            tunnel = proxy.is_some();
-            let mut t = if tunnel {
-                eprintln!(
-                    "hosted: this network blocks ssh port {}, connecting through the 443 relay",
-                    r.port
-                );
-                // The direct master (if any) is unreachable and shares the
-                // control path: drop it so the relay connection is used.
-                let _ = direct
-                    .ssh_command()
-                    .args(["-O", "exit"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                target_via(&d, &r.user, &r.address, r.port, proxy.as_deref())
-            } else {
-                direct
+                    });
+                if let Some(proxy) = proxy_for(platform, relay) {
+                    eprintln!(
+                        "hosted: this network blocks ssh port {}, connecting through the 443 relay",
+                        r.port
+                    );
+                    // The direct master (if any) is unreachable and shares the
+                    // control path: drop it so the relay connection is used.
+                    let _ = direct
+                        .ssh_command()
+                        .args(["-O", "exit"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    (
+                        target_via(&d, &r.user, &r.address, r.port, Some(&proxy)),
+                        true,
+                    )
+                } else {
+                    (direct, false)
+                }
             };
             if let Some(offer) = native {
                 t.native = Some(crate::remote_native::Endpoint {
@@ -2785,24 +2991,33 @@ fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target>
                     resume_path: d.join(format!("native-resume-{}", offer.certificate_sha256)),
                 });
             }
-            open_master(&t, &d, Duration::from_secs(45))?;
+            open_master(&t, &d, Duration::from_secs(45), platform)?;
             if native_only_requested(native_mode) {
                 let offer = r.native_only.as_ref().context(
                     "native-only transport was required, but the worker does not offer lease-safe SSH retirement",
                 )?;
                 acknowledge_native_only(&c, &t, offer)?;
             }
+            let (target, transport) = match platform {
+                "windows" => (
+                    Some(crate::remote_windows::TARGET),
+                    Some(crate::remote_windows::TRANSPORT),
+                ),
+                "macos" => (
+                    Some(crate::remote_windows::MACOS_TARGET),
+                    Some(crate::remote_windows::MACOS_TRANSPORT),
+                ),
+                _ => (None, None),
+            };
             let st = State {
                 native: t.native.clone(),
                 address: r.address.clone(),
                 user: r.user.clone(),
                 port: r.port,
                 ready_at: now(),
-                platform: crate::remote_windows::selected()?.then(|| "windows".into()),
-                target: crate::remote_windows::selected()?
-                    .then(|| crate::remote_windows::TARGET.into()),
-                transport: crate::remote_windows::selected()?
-                    .then(|| crate::remote_windows::TRANSPORT.into()),
+                platform: (windows || macos).then(|| platform.into()),
+                target: target.map(str::to_owned),
+                transport: transport.map(str::to_owned),
                 tunnel,
             };
             write_private(&d.join("state.json"), &serde_json::to_vec_pretty(&st)?)?;
@@ -2841,13 +3056,12 @@ pub fn up() -> Result<()> {
 /// local session.
 pub fn down() -> Result<()> {
     let c = creds()?;
+    let platform = crate::remote_windows::selected_platform()?;
     let b = ok(request(
         &c,
         "POST",
         "build/host/stop",
-        Some(
-            &json!({"platform": if crate::remote_windows::selected()? { "windows" } else { "linux" }}),
-        ),
+        Some(&json!({"platform": platform})),
     )?)?;
     if let Some(t) = cached_target() {
         let _ = t
@@ -3001,7 +3215,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_guidance_does_not_promise_local_fallback() {
+    fn native_platform_guidance_does_not_promise_local_fallback() {
         for reason in [
             super::NO_CREDITS,
             super::TIME_EXHAUSTED,
@@ -3011,14 +3225,20 @@ mod tests {
             super::SUBSCRIBE,
         ] {
             let original = format!("{reason} (server: Native Windows unavailable.)");
-            let windows = super::platform_guidance(original.clone(), true);
+            let windows = super::platform_guidance(original.clone(), "windows");
             assert!(!windows.contains("Builds run locally"));
             assert!(windows.contains("Windows requests are not retried on the local host."));
             assert!(windows.ends_with(" (server: Native Windows unavailable.)"));
-            assert_eq!(super::platform_guidance(original.clone(), false), original);
+            let mac = super::platform_guidance(original.clone(), "macos");
+            assert!(!mac.contains("Builds run locally"));
+            assert!(mac.contains("macOS requests are not retried on the local host."));
+            assert_eq!(
+                super::platform_guidance(original.clone(), "linux"),
+                original
+            );
         }
         assert_eq!(
-            super::platform_guidance(super::RATE_LIMITED.into(), true),
+            super::platform_guidance(super::RATE_LIMITED.into(), "windows"),
             super::RATE_LIMITED
         );
     }
@@ -3201,7 +3421,7 @@ mod tests {
             "ssh-ed25519 AAAA me",
             Duration::ZERO,
             Duration::from_secs(1),
-            mode,
+            ("linux", mode),
             |_| {},
         )
         .unwrap();
@@ -3275,7 +3495,7 @@ mod tests {
             "ssh-ed25519 AAAA me",
             Duration::ZERO,
             Duration::from_secs(5),
-            Some(false),
+            ("linux", Some(false)),
             |_| {},
         )
         .unwrap();
@@ -3294,7 +3514,7 @@ mod tests {
             "ssh-ed25519 AAAA me",
             Duration::ZERO,
             Duration::from_secs(5),
-            Some(false),
+            ("linux", Some(false)),
             |_| {},
         )
         .unwrap();
@@ -3313,7 +3533,7 @@ mod tests {
                 "ssh-ed25519 AAAA me",
                 Duration::ZERO,
                 Duration::from_secs(5),
-                Some(true),
+                ("linux", Some(true)),
                 |_| {},
             )
             .is_err()
@@ -3403,7 +3623,7 @@ mod tests {
             "k",
             Duration::from_millis(1),
             Duration::from_millis(250),
-            native_setting(),
+            ("linux", native_setting()),
             |m| msgs.push(m.to_string()),
             clock,
         )
@@ -3418,7 +3638,7 @@ mod tests {
             "k",
             Duration::from_millis(1),
             Duration::from_millis(20),
-            native_setting(),
+            ("linux", native_setting()),
             |_| {},
             clock,
         )
@@ -3736,7 +3956,7 @@ mod tests {
 
     #[test]
     fn run_admission_sends_selected_platform_once() {
-        for (windows, platform) in [(false, "linux"), (true, "windows")] {
+        for platform in ["linux", "windows", "macos"] {
             for (code, response, maintenance) in [
                 (200, r#"{"charged":"trial"}"#, false),
                 (
@@ -3751,7 +3971,7 @@ mod tests {
                     "platform-run",
                     Some("test"),
                     Some("project"),
-                    windows,
+                    platform,
                 );
                 if maintenance {
                     assert!(matches!(result.unwrap(), RunAdmission::Updating(_)));
@@ -3768,7 +3988,7 @@ mod tests {
                 assert_eq!(body["project"], "project");
             }
             for event in ["running", "done", "abandoned"] {
-                let body = hosted_run_event_body(event, Some(0), Some(1.0), None, windows);
+                let body = hosted_run_event_body(event, Some(0), Some(1.0), None, platform);
                 assert_eq!(body["platform"], platform);
                 let mut expected = run_event_body(event, Some(0), Some(1.0), None);
                 expected["platform"] = json!(platform);
@@ -4284,6 +4504,205 @@ mod tests {
     }
 
     #[test]
+    fn macos_scope_is_private_to_credentials_and_both_endpoints() {
+        let account = Creds::new(DEFAULT_API_BASE.into(), "first-account".into()).unwrap();
+        let scope = macos_scope_for(&account).unwrap();
+        assert_eq!(scope.len(), 24);
+        assert!(scope.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(macos_scope_for(&account).unwrap(), scope);
+        for changed in [
+            Creds {
+                key: "second-account".into(),
+                ..account.clone()
+            },
+            Creds {
+                base: "https://other.invalid".into(),
+                ..account.clone()
+            },
+            Creds {
+                build_base: DEFAULT_BUILD_BASE.into(),
+                ..account.clone()
+            },
+        ] {
+            assert_ne!(macos_scope_for(&changed).unwrap(), scope);
+        }
+        assert!(macos_scope_for(&Creds::anonymous(DEFAULT_API_BASE.into()).unwrap()).is_err());
+    }
+
+    const MAC_READY: &str = r#"{
+        "platform":"macos", "target":"aarch64-apple-darwin", "transport":"native_macos_tunnel",
+        "user":"jrbuild", "port":443, "address":"macos-0123456789abcdef0123456789abcdef.jcode.sh",
+        "host_keys":["ssh-ed25519 AAAA"], "ssh_certificate":"not-an-ssh-certificate"
+    }"#;
+
+    #[test]
+    fn macos_ready_and_state_require_a_bound_ssh_relay() {
+        let mut body: Value = serde_json::from_str(MAC_READY).unwrap();
+        let ready = parse_ready_for_platform(&body, "macos").unwrap();
+        assert_eq!(
+            known_hosts(&ready),
+            format!("[{}]:443 ssh-ed25519 AAAA\n", ready.address)
+        );
+        assert!(parse_ready(&body).is_err());
+        body["ready_at"] = json!(1);
+        body["tunnel"] = json!(true);
+        let cached =
+            |v: &Value| state_matches(&serde_json::from_value(v.clone()).unwrap(), "macos");
+        assert!(cached(&body));
+        for (key, value) in [
+            ("platform", json!("linux")),
+            ("target", json!("x86_64-apple-darwin")),
+            ("transport", json!("ssh")),
+            ("user", json!("root")),
+            ("user", json!("other")),
+            ("port", json!(22)),
+            ("address", json!("other.invalid")),
+            (
+                "address",
+                json!("macos-0123456789ABCDEF0123456789abcdef.jcode.sh"),
+            ),
+            ("address", json!("macos-0123456789abcdef.jcode.sh")),
+            (
+                "native",
+                json!({"address":ready.address,"port":443,"server_name":"x.invalid",
+                "certificate_sha256":"a".repeat(64),"key_path":"key","resume_path":"resume"}),
+            ),
+        ] {
+            let mut wrong = body.clone();
+            wrong[key] = value;
+            assert!(parse_ready_for_platform(&wrong, "macos").is_err(), "{key}");
+            assert!(!cached(&wrong), "{key}");
+        }
+        body["tunnel"] = json!(false);
+        assert!(!cached(&body));
+        body["address"] = json!("macos-ssh.jcode.sh");
+        body["user"] = json!("private-builder");
+        assert!(parse_ready_for_platform(&body, "macos").is_ok());
+        body["user"] = json!("root");
+        assert!(parse_ready_for_platform(&body, "macos").is_err());
+    }
+
+    #[test]
+    fn macos_connect_checks_certificate_and_never_negotiates_linux_tls() {
+        let (c, seen) = mock(vec![(200, MAC_READY)]);
+        let err = connect_with_mode(
+            &c,
+            "ssh-ed25519 AAAA",
+            Duration::ZERO,
+            Duration::from_secs(5),
+            ("macos", None),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid macos hosted SSH certificate")
+        );
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&requests[0].body).unwrap(),
+            json!({"platform":"macos", "target":"aarch64-apple-darwin", "public_key":"ssh-ed25519 AAAA"})
+        );
+        assert!(check_macos_mode(None, false, None).is_ok());
+        assert!(check_macos_mode(Some(false), false, Some("on")).is_ok());
+        assert!(check_macos_mode(Some(true), false, None).is_err());
+        assert!(check_macos_mode(None, true, None).is_err());
+        assert!(check_macos_mode(None, false, Some("off")).is_err());
+    }
+
+    #[test]
+    fn macos_ssh_and_rsync_share_one_pinned_certificate_and_no_ambient_identity() {
+        let d = std::env::temp_dir().join(format!("jr mac options {}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let proxy = "'/path with spaces/justrust' __tunnel macos";
+        let make = |proxy| macos_target(&d, "test-builder", "macos-ssh.jcode.sh", proxy);
+        assert!(make(proxy).is_err());
+        std::fs::write(d.join("id_ed25519-cert.pub"), "test-certificate").unwrap();
+        assert!(make("").is_err());
+        let target = make(proxy).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            // Capture the arguments parsed by real rsync, without contacting
+            // any server. The proxy's quotes must reach ssh literally.
+            let capture = d.join("capture");
+            let receipt = d.join("argv");
+            std::fs::write(
+                &capture,
+                "#!/bin/sh\nprintf '%s\\000' \"$@\" >\"$RECEIPT\"\nexit 37\n",
+            )
+            .unwrap();
+            crate::sys::set_mode(&capture, 0o700).unwrap();
+            let shell = target.rsync_shell().replacen(
+                "ssh ",
+                &format!(
+                    "{} ",
+                    crate::remote_sync::rsync_shell_quote(capture.to_str().unwrap())
+                ),
+                1,
+            );
+            let run = Command::new("rsync")
+                .args(["-e", &shell])
+                .env("RECEIPT", &receipt)
+                .arg(&capture)
+                .arg("fixture.invalid:/unused")
+                .output()
+                .unwrap();
+            assert!(!run.status.success());
+            let args = std::fs::read_to_string(receipt).unwrap();
+            assert_eq!(
+                args.split('\0').take(target.opts.len()).collect::<Vec<_>>(),
+                target.opts
+            );
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(target.native.is_none());
+        assert_eq!(&target.opts[..2], ["-F", "none"]);
+        assert_eq!(
+            target
+                .opts
+                .iter()
+                .filter(|o| o.starts_with("ProxyCommand="))
+                .count(),
+            1
+        );
+        for required in [
+            "StrictHostKeyChecking=yes",
+            "IdentitiesOnly=yes",
+            "IdentityFile=none",
+            "IdentityAgent=none",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "ClearAllForwardings=yes",
+            "PubkeyAcceptedAlgorithms=ssh-ed25519-cert-v01@openssh.com",
+            &format!(
+                "CertificateFile=\"{}\"",
+                d.join("id_ed25519-cert.pub")
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+            ),
+            &format!(
+                "UserKnownHostsFile=\"{}\"",
+                d.join("known_hosts")
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+            ),
+            &format!("ProxyCommand={proxy}"),
+        ] {
+            assert!(target.opts.iter().any(|o| o == required), "{required}");
+            assert!(
+                target
+                    .rsync_shell()
+                    .contains(&crate::remote_sync::rsync_shell_quote(required))
+                    || target.rsync_shell().contains(required),
+                "{required}"
+            );
+        }
+    }
+
+    #[test]
     fn windows_requires_explicit_native_transport_target_user_and_certificate() {
         let mut ready: Value = serde_json::from_str(READY).unwrap();
         ready["platform"] = json!("windows");
@@ -4348,10 +4767,10 @@ mod tests {
             assert!(t.opts.contains(&pinned.to_string()), "{pinned}");
         }
         assert_eq!(t.opts[t.opts.len() - 2..], ["-p", "22001"]);
-        // rsync -e gets it shell-quoted as one word.
+        // rsync's -e parser doubles embedded quotes, unlike a POSIX shell.
         assert!(
             t.rsync_shell()
-                .contains("'ProxyCommand='\\''/a b/justrust'\\'' __tunnel'")
+                .contains("'ProxyCommand=''/a b/justrust'' __tunnel'")
         );
         // Old state files (no field) stay direct, and the field round-trips.
         let old: State = serde_json::from_str(

@@ -241,13 +241,70 @@ impl Target {
                 )
             );
         }
+        self.ssh_shell(|arg| {
+            // A quoted relay executable is nested inside ProxyCommand. The
+            // rsync parser needs doubled quotes here, not the shell's '\''.
+            if arg.contains('\'') {
+                crate::remote_sync::rsync_shell_quote(arg)
+            } else {
+                crate::remote_build::shell_quote(arg)
+            }
+        })
+    }
+
+    fn ssh_shell(&self, quote: fn(&str) -> String) -> String {
         let mut s = String::from("ssh");
         for o in &self.opts {
             s.push(' ');
-            s.push_str(&crate::remote_build::shell_quote(o));
+            s.push_str(&quote(o));
         }
         s
     }
+}
+
+/// Private, short socket directory for both the Mac daemon and SSH masters.
+#[cfg(unix)]
+pub(crate) fn macos_socket_dir() -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let base = PathBuf::from(format!("/tmp/justrust-macos-{uid}"));
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&base)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(e.into());
+    }
+    let meta = std::fs::symlink_metadata(&base)?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o777 != 0o700 {
+        bail!(
+            "macOS SSH socket directory is not private: {}",
+            base.display()
+        );
+    }
+    Ok(base)
+}
+
+/// OpenSSH's %C does not distinguish credentials or connect generations. Mac
+/// leases must not ride an older master, even on the same host and Unix uid.
+/// Use a fixed-length name so long homes never fall back to a shared %C path.
+#[cfg(unix)]
+pub(crate) fn macos_control_path(
+    dir: &std::path::Path,
+    destination: &str,
+    certificate: &str,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let base = macos_socket_dir()?;
+    let mut hash = Sha256::new();
+    hash.update(dir.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    hash.update(destination);
+    hash.update([0]);
+    hash.update(certificate);
+    let digest = format!("{:x}", hash.finalize());
+    Ok(format!("{}/cm-{}", base.display(), &digest[..32]))
 }
 
 /// ssh ControlPath for connections from justrust. `%C` expands to 40 hex
@@ -300,11 +357,17 @@ pub fn env_command(refresh: bool) -> Result<()> {
 
 fn env_lines(b: &Backend, t: &Target) -> String {
     use crate::remote_build::shell_quote as q;
+    // `remote env` is evaluated by a POSIX shell, not rsync's -e parser.
+    let shell = if t.native.is_some() {
+        t.rsync_shell()
+    } else {
+        t.ssh_shell(q)
+    };
     format!(
         "JR_REMOTE_KIND={}\nJR_REMOTE_DEST={}\nJR_REMOTE_SSH={}\n",
         b.kind(),
         q(&t.dest),
-        q(&t.rsync_shell())
+        q(&shell)
     )
 }
 
@@ -386,6 +449,28 @@ mod tests {
         let raw_mac = bound("/Users/jonathanfishner/.justrust/remote/hosted/cm-%C");
         assert_eq!(raw_mac, 107);
         assert!(raw_mac >= 104);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn macos_masters_never_alias_across_accounts_leases_or_renewals() {
+        use std::os::unix::fs::MetadataExt;
+        let root = PathBuf::from("/home").join("long".repeat(40));
+        let socket = |scope: &str, destination: &str, cert: &str| {
+            macos_control_path(&root.join(scope), destination, cert).unwrap()
+        };
+        let first = socket("first", "jrbuild@lease1", "cert1");
+        assert_eq!(first, socket("first", "jrbuild@lease1", "cert1"));
+        assert_ne!(first, socket("second", "jrbuild@lease1", "cert1"));
+        assert_ne!(first, socket("first", "jrbuild@lease2", "cert1"));
+        assert_ne!(first, socket("first", "jrbuild@lease1", "cert2"));
+        assert!(!first.contains('%'));
+        assert!(fits_sun_path(first.len() + 17));
+        let dir = macos_socket_dir().unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(dir).unwrap().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]
