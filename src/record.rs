@@ -505,6 +505,22 @@ fn apply_cross_tools(
     if !cfg!(target_os = "linux") || pinned.is_none() {
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if let [target] = requested_targets(args, None).as_slice()
+        && let Some(target) = target
+            .to_str()
+            .filter(|t| crate::darwin_tools::supported(t))
+        && matches!(
+            subcommand(args).as_deref(),
+            Some("build" | "check" | "clippy" | "test")
+        )
+        && let Some(tc) = pinned
+        && std::env::var_os(crate::route::ON_AGENT).is_some()
+    {
+        crate::darwin_cross::apply(cmd, tc, target).map_err(|error| {
+            ToolchainRequired(format!("macOS cross tools unavailable: {error:#}"))
+        })?;
+    }
     if requested_targets(args, std::env::var_os("CARGO_BUILD_TARGET"))
         .iter()
         .any(|target| target.to_str().is_some_and(crate::cross_tools::supported))

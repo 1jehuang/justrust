@@ -515,7 +515,12 @@ pub(crate) fn keyed_env(name: &str) -> bool {
         || name.starts_with("RUSTC_")
         || matches!(
             name,
-            "OUT_DIR" | "SOURCE_DATE_EPOCH" | "LIBRARY_PATH" | "SDKROOT" | "RUST_TARGET_PATH"
+            "OUT_DIR"
+                | "SOURCE_DATE_EPOCH"
+                | "LIBRARY_PATH"
+                | "SDKROOT"
+                | "RUST_TARGET_PATH"
+                | "MACOSX_DEPLOYMENT_TARGET"
         )
 }
 

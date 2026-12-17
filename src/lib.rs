@@ -16,6 +16,10 @@ mod arm64_tools;
 mod buildd;
 mod buildscript;
 mod cross_tools;
+#[cfg(target_os = "linux")]
+mod darwin_cc;
+#[cfg(target_os = "linux")]
+mod darwin_cross;
 mod darwin_tools;
 mod dashboard;
 mod depcache;

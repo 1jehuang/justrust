@@ -155,6 +155,7 @@ fn keyed_env(name: &str) -> bool {
         "RUSTFLAGS",
         "CRATE_CC_NO_DEFAULTS",
         "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
         "LIBRARY_PATH",
         "CPATH",
         "C_INCLUDE_PATH",

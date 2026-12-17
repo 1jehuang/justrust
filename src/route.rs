@@ -155,7 +155,63 @@ fn portable_wasm(args: &[String]) -> bool {
         && !custom_target_dir(args)
 }
 
-fn unsupported_hosted_target(args: &[OsString], env_target: Option<OsString>) -> bool {
+/// Only Linux hosted workers offer portable Darwin compiles. Keep native
+/// Apple Silicon builds and the managed `zigbuild` path separate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DarwinRoute {
+    Other,
+    NativeMac,
+    LinuxCross,
+}
+
+fn darwin_worker() -> Option<&'static str> {
+    let platform = crate::remote_windows::selected_platform().ok()?;
+    // The Linux worker does not receive client output-directory overrides.
+    if platform == "linux"
+        && ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|dir| !dir.is_empty()))
+    {
+        return None;
+    }
+    Some(platform)
+}
+
+fn darwin_route(
+    args: &[String],
+    backend: Option<&Backend>,
+    worker: impl FnOnce() -> Option<&'static str>,
+) -> DarwinRoute {
+    let target = crate::remote_artifacts::build_target(args);
+    if backend != Some(&Backend::Hosted) || !target.is_some_and(crate::darwin_tools::supported) {
+        return DarwinRoute::Other;
+    }
+    match worker() {
+        Some("macos") if target == Some(crate::remote_windows::MACOS_TARGET) => {
+            DarwinRoute::NativeMac
+        }
+        Some("linux") if portable_darwin_command(args) => DarwinRoute::LinuxCross,
+        _ => DarwinRoute::Other,
+    }
+}
+
+fn portable_darwin_command(args: &[String]) -> bool {
+    (matches!(
+        args.first().map(String::as_str),
+        Some("build" | "check" | "clippy")
+    ) || crate::remote_artifacts::test_no_run(args))
+        && !custom_target_dir(args)
+        && !args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| arg == "--config" || arg.starts_with("--config="))
+}
+
+fn unsupported_hosted_target_on(
+    args: &[OsString],
+    env_target: Option<OsString>,
+    darwin: DarwinRoute,
+) -> bool {
     const HOSTED_NATIVE: &str = "x86_64-unknown-linux-gnu";
     let musl_build = args
         .first()
@@ -164,7 +220,7 @@ fn unsupported_hosted_target(args: &[OsString], env_target: Option<OsString>) ->
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    if portable_wasm(&strings) {
+    if darwin == DarwinRoute::LinuxCross || portable_wasm(&strings) {
         return false;
     }
     let windows_compile = crate::remote_artifacts::build_target(&strings)
@@ -182,10 +238,9 @@ fn unsupported_hosted_target(args: &[OsString], env_target: Option<OsString>) ->
                         crate::msvc_tools::supported(t)
                             || crate::arm64_tools::supported(t)
                             || (crate::ios_tools::supported(t) && ios_sdk_selected())
-                            || (t == crate::remote_windows::MACOS_TARGET
-                                && macos_platform_selected())
+                            || darwin == DarwinRoute::NativeMac
                     })
-                    && routable_build(&strings))
+                    && routable_build_on(&strings, darwin))
                 && !(windows_compile && target == crate::cross_tools::WINDOWS_GNU)
                 && !(musl_build
                     && target
@@ -194,14 +249,11 @@ fn unsupported_hosted_target(args: &[OsString], env_target: Option<OsString>) ->
         })
 }
 
-fn macos_platform_selected() -> bool {
-    crate::remote_windows::selected_platform().ok() == Some("macos")
-}
-
 /// A `build` whose outputs can be returned efficiently: optimized native
 /// builds and explicitly managed cross-release targets. Unmanaged cross builds
-/// and debug binaries stay local, except explicit Windows GNU and Wasm builds.
-fn routable_build(args: &[String]) -> bool {
+/// and debug binaries stay local, except explicit Windows GNU, Wasm and
+/// hosted Linux-to-Darwin builds.
+fn routable_build_on(args: &[String], darwin: DarwinRoute) -> bool {
     let zig = args.first().map(String::as_str) == Some("zigbuild");
     if !zig && args.first().map(String::as_str) != Some("build") {
         return false;
@@ -219,13 +271,16 @@ fn routable_build(args: &[String]) -> bool {
         if crate::msvc_tools::supported(target)
             || crate::arm64_tools::supported(target)
             || (crate::ios_tools::supported(target) && ios_sdk_selected())
-            || (target == crate::remote_windows::MACOS_TARGET && macos_platform_selected())
+            || darwin == DarwinRoute::NativeMac
         {
             let os: Vec<OsString> = args.iter().map(OsString::from).collect();
             return crate::slots::profile_dir(&os).file_name()
                 != Some(std::ffi::OsStr::new("debug"));
         }
-        if target == crate::cross_tools::WINDOWS_GNU || target == crate::remote_artifacts::WASM {
+        if target == crate::cross_tools::WINDOWS_GNU
+            || target == crate::remote_artifacts::WASM
+            || darwin == DarwinRoute::LinuxCross
+        {
             // Explicit cross artifacts are requested locally even for debug.
             return true;
         }
@@ -317,8 +372,9 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
 /// The routing decision for `args` (subcommand first) run in `cwd`, from
 /// the index entries. `client_wall` gives what the caller waited for a
 /// remote entry. Pure, so it can be tested with synthetic history.
-pub fn decide(
+fn decide(
     args: &[String],
+    build: bool,
     cwd: &str,
     entries: &[IndexEntry],
     client_wall: &dyn Fn(&IndexEntry) -> f64,
@@ -327,7 +383,6 @@ pub fn decide(
     let Some(sub) = args.first() else {
         return Choice::Local("no subcommand".into());
     };
-    let build = routable_build(args);
     if !routable(sub) && !build {
         return Choice::Local(local_only(sub, args));
     }
@@ -848,14 +903,16 @@ pub fn maybe_remote(full: &[OsString]) {
     let Some(sub) = args.first() else { return };
     let backend = remote_backend::load();
     let is_ssh_backend = matches!(backend, Some(Backend::Ssh { .. }));
+    let darwin = darwin_route(&args, backend.as_ref(), darwin_worker);
     // Native checks and tests must see the local OS unless explicitly forced.
     let compatible = cfg!(target_os = "linux")
         || is_ssh_backend
+        || darwin == DarwinRoute::LinuxCross
         || (backend == Some(Backend::Hosted) && portable_wasm(&args));
     if !compatible && m != Mode::Force {
         return say_local("remote machines build for Linux, this host is not Linux");
     }
-    let build = routable_build(&args);
+    let build = routable_build_on(&args, darwin);
     let compile_only = crate::remote_artifacts::test_no_run(&args);
     if (build || compile_only)
         && is_ssh_backend
@@ -887,7 +944,7 @@ pub fn maybe_remote(full: &[OsString]) {
         return say_local("no remote machine configured");
     };
     if backend == Backend::Hosted
-        && unsupported_hosted_target(full, std::env::var_os("CARGO_BUILD_TARGET"))
+        && unsupported_hosted_target_on(full, std::env::var_os("CARGO_BUILD_TARGET"), darwin)
     {
         if m == Mode::Force {
             eprintln!(
@@ -965,7 +1022,7 @@ pub fn maybe_remote(full: &[OsString]) {
             why
         } else {
             match cold_rule(
-                decide(&args, &cwd, &entries, &remote_client_wall, now),
+                decide(&args, build, &cwd, &entries, &remote_client_wall, now),
                 cold,
             ) {
                 Choice::Local(why) => {
@@ -1073,6 +1130,22 @@ pub fn maybe_remote(full: &[OsString]) {
 mod tests {
     use super::*;
 
+    fn linux_darwin_route(args: &[String]) -> DarwinRoute {
+        darwin_route(args, Some(&Backend::Hosted), || Some("linux"))
+    }
+
+    fn routable_build(args: &[String]) -> bool {
+        routable_build_on(args, linux_darwin_route(args))
+    }
+
+    fn unsupported_hosted_target(args: &[OsString], env_target: Option<OsString>) -> bool {
+        let strings: Vec<_> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        unsupported_hosted_target_on(args, env_target, linux_darwin_route(&strings))
+    }
+
     #[test]
     fn custom_target_directory_has_an_actionable_local_reason() {
         for flag in [
@@ -1089,7 +1162,14 @@ mod tests {
             assert!(expected.contains("--target-dir"));
             assert!(expected.contains("--remote"));
             assert_eq!(
-                decide(&args, "/scratch/project", &[], &|e| e.wall, 0.0),
+                decide(
+                    &args,
+                    routable_build(&args),
+                    "/scratch/project",
+                    &[],
+                    &|e| e.wall,
+                    0.0
+                ),
                 Choice::Local(expected)
             );
         }
@@ -1176,6 +1256,95 @@ mod tests {
         ];
         assert!(portable_wasm(&args));
         assert!(routable_build(&args));
+    }
+
+    #[test]
+    fn linux_hosted_darwin_is_portable_for_compile_only_commands() {
+        for target in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
+            let flag = format!("--target={target}");
+            for args in [
+                vec!["check", "--target", target],
+                vec!["clippy", &flag, "--", "-Dwarnings"],
+                vec!["build", &flag],
+                vec!["build", "--release", "--target", target],
+                vec!["test", "--no-run", &flag],
+                vec!["test", &flag, "--no-run", "--", "--config=ignored"],
+            ] {
+                let strings = a(&args);
+                let os: Vec<_> = args.iter().map(OsString::from).collect();
+                assert_eq!(
+                    linux_darwin_route(&strings),
+                    DarwinRoute::LinuxCross,
+                    "{args:?}"
+                );
+                assert!(!unsupported_hosted_target(&os, None), "{args:?}");
+                assert_eq!(routable_build(&strings), args[0] == "build", "{args:?}");
+                assert!(
+                    is_remote(&run(&args, &[e(&args, 20.0, false, 10.0)])),
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn darwin_requires_one_explicit_target_and_no_redirection_or_execution() {
+        let arm = "--target=aarch64-apple-darwin";
+        for args in [
+            vec!["check", arm, arm],
+            vec!["build", arm, "--target", "x86_64-apple-darwin"],
+            vec!["clippy", arm, "--target=x86_64-unknown-linux-gnu"],
+            vec!["build", arm, "--target"],
+            vec!["build", "--release", arm, "--config", "custom.toml"],
+            vec!["check", arm, "--config=build.target='custom.json'"],
+            vec!["test", "--no-run", arm, "--target-dir", "out"],
+            vec!["build", arm, "--target-dir=out"],
+            vec!["test", arm],
+            vec!["test", arm, "--", "--no-run"],
+            vec!["run", arm],
+            vec!["check", "--target=i686-apple-darwin"],
+        ] {
+            let os: Vec<_> = args.iter().map(OsString::from).collect();
+            assert_eq!(
+                linux_darwin_route(&a(&args)),
+                DarwinRoute::Other,
+                "{args:?}"
+            );
+            assert!(unsupported_hosted_target(&os, None), "{args:?}");
+            assert!(!routable_build(&a(&args)), "{args:?}");
+        }
+        for sub in ["check", "clippy", "build", "test"] {
+            assert!(unsupported_hosted_target(
+                &[sub.into()],
+                Some("aarch64-apple-darwin".into())
+            ));
+        }
+        assert_eq!(
+            linux_darwin_route(&a(&["check", "--", arm])),
+            DarwinRoute::Other
+        );
+    }
+
+    #[test]
+    fn darwin_cross_builds_only_use_the_linux_hosted_worker() {
+        let args = a(&["build", "--release", "--target=x86_64-apple-darwin"]);
+        let ssh = Backend::Ssh {
+            host: "host".into(),
+            opts: vec![],
+        };
+        for backend in [None, Some(&Backend::Aws), Some(&ssh)] {
+            let route = darwin_route(&args, backend, || Some("linux"));
+            assert_eq!(route, DarwinRoute::Other);
+            assert!(!routable_build_on(&args, route));
+        }
+        for worker in [None, Some("windows"), Some("macos")] {
+            let route = darwin_route(&args, Some(&Backend::Hosted), || worker);
+            assert_eq!(route, DarwinRoute::Other);
+            assert!(!routable_build_on(&args, route));
+        }
+        let zig = a(&["zigbuild", "--release", "--target=x86_64-apple-darwin"]);
+        assert_eq!(linux_darwin_route(&zig), DarwinRoute::Other);
+        assert!(routable_build(&zig));
     }
 
     #[test]
@@ -1436,8 +1605,10 @@ mod tests {
 
     fn run(args: &[&str], entries: &[IndexEntry]) -> Choice {
         // Remote client wall = index wall + fixed overhead.
+        let args = a(args);
         decide(
-            &a(args),
+            &args,
+            routable_build(&args),
             CWD,
             entries,
             &|e| e.wall + REMOTE_OVERHEAD_SECS,
@@ -1645,26 +1816,14 @@ mod tests {
 
     #[test]
     fn macos_platform_release_build_is_routable() {
-        let prev = std::env::var_os("JUSTRUST_HOST_PLATFORM");
-        unsafe { std::env::set_var("JUSTRUST_HOST_PLATFORM", "macos") };
-        let release_args: Vec<String> = [
-            "build",
-            "--release",
-            "--target",
-            crate::remote_windows::MACOS_TARGET,
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        let debug_args: Vec<String> = ["build", "--target", crate::remote_windows::MACOS_TARGET]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        assert!(routable_build(&release_args));
-        assert!(!routable_build(&debug_args));
-        match prev {
-            Some(v) => unsafe { std::env::set_var("JUSTRUST_HOST_PLATFORM", v) },
-            None => unsafe { std::env::remove_var("JUSTRUST_HOST_PLATFORM") },
+        let target = crate::remote_windows::MACOS_TARGET;
+        for args in [
+            a(&["build", "--release", "--target", target]),
+            a(&["build", "--target", target]),
+        ] {
+            let route = darwin_route(&args, Some(&Backend::Hosted), || Some("macos"));
+            assert_eq!(route, DarwinRoute::NativeMac);
+            assert_eq!(routable_build_on(&args, route), args[1] == "--release");
         }
     }
 }

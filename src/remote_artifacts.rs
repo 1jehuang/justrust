@@ -134,6 +134,13 @@ fn is_hashed(n: &str) -> bool {
         .is_some_and(|(_, h)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+fn library_name(name: &str) -> bool {
+    name.ends_with(".so")
+        || name.contains(".so.")
+        || name.ends_with(".dylib")
+        || name.ends_with(".dll")
+}
+
 /// An uplifted artifact worth bringing back: an executable or a shared
 /// library, not a dep-info file, rlib, or our own temp files.
 fn artifact_name(n: &str, mode: u32) -> bool {
@@ -144,13 +151,7 @@ fn artifact_name(n: &str, mode: u32) -> bool {
     {
         return false;
     }
-    n.ends_with(".wasm")
-        || n.ends_with(".so")
-        || n.contains(".so.")
-        || n.ends_with(".dylib")
-        || n.ends_with(".exe")
-        || n.ends_with(".dll")
-        || mode & 0o111 != 0
+    n.ends_with(".wasm") || n.ends_with(".exe") || library_name(n) || mode & 0o111 != 0
 }
 
 /// Artifacts in a profile dir: top-level files and `examples/`.
@@ -254,10 +255,7 @@ fn build_candidates(dir: &Path, args: &[String]) -> Vec<(String, std::fs::Metada
                 bins.contains(name)
                     // Native binaries may require libraries emitted alongside
                     // them, including Cargo's Rust dynamic libraries.
-                    || name.ends_with(".so")
-                    || name.contains(".so.")
-                    || name.ends_with(".dylib")
-                    || name.ends_with(".dll")
+                    || library_name(name)
             })
         })
         .collect()
@@ -389,7 +387,11 @@ fn selected_tests(dir: &Path, output: &str, windows: bool) -> Result<Vec<serde_j
             .strip_prefix(dir)
             .context("selected executable outside target directory")?;
         let name = relative.to_str().context("non-UTF-8 test executable")?;
-        if !safe_name(name) || !path.is_file() || path.canonicalize()? != root.join(relative) {
+        if !safe_name(name)
+            || library_name(name)
+            || !path.is_file()
+            || path.canonicalize()? != root.join(relative)
+        {
             bail!("unsafe selected test executable {executable:?}");
         }
         if windows {
@@ -947,6 +949,10 @@ fn identical_artifact(a: &Path, b: &Path) -> std::io::Result<bool> {
     Ok(a_file.read(&mut a_buf[..1])? == 0 && b_file.read(&mut b_buf[..1])? == 0)
 }
 
+#[cfg(test)]
+#[path = "remote_artifacts_darwin_tests.rs"]
+mod darwin_tests;
+
 #[cfg(all(test, unix))]
 #[path = "remote_artifacts_transfer_tests.rs"]
 mod transfer_tests;
@@ -1002,6 +1008,9 @@ fn have_list(dir: &Path, records: &BTreeMap<String, Record>) -> Vec<Have> {
 }
 
 fn recorded_have_list(dir: &Path, records: &BTreeMap<String, Record>) -> Vec<Have> {
+    let Ok(root) = dir.canonicalize() else {
+        return Vec::new();
+    };
     records
         .iter()
         .filter_map(|(path, record)| {
@@ -1010,10 +1019,11 @@ fn recorded_have_list(dir: &Path, records: &BTreeMap<String, Record>) -> Vec<Hav
             if !safe_name(name) {
                 return None;
             }
-            let metadata = path.metadata().ok()?;
+            let metadata = path.symlink_metadata().ok()?;
             if !metadata.is_file()
                 || metadata.len() != record.size
                 || mtime_of(&metadata) != record.mtime
+                || path.canonicalize().ok()? != root.join(name)
             {
                 return None;
             }
@@ -1061,20 +1071,26 @@ fn check_libs(p: &Path) -> Result<()> {
     Ok(())
 }
 
+fn macos_target(arch: &str) -> Result<&'static str> {
+    match arch {
+        "aarch64" => Ok("aarch64-apple-darwin"),
+        "x86_64" => Ok("x86_64-apple-darwin"),
+        _ => bail!("unsupported macOS architecture {arch}"),
+    }
+}
+
 fn check_native_test(data: &[u8]) -> Result<()> {
     use object::{Object, ObjectKind};
+    if cfg!(target_os = "macos") {
+        return check_darwin(data, macos_target(std::env::consts::ARCH)?);
+    }
     let file = object::File::parse(data).context("selected test is not a native executable")?;
     let expected = match std::env::consts::ARCH {
         "x86_64" => object::Architecture::X86_64,
         "aarch64" => object::Architecture::Aarch64,
         arch => bail!("unsupported native test architecture {arch}"),
     };
-    let expected_format = if cfg!(target_os = "macos") {
-        object::BinaryFormat::MachO
-    } else {
-        object::BinaryFormat::Elf
-    };
-    if file.format() != expected_format
+    if file.format() != object::BinaryFormat::Elf
         || file.architecture() != expected
         || !matches!(file.kind(), ObjectKind::Executable | ObjectKind::Dynamic)
     {
@@ -1116,29 +1132,111 @@ fn check_windows(data: &[u8], executable: bool) -> Result<()> {
     check_windows_for_target(data, executable, crate::cross_tools::WINDOWS_GNU)
 }
 
-fn check_darwin(data: &[u8], target: &str) -> Result<()> {
-    use object::{Object, ObjectKind, ObjectSection, ObjectSegment};
-    let expected = match target {
-        "aarch64-apple-darwin" => object::Architecture::Aarch64,
-        "x86_64-apple-darwin" => object::Architecture::X86_64,
-        "aarch64-apple-ios" => object::Architecture::Aarch64,
-        _ => bail!("unsupported Darwin artifact target"),
+/// A runnable image only. In particular a selected test is never a dylib,
+/// even when its remote filename suggests otherwise.
+pub(crate) fn check_darwin(data: &[u8], target: &str) -> Result<()> {
+    check_darwin_image(data, target, object::ObjectKind::Executable)
+}
+
+fn check_darwin_image(data: &[u8], target: &str, kind: object::ObjectKind) -> Result<()> {
+    use object::macho;
+    use object::read::macho::{LoadCommandVariant, MachOFile64, Section, Segment};
+    use object::{Architecture, LittleEndian, Object, ObjectKind};
+
+    let (arch, platform) = match target {
+        "aarch64-apple-darwin" => (Architecture::Aarch64, macho::PLATFORM_MACOS),
+        "x86_64-apple-darwin" => (Architecture::X86_64, macho::PLATFORM_MACOS),
+        "aarch64-apple-ios" => (Architecture::Aarch64, macho::PLATFORM_IOS),
+        _ => bail!("unsupported Darwin artifact target {target}"),
     };
-    let file = object::File::parse(data).context("expected Mach-O artifact")?;
-    if file.format() != object::BinaryFormat::MachO
-        || file.architecture() != expected
-        || !file.is_64()
-        || file.kind() != ObjectKind::Executable
-        || file.entry() == 0
-        || file.segments().next().is_none()
-    {
-        bail!("artifact is not a matching Mach-O executable for {target}");
+    let file = MachOFile64::<LittleEndian>::parse(data).context("expected Mach-O 64 artifact")?;
+    if file.architecture() != arch || file.kind() != kind {
+        bail!("artifact is not a matching Mach-O {kind:?} for {target}");
     }
-    for section in file.sections() {
-        section.data().context("invalid Mach-O section extent")?;
+    let endian = file.endian();
+    let header = file.macho_header();
+    let command_size = header.sizeofcmds.get(endian);
+    let header_end = size_of_val(header) as u64 + u64::from(command_size);
+    let entry = file.entry(); // LC_MAIN is a file offset, not a virtual address.
+    let mut has_code = false;
+    let mut has_platform = false;
+    let mut consumed = 0;
+    // The generic object reader can stop at a malformed load command. Walk
+    // the entire table, including any platform declarations after the first.
+    for command in file.macho_load_commands()? {
+        let command = command?;
+        if !command.cmdsize().is_multiple_of(8) {
+            bail!("misaligned Mach-O load command");
+        }
+        consumed += command.cmdsize();
+        let declared = match command.variant()? {
+            LoadCommandVariant::BuildVersion(version) => {
+                let tools = u64::from(version.ntools.get(endian));
+                if u64::from(command.cmdsize()) != size_of_val(version) as u64 + 8 * tools {
+                    bail!("invalid Mach-O build version tool table");
+                }
+                version.platform.get(endian)
+            }
+            LoadCommandVariant::VersionMin(version) => {
+                if command.cmdsize() as usize != size_of_val(version) {
+                    bail!("invalid Mach-O minimum version command");
+                }
+                match command.cmd() {
+                    macho::LC_VERSION_MIN_MACOSX => macho::PLATFORM_MACOS,
+                    macho::LC_VERSION_MIN_IPHONEOS => macho::PLATFORM_IOS,
+                    _ => bail!("Mach-O platform does not match {target}"),
+                }
+            }
+            LoadCommandVariant::Segment32(..) => bail!("32-bit segment in Mach-O 64 artifact"),
+            LoadCommandVariant::Segment64(segment, table) => {
+                let (offset, size) = segment.file_range(endian);
+                let end = offset
+                    .checked_add(size)
+                    .filter(|&end| end <= data.len() as u64)
+                    .context("invalid Mach-O segment extent")?;
+                let addr = segment.vmaddr.get(endian);
+                let vm_size = segment.vmsize.get(endian);
+                let vm_end = addr
+                    .checked_add(vm_size)
+                    .filter(|_| size <= vm_size)
+                    .context("invalid Mach-O segment mapping")?;
+                let sections = segment.sections(endian, table)?;
+                if size_of_val(sections) != table.len() {
+                    bail!("invalid Mach-O section table");
+                }
+                for section in sections {
+                    let start = section.addr.get(endian);
+                    // Zero-fill sections occupy VM space but no file bytes.
+                    if start < addr
+                        || start
+                            .checked_add(section.size.get(endian))
+                            .is_none_or(|s| s > vm_end)
+                        || section.file_range(endian).is_some_and(|(pos, len)| {
+                            pos < offset || pos.checked_add(len).is_none_or(|s| s > end)
+                        })
+                    {
+                        bail!("invalid Mach-O section extent");
+                    }
+                }
+                if segment.initprot.get(endian) & macho::VM_PROT_EXECUTE != 0 {
+                    let code = offset.max(header_end)..end;
+                    has_code |= if kind == ObjectKind::Executable {
+                        code.contains(&entry)
+                    } else {
+                        !code.is_empty()
+                    };
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if declared != platform {
+            bail!("Mach-O platform does not match {target}");
+        }
+        has_platform = true;
     }
-    for segment in file.segments() {
-        segment.data().context("invalid Mach-O segment extent")?;
+    if consumed != command_size || !has_platform || !has_code {
+        bail!("invalid Mach-O load commands, platform or executable segment for {target}");
     }
     Ok(())
 }
@@ -1199,6 +1297,7 @@ fn check_glibc_version(version: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 enum Validation<'a> {
     Wasm,
     NativeBuild,
@@ -1207,8 +1306,76 @@ enum Validation<'a> {
     Test,
     WindowsBuild(&'a str),
     WindowsTest(&'a str),
-    Darwin(&'a str),
+    DarwinBuild(&'a str),
+    DarwinTest(&'a str),
     Arm64,
+}
+
+impl<'a> Validation<'a> {
+    fn for_target(target: Option<&'a str>, test: bool) -> Self {
+        match target {
+            Some(t) if t == crate::cross_tools::WINDOWS_GNU || crate::msvc_tools::supported(t) => {
+                if test {
+                    Self::WindowsTest(t)
+                } else {
+                    Self::WindowsBuild(t)
+                }
+            }
+            Some(t) if crate::darwin_tools::supported(t) || crate::ios_tools::supported(t) => {
+                if test {
+                    Self::DarwinTest(t)
+                } else {
+                    Self::DarwinBuild(t)
+                }
+            }
+            _ if test => Self::Test,
+            Some(WASM) => Self::Wasm,
+            Some(t) if musl_target(t) => Self::Musl(t),
+            Some(t) if glibc_target(t) => Self::Glibc217,
+            Some(t) if crate::arm64_tools::supported(t) => Self::Arm64,
+            _ => Self::NativeBuild,
+        }
+    }
+
+    fn is_test(self) -> bool {
+        matches!(
+            self,
+            Self::Test | Self::WindowsTest(_) | Self::DarwinTest(_)
+        )
+    }
+
+    fn check_test_mode(self, mode: u32) -> Result<()> {
+        if matches!(self, Self::Test | Self::DarwinTest(_)) && mode & 0o111 == 0 {
+            bail!("selected test artifact is not executable");
+        }
+        Ok(())
+    }
+
+    /// Use the same target and artifact role for new frames and cache hits.
+    fn check(self, name: &str, data: &[u8]) -> Result<()> {
+        if self.is_test() && library_name(name) {
+            bail!("selected test artifact has a library name: {name}");
+        }
+        match self {
+            Self::Wasm => check_wasm(name, data),
+            Self::Glibc217 => check_glibc_217(data),
+            Self::Test => check_native_test(data),
+            Self::Musl(target) => check_static_musl(data, target),
+            Self::WindowsBuild(target) => {
+                check_windows_for_target(data, name.ends_with(".exe"), target)
+            }
+            Self::WindowsTest(_) if !name.ends_with(".exe") => {
+                bail!("selected Windows test is not an .exe")
+            }
+            Self::WindowsTest(target) => check_windows_for_target(data, true, target),
+            Self::DarwinBuild(target) if name.ends_with(".dylib") => {
+                check_darwin_image(data, target, object::ObjectKind::Dynamic)
+            }
+            Self::DarwinBuild(target) | Self::DarwinTest(target) => check_darwin(data, target),
+            Self::Arm64 => crate::arm64_tools::validate_artifact(data),
+            Self::NativeBuild => Ok(()), // Checked by path with check_libs.
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1263,14 +1430,26 @@ fn apply_frame(
     validation: Validation<'_>,
 ) -> Result<PathBuf> {
     let patch = from.is_some();
-    let compile_only = matches!(validation, Validation::Test | Validation::WindowsTest(_));
     if !safe_name(name) {
         bail!("unsafe artifact name {name:?}");
+    }
+    if validation.is_test() {
+        validation.check_test_mode(mode)?;
+        // Check before create_dir_all, which would otherwise follow a symlink
+        // and create missing directories outside the target tree. A symlink at
+        // the leaf would also redirect a same-name delta basis.
+        let mut part = dir.to_path_buf();
+        for component in Path::new(name).components() {
+            part.push(component);
+            if part.is_symlink() {
+                bail!("unsafe selected test destination {name:?}");
+            }
+        }
     }
     let dst = dir.join(name);
     let parent = dst.parent().context("no parent")?;
     std::fs::create_dir_all(parent)?;
-    if compile_only && !parent.canonicalize()?.starts_with(dir.canonicalize()?) {
+    if validation.is_test() && !parent.canonicalize()?.starts_with(dir.canonicalize()?) {
         bail!("selected test destination escapes target directory");
     }
     let file = dst.file_name().context("no file name")?.to_string_lossy();
@@ -1351,23 +1530,11 @@ fn apply_frame(
             owned = std::fs::read(&tmp)?;
             &owned
         };
-        match validation {
-            Validation::Wasm => check_wasm(name, bytes)?,
-            Validation::Glibc217 => check_glibc_217(bytes)?,
-            Validation::Test => check_native_test(bytes)?,
-            Validation::Musl(target) => check_static_musl(bytes, target)?,
-            Validation::WindowsBuild(target) => {
-                check_windows_for_target(bytes, name.ends_with(".exe"), target)?
-            }
-            Validation::WindowsTest(target) => check_windows_for_target(bytes, true, target)?,
-            Validation::Darwin(target) => check_darwin(bytes, target)?,
-            Validation::Arm64 => crate::arm64_tools::validate_artifact(bytes)?,
-            Validation::NativeBuild
-                if mode & 0o111 != 0 || name.contains(".so") || name.ends_with(".dylib") =>
-            {
-                check_libs(&tmp)?
-            }
-            Validation::NativeBuild => (),
+        validation.check(name, bytes)?;
+        if matches!(validation, Validation::NativeBuild)
+            && (mode & 0o111 != 0 || name.contains(".so") || name.ends_with(".dylib"))
+        {
+            check_libs(&tmp)?;
         }
         std::fs::rename(&tmp, &dst)?;
         crate::e2e::note(
@@ -1423,6 +1590,48 @@ pub(crate) fn fetch_tests(
     run_id: &str,
 ) -> Result<(String, Vec<serde_json::Value>)> {
     retry_full(|| fetch_inner(args, start, Some(run_id)))
+}
+
+/// Selected tests may have no File frame only when we advertised this copy.
+/// Check the final path even for fresh frames, and validate reused bytes just
+/// as we would before publishing a transfer. A bad basis gets one full retry.
+fn verify_selected_test(
+    dir: &Path,
+    path: &Path,
+    validation: Validation<'_>,
+    have: &[Have],
+    streamed: &std::collections::HashSet<String>,
+) -> Result<()> {
+    let name = path
+        .strip_prefix(dir)?
+        .to_str()
+        .context("invalid test path")?;
+    if !safe_name(name) || !path.is_file() || path.canonicalize()? != dir.canonicalize()?.join(name)
+    {
+        bail!(
+            "missing or unsafe selected test executable: {}",
+            path.display()
+        );
+    }
+    if streamed.contains(name) {
+        return Ok(());
+    }
+    let offered = have
+        .iter()
+        .find(|h| h.name == name && h.id.is_some())
+        .with_context(|| format!("selected test executable was not downloaded: {name}"))?;
+    let metadata = path.metadata()?;
+    if mtime_of(&metadata) != offered.mtime {
+        bail!("cached selected test changed (delta): {name}");
+    }
+    if cfg!(unix) {
+        validation
+            .check_test_mode(crate::sys::mode(&metadata, path))
+            .context("invalid cached selected test mode (delta)")?;
+    }
+    validation
+        .check(name, &std::fs::read(path)?)
+        .with_context(|| format!("invalid cached selected test (delta): {name}"))
 }
 
 fn artifact_command(toolchain: Option<&str>) -> String {
@@ -1483,19 +1692,11 @@ fn fetch_inner(
     } else {
         profile_dir(&cwd, args)?
     };
-    let wasm = build_target(args) == Some(WASM) && test_run.is_none();
-    let musl = build_target(args).filter(|target| musl_target(target));
-    let glibc = build_target(args).is_some_and(glibc_target);
-    let windows = build_target(args).filter(|target| {
-        *target == crate::cross_tools::WINDOWS_GNU || crate::msvc_tools::supported(target)
-    });
-    let darwin = build_target(args).filter(|target| {
-        crate::darwin_tools::supported(target) || crate::ios_tools::supported(target)
-    });
-    let arm64 = build_target(args).is_some_and(crate::arm64_tools::supported);
+    let target = build_target(args);
+    let mut validation = Validation::for_target(target, test_run.is_some());
     // An untargeted build on an ssh machine with another OS or CPU yields that
     // machine's executables. A newer file built here is a different program.
-    let foreign = build_target(args).is_none()
+    let foreign = target.is_none()
         && matches!(
             crate::remote_backend::load(),
             Some(crate::remote_backend::Backend::Ssh { ref host, ref opts })
@@ -1510,38 +1711,18 @@ fn fetch_inner(
         have_list(&dir, &records)
     }
     .into_iter()
+    .filter(|_| !FORCE_FULL.load(std::sync::atomic::Ordering::Relaxed))
+    .filter(|h| (matches!(validation, Validation::NativeBuild) && !foreign) || h.id.is_some())
     .filter(|h| {
-        (!wasm
-            && musl.is_none()
-            && windows.is_none()
-            && !glibc
-            && darwin.is_none()
-            && !arm64
-            && !foreign)
-            || h.id.is_some()
-    })
-    .filter(|h| {
-        if !wasm && !glibc && darwin.is_none() && !arm64 && windows.is_none() {
+        // Only the manifest tells us which cached tests are being reused.
+        // Validate those below, not every binary in this target directory.
+        if validation.is_test()
+            || matches!(validation, Validation::NativeBuild | Validation::Musl(_))
+        {
             return true;
         }
-        let validate = |data: &[u8]| {
-            if wasm {
-                check_wasm(&h.name, data)
-            } else if glibc {
-                check_glibc_217(data)
-            } else if let Some(target) = darwin {
-                check_darwin(data, target)
-            } else if arm64 {
-                crate::arm64_tools::validate_artifact(data)
-            } else if let Some(target) = windows {
-                check_windows_for_target(data, h.name.ends_with(".exe"), target)
-            } else {
-                Ok(())
-            }
-        };
-        std::fs::read(dir.join(&h.name)).is_ok_and(|data| validate(&data).is_ok())
+        std::fs::read(dir.join(&h.name)).is_ok_and(|data| validation.check(&h.name, &data).is_ok())
     })
-    .filter(|_| !FORCE_FULL.load(std::sync::atomic::Ordering::Relaxed))
     .collect();
     let backend = crate::remote_backend::load().context("no remote machine configured")?;
     let is_ssh_backend = matches!(backend, crate::remote_backend::Backend::Ssh { .. });
@@ -1581,7 +1762,6 @@ fn fetch_inner(
     let mut patched = 0;
     let mut bytes = 0u64;
     let mut remote_dir = None;
-    let mut remote_darwin_target: Option<&'static str> = None;
     let mut selected = None;
     let mut streamed: std::collections::HashSet<String> = Default::default();
     let requested = Instant::now();
@@ -1604,25 +1784,14 @@ fn fetch_inner(
             }
             match frame {
                 Frame::Hello { arch, os, dir } => {
-                    let cross_darwin_ssh = !wasm
+                    if matches!(validation, Validation::NativeBuild)
                         && is_ssh_backend
-                        && test_run.is_none()
                         && os == "macos"
-                        && std::env::consts::OS != "macos";
-                    if cross_darwin_ssh {
-                        remote_darwin_target = match arch.as_str() {
-                            "aarch64" => Some("aarch64-apple-darwin"),
-                            "x86_64" => Some("x86_64-apple-darwin"),
-                            _ => None,
-                        };
+                        && std::env::consts::OS != "macos"
+                    {
+                        validation = Validation::DarwinBuild(macos_target(&arch)?);
                     }
-                    if musl.is_none()
-                        && windows.is_none()
-                        && !glibc
-                        && darwin.is_none()
-                        && !arm64
-                        && remote_darwin_target.is_none()
-                        && !wasm
+                    if matches!(validation, Validation::NativeBuild | Validation::Test)
                         && arch != std::env::consts::ARCH
                     {
                         bail!(
@@ -1705,27 +1874,6 @@ fn fetch_inner(
                     {
                         bail!("unselected test artifact {name:?}");
                     }
-                    let validation = if wasm {
-                        Validation::Wasm
-                    } else if let Some(target) = windows {
-                        if test_run.is_some() {
-                            Validation::WindowsTest(target)
-                        } else {
-                            Validation::WindowsBuild(target)
-                        }
-                    } else if let Some(target) = darwin.or(remote_darwin_target) {
-                        Validation::Darwin(target)
-                    } else if arm64 {
-                        Validation::Arm64
-                    } else if test_run.is_some() {
-                        Validation::Test
-                    } else if let Some(target) = musl {
-                        Validation::Musl(target)
-                    } else if glibc {
-                        Validation::Glibc217
-                    } else {
-                        Validation::NativeBuild
-                    };
                     // A base must be a file this stream already wrote and
                     // verified, never anything else in the target dir.
                     let from = match (&base, patch) {
@@ -1831,12 +1979,7 @@ fn fetch_inner(
                     .as_str()
                     .context("missing local executable")?,
             );
-            if !path.is_file() {
-                bail!(
-                    "selected test executable was not downloaded: {}",
-                    path.display()
-                );
-            }
+            verify_selected_test(&dir, path, validation, &req.have, &streamed)?;
         }
         artifacts
     } else {
@@ -2248,60 +2391,6 @@ mod tests {
                 .is_err()
         );
         assert!(check_windows_for_target(&arm, true, "untrusted-target").is_err());
-    }
-
-    fn macho_fixture(cpu: u32) -> Vec<u8> {
-        let mut bytes = vec![0u8; 209];
-        for (offset, value) in [
-            (0, 0xfeedfacfu32),
-            (4, cpu),
-            (8, 3),
-            (12, 2),
-            (16, 2),
-            (20, 176),
-            (32, 0x19),
-            (36, 152),
-            (88, 5),
-            (92, 5),
-            (96, 1),
-            (152, 208),
-            (184, 0x80000028),
-            (188, 24),
-        ] {
-            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        bytes[40..46].copy_from_slice(b"__TEXT");
-        bytes[64..72].copy_from_slice(&4096u64.to_le_bytes());
-        bytes[80..88].copy_from_slice(&209u64.to_le_bytes());
-        bytes[104..110].copy_from_slice(b"__text");
-        bytes[120..126].copy_from_slice(b"__TEXT");
-        bytes[136..144].copy_from_slice(&208u64.to_le_bytes());
-        bytes[144..152].copy_from_slice(&1u64.to_le_bytes());
-        bytes[192..200].copy_from_slice(&208u64.to_le_bytes());
-        bytes
-    }
-
-    #[test]
-    fn darwin_requires_matching_executable_and_valid_segment_extents() {
-        for (cpu, target, other) in [
-            (0x01000007, "x86_64-apple-darwin", "aarch64-apple-darwin"),
-            (0x0100000c, "aarch64-apple-darwin", "x86_64-apple-darwin"),
-        ] {
-            let image = macho_fixture(cpu);
-            check_darwin(&image, target).unwrap();
-            assert!(check_darwin(&image, other).is_err());
-            assert!(check_darwin(&image[..208], target).is_err());
-        }
-        assert!(check_darwin(b"not a Mach-O", "x86_64-apple-darwin").is_err());
-    }
-
-    #[test]
-    fn darwin_accepts_segments_without_sections() {
-        // Real executables start with __PAGEZERO (nsects 0). object must not
-        // reject its empty section table on alignment grounds.
-        let mut image = macho_fixture(0x0100000c);
-        image[96..100].copy_from_slice(&0u32.to_le_bytes());
-        check_darwin(&image, "aarch64-apple-ios").unwrap();
     }
 
     #[cfg(unix)]
