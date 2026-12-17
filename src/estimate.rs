@@ -253,6 +253,14 @@ fn resident_dir_has_warm_socket(dir: &Path, now: f64) -> bool {
 /// multi-crate `.rs` edit, >`MAX_DIRTY_RS_FILES` edits, or budget exceeded.
 pub fn scan_dirty_scope(root: &Path, since_epoch_secs: f64) -> DirtyScope {
     let deadline = Instant::now() + MAX_SCAN_DURATION;
+    scan_dirty_scope_until(root, since_epoch_secs, || Instant::now() >= deadline)
+}
+
+fn scan_dirty_scope_until(
+    root: &Path,
+    since_epoch_secs: f64,
+    expired: impl Fn() -> bool,
+) -> DirtyScope {
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
     let mut dirty_rs_files = 0usize;
@@ -264,7 +272,7 @@ pub fn scan_dirty_scope(root: &Path, since_epoch_secs: f64) -> DirtyScope {
         };
         for entry in rd.flatten() {
             visited += 1;
-            if visited > MAX_SCAN_ENTRIES || Instant::now() >= deadline {
+            if visited > MAX_SCAN_ENTRIES || expired() {
                 return DirtyScope::Unsafe("workspace scan budget exceeded");
             }
             let name = entry.file_name();
@@ -446,11 +454,8 @@ mod tests {
 
     #[test]
     fn scan_dirty_scope_detects_clean_single_crate_and_unsafe_edits() {
-        let tmp = std::env::temp_dir().join(format!(
-            "justrust-estimate-test-{}-{}",
-            std::process::id(),
-            system_time_secs(SystemTime::now()).unwrap_or(0.0) as u64
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
         let crate_a = tmp.join("crate-a");
         let crate_b = tmp.join("crate-b");
         std::fs::create_dir_all(crate_a.join("src")).unwrap();
@@ -460,15 +465,30 @@ mod tests {
         std::fs::write(crate_a.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
         std::fs::write(crate_b.join("src/lib.rs"), "pub fn b() {}\n").unwrap();
 
-        let future = system_time_secs(SystemTime::now()).unwrap() + 10.0;
-        assert_eq!(scan_dirty_scope(&tmp, future), DirtyScope::Clean);
-
-        // All files are newer than `past`, including Cargo.toml -> Unsafe.
-        let past = system_time_secs(SystemTime::now()).unwrap() - 60.0;
-        assert!(matches!(
-            scan_dirty_scope(&tmp, past),
-            DirtyScope::Unsafe(_)
-        ));
-        let _ = std::fs::remove_dir_all(&tmp);
+        // Scheduling a parallel test can take longer than the production
+        // scan budget. Test classification and expiry independently.
+        let since = SystemTime::now() + Duration::from_secs(60);
+        let scan = || scan_dirty_scope_until(tmp, system_time_secs(since).unwrap(), || false);
+        assert_eq!(scan(), DirtyScope::Clean);
+        assert_eq!(
+            scan_dirty_scope_until(tmp, f64::MAX, || true),
+            DirtyScope::Unsafe("workspace scan budget exceeded")
+        );
+        let edit = |path| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(since + Duration::from_secs(60))
+                .unwrap();
+        };
+        edit(crate_a.join("src/lib.rs"));
+        assert_eq!(scan(), DirtyScope::SingleCrateRs { files: 1 });
+        assert_eq!(
+            scan_dirty_scope_until(tmp, 0.0, || false),
+            DirtyScope::Unsafe("manifest, lockfile, or build script changed")
+        );
+        edit(crate_b.join("src/lib.rs"));
+        assert_eq!(scan(), DirtyScope::Unsafe("multiple crates changed"));
     }
 }

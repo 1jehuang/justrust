@@ -60,22 +60,24 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets --locked
-      # Native rsync requires secluded arguments, which Apple's openrsync does
-      # not implement. Keep the other tests on the stock macOS implementation.
-      - run: cargo test --locked -- --skip remote_sync::tests::rsync_shell_parser_preserves_quoted_program_and_endpoint
-      - name: Native test bundle handoff
-        run: bash ci/check-test-bundle.sh "$PWD/target/debug/justrust"
+      # Verify Linux outputs on each native CPU before unrelated integration
+      # tests. Reuse this same binary for the rest of the smoke tests.
+      - run: cargo build --locked
       - uses: actions/download-artifact@v4
         with:
           name: darwin-link-inputs
           path: ${{ runner.temp }}/handoff
       - name: Finish CoreFoundation link and run Linux-built app and tests natively
         run: bash ci/check-darwin-handoff.sh finish "$PWD/target/debug/justrust"
+      - run: cargo clippy --all-targets --locked
+      # Native rsync requires secluded arguments, which Apple's openrsync does
+      # not implement. Keep the other tests on the stock macOS implementation.
+      - run: cargo test --locked -- --skip remote_sync::tests::rsync_shell_parser_preserves_quoted_program_and_endpoint
+      - name: Native test bundle handoff
+        run: bash ci/check-test-bundle.sh "$PWD/target/debug/justrust"
       # The recorder, sampler, and report on a real macOS build.
       - name: Smoke test the binary
         run: |
-          cargo build --locked
           bin="$PWD/target/debug/justrust"
           cargo new -q "$RUNNER_TEMP/smoke"
           cd "$RUNNER_TEMP/smoke"
