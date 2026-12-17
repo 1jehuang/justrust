@@ -1458,16 +1458,14 @@ fn apply_frame(
     if validation.is_test() && !parent.canonicalize()?.starts_with(dir.canonicalize()?) {
         bail!("selected test destination escapes target directory");
     }
-    let file = dst.file_name().context("no file name")?.to_string_lossy();
-    let scratch = (frame.limit() == stream::TAG
-        || matches!(from, Some(Basis::Predicted(_) | Basis::PredictedV2(_))))
-    .then(|| TestScratch::new(parent))
-    .transpose()?;
-    let tmp = scratch.as_ref().map_or_else(
-        || parent.join(format!(".{file}.jrtmp")),
-        |s| s.0.join("output"),
-    );
-    let res = (|| {
+    // Concurrent clients can fetch the same worker result. Never open or
+    // unlink another transfer's staging name, including on a decode failure.
+    // Keep it beside the executable for atomic publication and $ORIGIN.
+    let (file, tmp) = tempfile::Builder::new()
+        .suffix(".jrtmp")
+        .tempfile_in(parent)?
+        .into_parts();
+    {
         let receiving = Instant::now();
         let len = frame.limit();
         let mut input = TimedInput {
@@ -1478,10 +1476,9 @@ fn apply_frame(
         // The whole-file digest check of a version 2 recipe is verification.
         let mut checked = 0.0;
         if let Some(Basis::PredictedV2(old)) = from {
-            checked = prediction::expand_v2(old, size, frame, &tmp)
+            checked = prediction::expand_v2(old, size, frame, file)
                 .context("could not decode artifact (delta)")?;
         } else if let Some(Basis::Predicted(old)) = from {
-            let file = std::fs::File::create_new(&tmp)?;
             prediction::expand(old, size, frame, file)
                 .context("could not decode artifact (delta)")?;
         } else {
@@ -1495,7 +1492,7 @@ fn apply_frame(
             };
             let mut decoder = zstd::Decoder::with_ref_prefix(BufReader::new(&mut frame), &prefix)?;
             decoder.window_log_max(31)?;
-            let mut output = std::fs::File::create_new(&tmp)?;
+            let mut output = file;
             let written = std::io::copy(&mut decoder.take(size.saturating_add(1)), &mut output)
                 .with_context(|| {
                     format!(
@@ -1542,17 +1539,13 @@ fn apply_frame(
         {
             check_libs(&tmp)?;
         }
-        std::fs::rename(&tmp, &dst)?;
+        tmp.persist(&dst)?;
         crate::e2e::note(
             "artifacts.verify",
             verifying.elapsed().as_secs_f64() + checked,
         );
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
     }
-    res.map(|()| dst)
+    Ok(dst)
 }
 
 /// Client side: bring back what the remote `build` (args, subcommand
@@ -1996,7 +1989,12 @@ fn fetch_inner(
         ensure_requested_bins(&dir, args)?;
     }
     Ok((
-        if files == 0 && candidates(&dir).is_empty() {
+        if files == 0 && test_run.is_some() && !selected.is_empty() {
+            format!(
+                "selected test executables already up to date here ({:.2}s)",
+                t0.elapsed().as_secs_f64()
+            )
+        } else if files == 0 && candidates(&dir).is_empty() {
             format!(
                 "host returned no uplifted build artifacts ({:.2}s)",
                 t0.elapsed().as_secs_f64()

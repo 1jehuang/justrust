@@ -407,7 +407,7 @@ pub(super) fn expand_v2<R: Read>(
     old: &Path,
     size: u64,
     mut frame: std::io::Take<R>,
-    tmp: &Path,
+    mut output: File,
 ) -> Result<f64> {
     ensure!(size <= MAX, "oversized prediction");
     let basis = File::open(old)?;
@@ -415,11 +415,6 @@ pub(super) fn expand_v2<R: Read>(
         basis.metadata()?.is_file(),
         "delta basis is not a regular file"
     );
-    let mut output = File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(tmp)?;
     let decoder = zstd::Decoder::new(&mut frame)?;
     let expected = decode_v2(&basis, size, BufReader::new(decoder), &output)?;
     ensure!(frame.limit() == 0, "truncated prediction frame");

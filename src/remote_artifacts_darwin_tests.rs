@@ -165,6 +165,54 @@ fn darwin_checks_entire_command_table_sections_segments_and_entry() {
 
 #[test]
 #[cfg(unix)]
+fn attached_darwin_test_receivers_never_remove_each_others_staging_file() {
+    // Run another receiver on the first read, after the outer one has
+    // opened its output. No scheduler or network timing assumptions.
+    struct Overlap<'a, F> {
+        input: &'a [u8],
+        on_read: Option<F>,
+    }
+    impl<F: FnOnce()> Read for Overlap<'_, F> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(f) = self.on_read.take() {
+                f();
+            }
+            self.input.read(buf)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let name = "deps/harness-abcd";
+    let target = Validation::for_target(Some(MAC_ARM), true);
+    let exe = image(CPU_TYPE_ARM64, PLATFORM_MACOS, MH_EXECUTE);
+    let frame = zstd::stream::encode_all(&exe[..], 1).unwrap();
+    let size = exe.len() as u64;
+    let nested = || {
+        let receive = |bytes| apply(dir.path(), name, 0o755, size, None, bytes, target);
+        assert!(receive(&frame[..frame.len() / 2]).is_err());
+        assert!(!dir.path().join(name).exists());
+        let path = receive(&frame).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), exe);
+    };
+    let transfer = Overlap {
+        input: &frame,
+        on_read: Some(nested),
+    };
+    let dst = apply_frame(
+        dir.path(),
+        name,
+        0o755,
+        size,
+        None,
+        transfer.take(frame.len() as u64),
+        target,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&dst).unwrap(), exe);
+    assert_eq!(dst.parent().unwrap().read_dir().unwrap().count(), 1);
+}
+
+#[test]
+#[cfg(unix)]
 fn darwin_no_run_checks_before_replacement_and_contains_destinations() {
     let root = TestScratch::new(&std::env::temp_dir()).unwrap();
     let dir = root.0.join("target");
