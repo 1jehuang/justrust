@@ -1,5 +1,8 @@
 # Build macOS binaries on hosted Linux
 
+For approved accounts that need native Apple Silicon execution, see
+[managed Mac jobs](managed-macos.md). Ordinary cross-builds do not require it.
+
 Use `justrust build` for a finished Mach-O binary if your program only needs
 `libSystem`. If it needs Apple frameworks **only at the final link**, use
 `justrust macos-link` to compile on hosted Linux and link on a Mac you manage.

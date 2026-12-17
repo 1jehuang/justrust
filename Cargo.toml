@@ -1,6 +1,6 @@
 [package]
 name = "justrust"
-version = "0.1.121"
+version = "0.1.122"
 edition = "2024"
 rust-version = "1.91"
 readme = "README.md"
@@ -20,6 +20,7 @@ exclude = ["bench", "toolchain"]
 [dependencies]
 justrust-graph = { version = "=0.1.0", path = "crates/graph" }
 anyhow = "1"
+base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }

@@ -5,6 +5,12 @@ All notable changes. Versions follow [semver](https://semver.org); while in
 
 ## Unreleased
 
+- `justrust macos` adds an offline upload preview and native Apple Silicon
+  check, test and release build commands for separately authorized accounts.
+  Managed capacity is not generally available. This path never falls back
+  to the user's machine or replaces existing Linux cross-builds. See
+  [managed Mac jobs](docs/managed-macos.md).
+
 - Hosted Linux can now check, lint, build and compile tests for Apple Silicon
   and Intel macOS without Xcode or a Mac. Portable builds return Mach-O
   executables, including supported `cc` dependencies. `test --no-run` returns

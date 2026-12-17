@@ -44,6 +44,7 @@ mod live;
 mod localcache;
 mod log_journal;
 mod macos_link;
+mod managed_macos;
 mod mcp;
 // The governor exists on build hosts, which are Linux. Elsewhere the shim
 // gets a stub that never waits, so none of it is dead code there.
@@ -210,6 +211,11 @@ enum Command {
     MacosLink {
         #[command(subcommand)]
         cmd: macos_link::Command,
+    },
+    /// Run an account-authorized job on a managed Apple Silicon Mac (one hosted build).
+    Macos {
+        #[command(subcommand)]
+        cmd: managed_macos::Command,
     },
     /// `cargo check` with compact agent output and a timing profile.
     #[command(disable_help_flag = true)]
@@ -1054,6 +1060,11 @@ pub fn main() -> anyhow::Result<()> {
         println!("{}", toolchain::probe_location(&spec)?);
         return Ok(());
     }
+    // Managed jobs have their own admission path. In particular --dry-run
+    // must not poll login, update, send telemetry or apply host defaults.
+    if name != "cargo" && std::env::args_os().nth(1).is_some_and(|arg| arg == "macos") {
+        return dispatch(Cli::parse().command);
+    }
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("setup")) {
         platform_config::apply_defaults()?;
     }
@@ -1140,6 +1151,7 @@ fn command_name(c: &Command) -> Option<&'static str> {
         | Command::Clippy(_)
         | Command::Run(_)
         | Command::Cargo(_)
+        | Command::Macos { .. }
         | Command::Feedback { .. }
         | Command::Telemetry { .. } => return None,
         Command::SignRelease { .. } => "sign-release",
@@ -1200,6 +1212,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         } => dashboard::run()?,
         Command::TestBundle { cmd } => test_bundle::main(cmd),
         Command::MacosLink { cmd } => macos_link::run(cmd)?,
+        Command::Macos { cmd } => std::process::exit(managed_macos::run(cmd)?),
         Command::Check(p) => agent("check", p.args),
         Command::Test(p) => agent("test", p.args),
         Command::Build(p) => agent("build", p.args),
