@@ -1,14 +1,15 @@
 //! The local sync daemon: `justrust __daemon`.
 //!
-//! One per user, started on demand by the first remote build and kept alive
+//! One per user (per credential and endpoint on hosted macOS), started on
+//! demand by the first remote build and kept alive
 //! while builds keep coming (exits after an hour without clients or runs, or
 //! when the backend changes). It owns:
 //!
 //! - one ssh session to `justrust __agent` on the machine (a `Link`),
 //! - the set of source roots clients have asked for, each with the manifest
 //!   of what the machine has,
-//! - an inotify watch on those roots, so edits are pushed as they are saved,
-//!   before any build asks.
+//! - except on hosted macOS, an inotify watch on those roots, so edits are
+//!   pushed as they are saved, before any build asks.
 //!
 //! Clients connect to `~/.justrust/remote/daemon.sock` and send `Run` (or
 //! `Ping`/`Shutdown`). For a run the daemon rescans the requested roots,
@@ -54,17 +55,119 @@ use sync_queue::SyncQueue;
 const IDLE_EXIT: Duration = Duration::from_secs(3600);
 const BARRIER_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn daemon_file(name: &str) -> Result<PathBuf> {
-    let dir = crate::remote::dir()?;
-    let platform = crate::remote_windows::selected_platform().unwrap_or("linux");
-    let name = match dev_namespace() {
-        Some(ns) => format!("{ns}-{name}"),
-        None => name.to_string(),
-    };
-    if platform == "linux" {
-        Ok(dir.join(name))
-    } else {
-        Ok(dir.join(format!("{platform}-{name}")))
+/// A daemon must never follow a credentials file into a different account or
+/// connect to a different backend on behalf of an already admitted Mac run.
+#[derive(PartialEq, Eq)]
+enum DaemonScope {
+    Macos(String),
+    Other(&'static str),
+}
+
+impl DaemonScope {
+    fn current() -> Result<Self> {
+        match crate::remote_windows::selected_platform()? {
+            "macos" => {
+                if remote_backend::load() != Some(Backend::Hosted) {
+                    bail!("native macOS execution requires the hosted backend");
+                }
+                Ok(Self::Macos(crate::remote_hosted::macos_scope()?))
+            }
+            platform => Ok(Self::Other(platform)),
+        }
+    }
+
+    fn macos(&self) -> Option<&str> {
+        match self {
+            Self::Macos(scope) => Some(scope),
+            Self::Other(_) => None,
+        }
+    }
+
+    /// Only admitted foreground runs may transfer Mac sources. In particular,
+    /// do not accept platform-blind admission leases, Warm, or PreSync.
+    fn accepts(&self, msg: &Msg) -> bool {
+        self.macos().is_none()
+            || matches!(
+                msg,
+                Msg::Ping | Msg::Shutdown | Msg::Run { .. } | Msg::RunSync { .. }
+            )
+    }
+
+    fn isolated_mirror(&self) -> bool {
+        self.macos().is_some()
+            || hosted_mirror_isolation(
+                crate::remote_hosted::setting("JUSTRUST_HOSTED_MIRROR_ISOLATION").as_deref(),
+            )
+    }
+
+    fn verify(&self) -> Result<()> {
+        if self.macos().is_some() && Self::current()? != *self {
+            bail!("macOS hosted credentials or backend changed, retry the build");
+        }
+        Ok(())
+    }
+
+    /// Check the actual target too: credentials could change and change back
+    /// while the network part of a connect is running without the sync lock.
+    fn check_target(&self, target: &remote_backend::Target) -> Result<()> {
+        if let Self::Macos(scope) = self {
+            let dir = crate::remote_hosted::dir()?;
+            let identity = target.opts.windows(2).find(|w| w[0] == "-i");
+            if target.native.is_some()
+                || !dir.ends_with(scope)
+                || !identity.is_some_and(|w| Path::new(&w[1]) == dir.join("id_ed25519"))
+            {
+                bail!("macOS hosted SSH target does not match the admitted credential");
+            }
+        }
+        Ok(())
+    }
+
+    fn file(&self, name: &str) -> Result<PathBuf> {
+        let name = match dev_namespace() {
+            Some(ns) => format!("{ns}-{name}"),
+            None => name.to_string(),
+        };
+        match self {
+            Self::Macos(scope) => {
+                let dir = crate::remote_hosted::dir()?;
+                if !dir.ends_with(scope) {
+                    bail!("macOS hosted credentials changed while resolving daemon state");
+                }
+                Ok(dir.join(name))
+            }
+            Self::Other("linux") => Ok(crate::remote::dir()?.join(name)),
+            Self::Other(platform) => Ok(crate::remote::dir()?.join(format!("{platform}-{name}"))),
+        }
+    }
+
+    /// The old status, log and artifact paths are shared on non-Mac backends.
+    fn state(&self, name: &str) -> Result<PathBuf> {
+        if self.macos().is_some() {
+            self.file(name)
+        } else {
+            Ok(crate::remote::dir()?.join(name))
+        }
+    }
+
+    fn socket(&self) -> Result<PathBuf> {
+        let path = self.file("daemon.sock")?;
+        // Darwin's sun_path holds only 104 bytes, including the NUL. Hash the
+        // full name so different homes and development builds remain isolated.
+        #[cfg(unix)]
+        if self.macos().is_some() && path.as_os_str().len() >= 104 {
+            let hash = remote_checkpoint::digest(path.as_os_str().as_encoded_bytes());
+            return Ok(remote_backend::macos_socket_dir()?.join(format!("daemon-{}", &hash[..32])));
+        }
+        Ok(path)
+    }
+
+    fn identity(&self) -> String {
+        let policy = policy_identity(&build_id(), crate::remote_hosted::setting);
+        match self {
+            Self::Macos(scope) => format!("{policy}:macos={scope}"),
+            Self::Other(_) => policy,
+        }
     }
 }
 
@@ -103,7 +206,7 @@ fn short_id(id: &str) -> String {
 }
 
 pub fn sock_path() -> Result<PathBuf> {
-    daemon_file("daemon.sock")
+    DaemonScope::current()?.socket()
 }
 
 /// Content identity, cached once so reinstalling identical bytes keeps the daemon.
@@ -264,10 +367,9 @@ fn binary_identity(digest: std::io::Result<String>) -> String {
 /// started with native=off cannot serve a later native=require client.
 /// Keep this separate from build_id: artifact and session binary identities
 /// must not change when only the local transport policy changes.
-fn daemon_id() -> String {
+fn daemon_id(scope: &DaemonScope) -> String {
     static ID: OnceLock<String> = OnceLock::new();
-    ID.get_or_init(|| policy_identity(&build_id(), crate::remote_hosted::setting))
-        .clone()
+    ID.get_or_init(|| scope.identity()).clone()
 }
 
 fn policy_identity(binary: &str, setting: impl Fn(&str) -> Option<String>) -> String {
@@ -366,7 +468,7 @@ pub fn pre_sync(roots: &[PathBuf]) -> Result<(usize, f64)> {
 /// Fast non-spawning check: true only when a matching daemon is already running
 /// with a live link and a recent clean hosted admission for `key`.
 pub fn hosted_warm_ready(key: &str) -> bool {
-    if key.is_empty() {
+    if key.is_empty() || matches!(crate::remote_windows::selected_platform(), Ok("macos")) {
         return false;
     }
     let Ok(sock_file) = sock_path() else {
@@ -405,14 +507,27 @@ pub fn hosted_warm_ready(key: &str) -> bool {
 }
 
 pub fn connect() -> Result<UnixStream> {
-    let sock = sock_path()?;
-    let me = policy_identity(&build_id(), crate::remote_hosted::setting);
+    connect_for_run(None)
+}
+
+/// Only a foreground run with a matching admission may open a Mac daemon.
+/// In particular, `None` must not start a Mac daemon for warmup or pre-sync.
+pub(crate) fn connect_for_run(macos_scope: Option<&str>) -> Result<UnixStream> {
+    let scope = DaemonScope::current()?;
+    if scope.macos() != macos_scope {
+        bail!("hosted platform or credentials changed since admission, retry the build");
+    }
+    let sock = scope.socket()?;
+    let me = scope.identity();
     if let Ok(s) = UnixStream::connect(&sock) {
         match ping(&s) {
             // Retire incompatible daemons, but retain their active sessions.
             // No Run has been sent on this connection, so replacement cannot
             // replay a build or make its execution status ambiguous.
-            Ok(p) if p.build == me => return Ok(s),
+            Ok(p) if p.build == me => {
+                scope.verify()?;
+                return Ok(s);
+            }
             _ => shutdown_and_wait(&s),
         }
     }
@@ -425,7 +540,7 @@ pub fn connect() -> Result<UnixStream> {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(daemon_file("daemon.lock")?)?;
+        .open(scope.file("daemon.lock")?)?;
     if let Some(s) = wait_for_daemon_lock(
         &lock,
         Duration::from_secs(30),
@@ -435,19 +550,25 @@ pub fn connect() -> Result<UnixStream> {
         },
         || std::thread::sleep(Duration::from_millis(20)),
     )? {
+        scope.verify()?;
         return Ok(s);
     }
     drop(lock);
-    spawn()?;
+    scope.verify()?;
+    spawn(&scope)?;
     let t = Instant::now();
     loop {
         if let Ok(s) = UnixStream::connect(&sock)
             && ping(&s).is_ok_and(|p| p.build == me)
         {
+            scope.verify()?;
             return Ok(s);
         }
         if t.elapsed() > Duration::from_secs(5) {
-            bail!("sync daemon did not start (see ~/.justrust/remote/daemon.log)");
+            bail!(
+                "sync daemon did not start (see {})",
+                scope.state("daemon.log")?.display()
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -565,18 +686,32 @@ pub fn stop() {
 /// `(roots, machine, files pushed, connected)` of the running daemon.
 /// Never waits behind a sync: the daemon answers pings from a separate lock.
 pub fn status() -> Option<(Vec<String>, String, u64, bool)> {
-    let s = UnixStream::connect(sock_path().ok()?).ok()?;
+    let scope = DaemonScope::current().ok()?;
+    let s = UnixStream::connect(scope.socket().ok()?).ok()?;
     let p = ping_with(&s, Duration::from_millis(500)).ok()?;
+    if let Some(id) = scope.macos()
+        && !p.build.ends_with(&format!(":macos={id}"))
+    {
+        return None;
+    }
+    scope.verify().ok()?;
     Some((p.roots, p.machine, p.pushed, p.connected))
 }
 
-fn spawn() -> Result<()> {
+fn spawn(scope: &DaemonScope) -> Result<()> {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(crate::remote::dir()?.join("daemon.log"))?;
+        .open(scope.state("daemon.log")?)?;
     let mut c = Command::new(std::env::current_exe()?);
-    c.arg("__daemon")
+    c.arg("__daemon");
+    // A daemon launched from a saved platform selection must not follow a
+    // later platform change on its next background reconnect.
+    match scope {
+        DaemonScope::Macos(id) => c.env("JUSTRUST_HOST_PLATFORM", "macos").arg(id),
+        DaemonScope::Other(platform) => c.env("JUSTRUST_HOST_PLATFORM", platform),
+    };
+    c
         // Long-lived and shared by every build: per-build switches of the
         // build that happened to start it must not stick. Builds still opt
         // out on their own (their shims check `JUSTRUST_PEER_CACHE`).
@@ -964,11 +1099,12 @@ struct LeasePool {
 }
 
 struct Daemon {
+    scope: DaemonScope,
     sync: SyncQueue<Sync>,
     info: Mutex<Info>,
     status_hint: Option<std::sync::mpsc::SyncSender<()>>,
     next_id: AtomicU64,
-    watcher: Watcher,
+    watcher: Option<Watcher>,
     /// Device and inode of our socket, to remove it on exit only if it is
     /// still ours.
     sock: (PathBuf, (u64, u64)),
@@ -1099,7 +1235,7 @@ impl Daemon {
 }
 
 pub fn main() -> ! {
-    let code = match daemon() {
+    let code = match daemon(std::env::args().nth(2).as_deref()) {
         Ok(()) => 0,
         Err(e) => {
             log(&format!("justrust daemon: {e:#}"));
@@ -1117,19 +1253,23 @@ fn log(msg: &str) {
     );
 }
 
-fn daemon() -> Result<()> {
+fn daemon(macos_scope: Option<&str>) -> Result<()> {
     // Long-lived: never pin the cwd of whichever (possibly temporary)
     // worktree spawned us. Once it is deleted, every child rsync fails with
     // "getcwd(): No such file or directory".
     let _ = std::env::set_current_dir("/");
     let backend = remote_backend::load().context("no remote backend configured")?;
-    let sock = sock_path()?;
+    let scope = DaemonScope::current()?;
+    if scope.macos() != macos_scope || (macos_scope.is_some() && backend != Backend::Hosted) {
+        bail!("macOS hosted credentials or backend changed while starting the daemon");
+    }
+    let sock = scope.socket()?;
     // Exclusive: a second daemon exits instead of stealing the socket.
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(daemon_file("daemon.lock")?)?;
+        .open(scope.file("daemon.lock")?)?;
     if lock.try_lock().is_err() {
         bail!("another daemon is running");
     }
@@ -1144,12 +1284,14 @@ fn daemon() -> Result<()> {
     log(&format!(
         "daemon up, backend {}, build {}",
         backend.label(),
-        daemon_id()
+        daemon_id(&scope)
     ));
+    let background = scope.macos().is_none();
     let (wtx, wrx) = channel::<PathBuf>();
     let (relink_tx, relink_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let d = Arc::new(Daemon {
-        status_hint: Some(status_hints(sock.with_file_name("daemon-status"))),
+        status_hint: Some(status_hints(scope.state("daemon-status")?)),
+        scope,
         info: Mutex::new(Info {
             machine: backend.label(),
             last_client: Some(Instant::now()),
@@ -1164,9 +1306,9 @@ fn daemon() -> Result<()> {
             link: None,
             roots: BTreeMap::new(),
         }),
-        relink: Some(relink_tx),
+        relink: background.then_some(relink_tx),
         next_id: AtomicU64::new(1),
-        watcher: Watcher::new(wtx)?,
+        watcher: background.then(|| Watcher::new(wtx)).transpose()?,
         sock: (sock.clone(), crate::sys::file_id(&md)),
         lock: Mutex::new(Some(lock)),
         draining: AtomicBool::new(false),
@@ -1178,7 +1320,8 @@ fn daemon() -> Result<()> {
         warm_admit: Mutex::default(),
         leases: Arc::default(),
     });
-    if peercache::enabled()
+    if background
+        && peercache::enabled()
         && let Some(p) = peercache::sock_path()
     {
         match peercache::listen(&p, d.peer.clone()) {
@@ -1189,20 +1332,16 @@ fn daemon() -> Result<()> {
             }
             Err(e) => log(&format!("peer cache socket {}: {e}", p.display())),
         }
-    } else {
+    } else if background {
         log("peer cache off (JUSTRUST_PEER_CACHE=0 or JUSTRUST_DEPCACHE=0)");
     }
-    {
-        let d = d.clone();
-        std::thread::spawn(move || peer_sync_loop(&d));
-    }
-    {
-        let d = d.clone();
-        std::thread::spawn(move || push_loop(&d, wrx));
-    }
-    {
-        let d = d.clone();
-        std::thread::spawn(move || relink_loop(&d, relink_rx));
+    if background {
+        let peer = d.clone();
+        std::thread::spawn(move || peer_sync_loop(&peer));
+        let push = d.clone();
+        std::thread::spawn(move || push_loop(&push, wrx));
+        let relink = d.clone();
+        std::thread::spawn(move || relink_loop(&relink, relink_rx));
     }
     {
         let d = d.clone();
@@ -1214,6 +1353,10 @@ fn daemon() -> Result<()> {
                 });
                 if idle {
                     d.exit("idle, exiting");
+                }
+                if d.scope.verify().is_err() {
+                    d.shutdown();
+                    return;
                 }
             }
         });
@@ -1306,6 +1449,7 @@ fn relink_loop(d: &Daemon, rx: Receiver<()>) {
 
 /// Debounce watch events, then push the touched roots.
 fn push_loop(d: &Daemon, rx: Receiver<PathBuf>) {
+    let Some(watcher) = &d.watcher else { return };
     while let Ok(first) = rx.recv() {
         let touched = debounce::collect(first, &rx);
         if d.draining.load(Ordering::SeqCst) {
@@ -1343,7 +1487,7 @@ fn push_loop(d: &Daemon, rx: Receiver<PathBuf>) {
                                     && !root.needs_full_sync
                                     && root.clean_event_gen.is_some_and(|(lp, event_gen)| {
                                         lp == Arc::as_ptr(link) as usize
-                                            && d.watcher.dirty_since(&r, event_gen).is_some()
+                                            && watcher.dirty_since(&r, event_gen).is_some()
                                     })
                             })
                     })
@@ -1381,7 +1525,7 @@ fn push_loop(d: &Daemon, rx: Receiver<PathBuf>) {
             let mut retried = false;
             loop {
                 // Only discovery is speculative. No mirror operation runs unlocked.
-                let event_gen = d.watcher.event_count();
+                let event_gen = watcher.event_count();
                 let total = Instant::now();
                 let scan = remote_sync::scan(&r);
                 let scanned = total.elapsed();
@@ -1445,6 +1589,15 @@ fn client(stream: UnixStream, d: &Arc<Daemon>) -> Result<()> {
     let mut r = BufReader::new(stream.try_clone()?);
     let mut w = BufWriter::new(stream.try_clone()?);
     while let Some((msg, _)) = read_frame(&mut r)? {
+        if !d.scope.accepts(&msg) {
+            bail!("macOS hosted daemon only supports foreground runs and status");
+        }
+        if !matches!(msg, Msg::Shutdown)
+            && let Err(error) = d.scope.verify()
+        {
+            d.shutdown();
+            return Err(error);
+        }
         // Status pings (waybar polls every few seconds) must not keep an
         // otherwise idle daemon alive.
         if !matches!(msg, Msg::Ping) {
@@ -1467,7 +1620,7 @@ fn client(stream: UnixStream, d: &Arc<Daemon>) -> Result<()> {
                         machine: i.machine.clone(),
                         pushed: i.pushed,
                         connected: alive.unwrap_or(i.connected),
-                        build: daemon_id(),
+                        build: daemon_id(&d.scope),
                         active: i.active,
                         skipped: i.skipped,
                     }
@@ -1609,15 +1762,16 @@ fn client(stream: UnixStream, d: &Arc<Daemon>) -> Result<()> {
                 // Speculative pre-sync must never queue behind an active or
                 // waiting foreground build: otherwise concurrent builds double-
                 // queue (once for PreSync, then again for RunSync).
-                if let Ok(mut st) = d.sync.try_background_lock()
+                if let Some(watcher) = &d.watcher
+                    && let Ok(mut st) = d.sync.try_background_lock()
                     && !d.draining.load(Ordering::SeqCst)
                     && let Some(link) = st.link.as_ref().filter(|l| l.alive()).cloned()
                 {
-                    if let Ok(n) = repair_sources(d, &mut st, &link) {
+                    if let Ok(n) = repair_sources(d, &mut st, &link, &roots) {
                         files += n;
                     }
                     for root in &roots {
-                        let event_gen = d.watcher.event_count();
+                        let event_gen = watcher.event_count();
                         let result = if st.needs_mirror(root) {
                             mirror_root(d, &mut st, &link, root)
                         } else {
@@ -1626,8 +1780,7 @@ fn client(stream: UnixStream, d: &Arc<Daemon>) -> Result<()> {
                         match result {
                             Ok(n) => {
                                 files += n;
-                                if let Some(clean_gen) =
-                                    root_quiet_since(&d.watcher, root, event_gen)
+                                if let Some(clean_gen) = root_quiet_since(watcher, root, event_gen)
                                 {
                                     d.pre_synced.lock().unwrap().insert(
                                         root.clone(),
@@ -1749,8 +1902,8 @@ fn lease_eligible_body(body: &str) -> bool {
         })
 }
 
-fn hosted_leases_enabled() -> bool {
-    std::env::var("JUSTRUST_HOSTED_LEASES").as_deref() != Ok("0")
+fn hosted_leases_enabled(scope: &DaemonScope) -> bool {
+    scope.macos().is_none() && std::env::var("JUSTRUST_HOSTED_LEASES").as_deref() != Ok("0")
 }
 
 fn checkout_from_pool(
@@ -1790,7 +1943,7 @@ fn checkout_from_pool(
 }
 
 fn try_checkout_build_lease(d: &Arc<Daemon>, key: &str, body: &str) -> Option<String> {
-    if !hosted_leases_enabled() || d.draining.load(Ordering::SeqCst) {
+    if !hosted_leases_enabled(&d.scope) || d.draining.load(Ordering::SeqCst) {
         return None;
     }
     let link_ptr = d.live_link_ptr.load(Ordering::SeqCst);
@@ -1844,7 +1997,10 @@ fn try_checkout_build_lease(d: &Arc<Daemon>, key: &str, body: &str) -> Option<St
 }
 
 fn maybe_warm_build_lease(d: &Arc<Daemon>, key: &str, body: &str) {
-    if !hosted_leases_enabled() || d.draining.load(Ordering::SeqCst) || !lease_eligible_body(body) {
+    if !hosted_leases_enabled(&d.scope)
+        || d.draining.load(Ordering::SeqCst)
+        || !lease_eligible_body(body)
+    {
         return;
     }
     let link_ptr = d.live_link_ptr.load(Ordering::SeqCst);
@@ -2127,16 +2283,16 @@ fn drop_link(d: &Daemon, st: &mut Sync) {
 /// Active mirror prefix on the connected remote machine (empty when paths
 /// are mirrored at `/` without rebasing).
 pub fn active_prefix() -> String {
-    crate::remote::dir()
+    DaemonScope::current()
+        .and_then(|scope| scope.state("active-prefix"))
         .ok()
-        .and_then(|d| std::fs::read_to_string(d.join("active-prefix")).ok())
+        .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
 }
 
-fn save_active_prefix(prefix: &str) {
-    if let Ok(d) = crate::remote::dir() {
-        let p = d.join("active-prefix");
+fn save_active_prefix(scope: &DaemonScope, prefix: &str) {
+    if let Ok(p) = scope.state("active-prefix") {
         if prefix.is_empty() {
             let _ = std::fs::remove_file(p);
         } else {
@@ -2170,13 +2326,11 @@ const REMOTE_MIRROR_PREFIX_SCRIPT: &str =
 /// Linux), check whether the local home directory path can be prepared at `/`.
 /// If not, rebase mirrors under the remote user's canonical `~/.justrust-mirror`.
 fn resolve_remote_prefix(
-    backend: &crate::remote_backend::Backend,
-    target: &crate::remote_backend::Target,
+    scope: &DaemonScope,
+    backend: &Backend,
+    target: &remote_backend::Target,
 ) -> Result<String> {
-    let script = if matches!(backend, crate::remote_backend::Backend::Hosted)
-        && hosted_mirror_isolation(
-            crate::remote_hosted::setting("JUSTRUST_HOSTED_MIRROR_ISOLATION").as_deref(),
-        ) {
+    let script = if *backend == Backend::Hosted && scope.isolated_mirror() {
         hosted_mirror_script(hosted_mirror_namespace())
     } else if matches!(backend, crate::remote_backend::Backend::Ssh { .. }) {
         if let Some(home) = dirs::home_dir()
@@ -2208,6 +2362,12 @@ fn resolve_remote_prefix(
     let prefix = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !prefix.starts_with('/') {
         bail!("remote mirror prefix is not an absolute path: {prefix:?}");
+    }
+    if scope.macos().is_some()
+        && (!prefix.ends_with(&format!("/.justrust-mirror/{}", hosted_mirror_namespace()))
+            || prefix.contains(['\r', '\n']))
+    {
+        bail!("macOS hosted mirror is not in this daemon's namespace");
     }
     Ok(prefix)
 }
@@ -2263,6 +2423,11 @@ fn ensure_link<'a>(
     };
     let mut superseded = 0;
     loop {
+        // Even a live SSH connection cannot outlive a change of authority.
+        if let Err(e) = d.scope.verify() {
+            drop_link(d, &mut st);
+            return (st, Err(e));
+        }
         if let Some(l) = &st.link {
             if l.alive() {
                 let l = l.clone();
@@ -2324,7 +2489,10 @@ fn ensure_link<'a>(
             continue;
         }
         let res = opened.and_then(|opened| {
-            if d.draining.load(Ordering::SeqCst) || st.backend != backend {
+            if d.draining.load(Ordering::SeqCst)
+                || st.backend != backend
+                || d.scope.verify().is_err()
+            {
                 opened.link.peer.close();
                 opened.link.kill();
                 bail!("{}", sync_queue::SUPERSEDED);
@@ -2358,21 +2526,30 @@ struct Opened {
 fn open_link(d: &Daemon, backend: &Backend, install_retry: &mut InstallRetry) -> Result<Opened> {
     let connecting = Instant::now();
     let target = backend.ensure_ready()?;
+    d.scope.verify()?;
+    d.scope.check_target(&target)?;
     let ready = connecting.elapsed();
     install_retry.run(&target.dest, Instant::now, || {
         crate::remote_build::ensure_remote_justrust(&target)
     })?;
-    let prefix = resolve_remote_prefix(backend, &target)?;
-    save_active_prefix(&prefix);
+    let prefix = resolve_remote_prefix(&d.scope, backend, &target)?;
     let installed = connecting.elapsed();
-    let mut command = if *backend == Backend::Hosted && crate::remote_session::enabled() {
+    let mut command = if d.scope.macos().is_none()
+        && *backend == Backend::Hosted
+        && crate::remote_session::enabled()
+    {
         install_retry.run(&target.dest, Instant::now, || {
             crate::remote_session::command(&target, &prefix)
         })?
     } else {
         // This client's own copy on the machine when it has one.
         let agent_cmd = format!(
-            "export PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:$HOME/.homebrew/bin:/usr/local/bin:$PATH\"; exec {} __agent{}",
+            "export PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:$HOME/.homebrew/bin:/usr/local/bin:$PATH\"; {}exec {} __agent{}",
+            if d.scope.macos().is_some() {
+                "export JUSTRUST_PEER_CACHE=0; "
+            } else {
+                ""
+            },
             crate::remote_build::machine_justrust(),
             if prefix.is_empty() {
                 String::new()
@@ -2452,6 +2629,7 @@ fn open_link(d: &Daemon, backend: &Backend, install_retry: &mut InstallRetry) ->
             };
             // An agent that never answered says nothing about its binary.
             if !timed_out
+                && d.scope.macos().is_none()
                 && stamp_is_stale(answered, || {
                     crate::remote_build::remote_justrust_intact(&target)
                 })
@@ -2471,7 +2649,7 @@ fn open_link(d: &Daemon, backend: &Backend, install_retry: &mut InstallRetry) ->
     let stdin = Arc::new(Mutex::new(stdin));
     let peer = {
         let w = stdin.clone();
-        peercache::Relay::new(true, move |m, p| {
+        peercache::Relay::new(d.scope.macos().is_none(), move |m, p| {
             w.lock()
                 .is_ok_and(|mut w| write_frame(&mut *w, m, p).is_ok())
         })
@@ -2517,6 +2695,7 @@ fn open_link(d: &Daemon, backend: &Backend, install_retry: &mut InstallRetry) ->
 /// Make an opened agent the daemon's link. Under the mirror lock.
 fn publish_link(d: &Daemon, st: &mut Sync, opened: Opened) -> Arc<Link> {
     let Opened { link, dest, parts } = opened;
+    save_active_prefix(&d.scope, &link.mirror.prefix);
     st.link_parts = Some(parts);
     log(&format!(
         "connected to {dest} in {:.2}s: ready {:.2}s, install {:.2}s, session {:.2}s",
@@ -2525,10 +2704,12 @@ fn publish_link(d: &Daemon, st: &mut Sync, opened: Opened) -> Arc<Link> {
         parts[1].as_secs_f64(),
         parts[2].as_secs_f64()
     ));
-    let peer = link.peer.clone();
-    peer.prefetch_keys();
-    if let Ok(mut c) = d.peer.lock() {
-        *c = Some(peer);
+    if d.scope.macos().is_none() {
+        let peer = link.peer.clone();
+        peer.prefetch_keys();
+        if let Ok(mut c) = d.peer.lock() {
+            *c = Some(peer);
+        }
     }
     d.live_link_ptr
         .store(Arc::as_ptr(&link) as usize, Ordering::SeqCst);
@@ -2558,7 +2739,7 @@ fn read_agent(
                 break if kind == "unknown" { "protocol" } else { kind };
             }
         };
-        if link.peer.on_frame(&msg, &payload) {
+        if link.peer.capable && link.peer.on_frame(&msg, &payload) {
             continue;
         }
         let mut r = link.routes.lock().unwrap();
@@ -2634,8 +2815,12 @@ fn update_root_info(d: &Daemon, st: &Sync) {
 }
 
 /// Watch every directory that holds a mirrored file (new ones included).
-fn refresh_watches(d: &Daemon, root: &Path, dirs: &std::collections::BTreeSet<PathBuf>) -> usize {
-    let n = d.watcher.watch_all(dirs);
+fn refresh_watches(
+    watcher: &Watcher,
+    root: &Path,
+    dirs: &std::collections::BTreeSet<PathBuf>,
+) -> usize {
+    let n = watcher.watch_all(dirs);
     if n > 0 {
         log(&format!("watching {n} more dirs under {}", root.display()));
     }
@@ -2689,7 +2874,7 @@ fn remember_root(dest: &str, root: &Path) {
 /// after a barrier confirms every frame applied, and only roots with no
 /// pending repair or full sync.
 fn save_mirrors(d: &Daemon) {
-    if !remote_resume::enabled() {
+    if d.scope.macos().is_some() || !remote_resume::enabled() {
         return;
     }
     // Never wait behind a sync in progress: a replacement daemon is waiting
@@ -2727,7 +2912,9 @@ fn save_mirrors(d: &Daemon) {
 /// files sent.
 fn mirror_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<usize> {
     st.receipt = None;
-    if !st.roots.contains_key(root) {
+    // Mac mirrors are private to this daemon. Never consume the shared
+    // Linux resume file, even just to discover that its prefix differs.
+    if d.scope.macos().is_none() && !st.roots.contains_key(root) {
         let t = Instant::now();
         match remote_resume::take(st.backend.kind(), &link.mirror, root) {
             Ok((manifest, oversized)) => {
@@ -2917,13 +3104,14 @@ fn add_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<()> {
     // a seed whose source is gone on the machine is simply skipped.
     // Put currently active roots on this host first so ties prefer warm mirrors.
     let dest = st.backend.kind();
-    let mut known: Vec<PathBuf> = st.roots.keys().cloned().collect();
-    known.extend(known_roots(dest));
     let mut seeded = false;
     // `JUSTRUST_REMOTE_SEED=0` (in the daemon's environment) turns off both
     // seeds, for measuring and as an escape hatch: a full rsync instead.
-    let seeding = std::env::var("JUSTRUST_REMOTE_SEED").as_deref() != Ok("0");
+    let seeding =
+        d.scope.macos().is_none() && std::env::var("JUSTRUST_REMOTE_SEED").as_deref() != Ok("0");
     if seeding {
+        let mut known: Vec<PathBuf> = st.roots.keys().cloned().collect();
+        known.extend(known_roots(dest));
         for from in remote_sync::pick_seeds(root, known.iter())
             .into_iter()
             .take(3)
@@ -2954,9 +3142,12 @@ fn add_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<()> {
     }
     let seed_time = t.elapsed();
     let transfer = Instant::now();
+    d.scope.verify()?;
     let n = link.mirror.rsync_with(root, seeded)?;
     let transfer_time = transfer.elapsed();
-    remember_root(dest, root);
+    if d.scope.macos().is_none() {
+        remember_root(dest, root);
+    }
     link.send(
         &Msg::Synced {
             path: root.display().to_string(),
@@ -2979,8 +3170,11 @@ fn add_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<()> {
         n,
         t.elapsed().as_secs_f64()
     ));
-    let watch_dirs = remote_sync::dirs(root, &scan.files);
-    refresh_watches(d, root, &watch_dirs);
+    let watch_dirs = d.watcher.as_ref().map(|watcher| {
+        let dirs = remote_sync::dirs(root, &scan.files);
+        refresh_watches(watcher, root, &dirs);
+        dirs
+    });
     log(&format!(
         "source mirror {}: total {:.3}s, prepare {:.3}s overlapping scan {:.3}s ({} files, {} oversized), seed {:.3}s, checksum rsync {:.3}s, finalize {:.3}s",
         root.display(),
@@ -3001,7 +3195,7 @@ fn add_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<()> {
         Root {
             pending_repair: false,
             manifest: scan.files,
-            watch_dirs: Some(watch_dirs),
+            watch_dirs,
             oversized: scan.oversized,
             needs_full_sync: false,
             mark: remote_checkpoint::Mark {
@@ -3234,7 +3428,8 @@ fn push_dirty_paths(
 
 /// Push every difference between `root` and its manifest. Returns files sent.
 fn push_root(d: &Daemon, st: &mut Sync, root: &Path) -> Result<usize> {
-    if let Some(link) = st.link.clone()
+    if let Some(watcher) = &d.watcher
+        && let Some(link) = st.link.clone()
         && let Some((link_ptr, event_gen)) = st
             .roots
             .get(root)
@@ -3242,10 +3437,10 @@ fn push_root(d: &Daemon, st: &mut Sync, root: &Path) -> Result<usize> {
             .and_then(|r| r.clean_event_gen)
         && link_ptr == Arc::as_ptr(&link) as usize
     {
-        if d.watcher.is_quiet_since(event_gen) {
+        if watcher.is_quiet_since(event_gen) {
             return Ok(0);
         }
-        if let Some((new_gen, dirty_paths)) = d.watcher.dirty_since(root, event_gen) {
+        if let Some((new_gen, dirty_paths)) = watcher.dirty_since(root, event_gen) {
             if dirty_paths.is_empty() {
                 if let Some(r) = st.roots.get_mut(root) {
                     r.clean_event_gen = Some((link_ptr, new_gen));
@@ -3257,7 +3452,7 @@ fn push_root(d: &Daemon, st: &mut Sync, root: &Path) -> Result<usize> {
             }
         }
     }
-    let event_gen = d.watcher.event_count();
+    let event_gen = d.watcher.as_ref().map_or(0, Watcher::event_count);
     let total = Instant::now();
     let scan = remote_sync::scan(root)?;
     push_scanned(d, st, root, scan, total, total.elapsed(), event_gen)
@@ -3310,6 +3505,7 @@ fn push_scanned(
                 st.roots.get_mut(root).unwrap().mark.hashes = snapshot_hashes(root, &new);
             }
             let t = Instant::now();
+            d.scope.verify()?;
             let n = link.mirror.rsync(root)?;
             bulk = true;
             link.send(
@@ -3342,6 +3538,7 @@ fn push_scanned(
                 match read_settled(&p, scanned) {
                     Some(data) if data.len() as u64 <= MAX_FILE => {
                         let mode = scanned.map_or(0o644, |s| s.mode);
+                        d.scope.verify()?;
                         link.send(
                             &Msg::Write {
                                 path: p.display().to_string(),
@@ -3380,8 +3577,12 @@ fn push_scanned(
     let n = diff.changed.len() + diff.deleted.len();
     let sent = total.elapsed();
     let tracked = st.roots.get_mut(root).context("unknown root")?;
-    let dirs = tracked.watch_directories(root, &new, &diff);
-    let added_watches = refresh_watches(d, root, dirs);
+    let added_watches = if let Some(watcher) = &d.watcher {
+        let dirs = tracked.watch_directories(root, &new, &diff);
+        refresh_watches(watcher, root, dirs)
+    } else {
+        0
+    };
     if total.elapsed() >= Duration::from_secs(1) {
         log(&format!(
             "source push {}: total {:.3}s, scan {:.3}s ({} files, {} oversized), diff {:.3}s, transfer {:.3}s ({} changed, {} deleted), watches {:.3}s",
@@ -3405,8 +3606,11 @@ fn push_scanned(
     // `Synced` after a bulk rsync dropped the agent's checkpoint.
     checkpoint(st, &link, root, bulk)?;
     if let Some(r) = st.roots.get_mut(root) {
-        r.clean_event_gen = if !pending_repair && added_watches == 0 {
-            root_quiet_since(&d.watcher, root, event_gen)
+        r.clean_event_gen = if let Some(watcher) = &d.watcher
+            && !pending_repair
+            && added_watches == 0
+        {
+            root_quiet_since(watcher, root, event_gen)
                 .map(|clean_gen| (Arc::as_ptr(&link) as usize, clean_gen))
         } else {
             None
@@ -3420,9 +3624,15 @@ fn push_scanned(
 /// Retry rejected source operations using the current local source, never by
 /// clearing the agent's failure receipt. Its next barrier remains authoritative.
 /// In particular an unavailable workspace is not an empty tree to delete.
-fn repair_sources(d: &Daemon, st: &mut Sync, link: &Link) -> Result<usize> {
+fn repair_sources(d: &Daemon, st: &mut Sync, link: &Link, requested: &[PathBuf]) -> Result<usize> {
     let mut files = 0;
     for root in st.repair_roots() {
+        // A Mac admission covers only these roots, not repairs in unrelated
+        // workspaces. A rejected write still fails the agent's barrier.
+        if d.scope.macos().is_some() && !requested.contains(&root) {
+            continue;
+        }
+        d.scope.verify()?;
         log(&format!(
             "retrying rejected source operations under {}",
             root.display()
@@ -3730,15 +3940,17 @@ fn run(
             st.recent_roots
                 .extend(roots.iter().map(|root| (root.clone(), now)));
             setup_phase(w, "syncing")?;
-            let mut files = repair_sources(d, &mut st, &link)?;
+            let mut files = repair_sources(d, &mut st, &link, &roots)?;
             for root in &roots {
+                d.scope.verify()?;
                 let pre = d.pre_synced.lock().unwrap().remove(root);
                 let result = if st.needs_mirror(root) {
                     mirror_root(d, &mut st, &link, root)
                 } else if let Some(s) = pre
                     && s.link_ptr == Arc::as_ptr(&link) as usize
                     && s.at.elapsed() < Duration::from_secs(5)
-                    && root_quiet_since(&d.watcher, root, s.event_gen).is_some()
+                    && let Some(watcher) = &d.watcher
+                    && root_quiet_since(watcher, root, s.event_gen).is_some()
                 {
                     Ok(s.files)
                 } else {
@@ -3758,7 +3970,11 @@ fn run(
             if !pipeline {
                 barrier(d, &mut st, &link, Some(&roots))?;
             }
-            if st.backend == Backend::Hosted && crate::remote_session::enabled() {
+            if d.scope.macos().is_some() {
+                // Never let client overrides re-enable a peer socket on the guest.
+                env.retain(|(key, _)| key != "JUSTRUST_PEER_CACHE" && key != "JUSTRUST_PEER_SOCK");
+                env.push(("JUSTRUST_PEER_CACHE".into(), "0".into()));
+            } else if st.backend == Backend::Hosted && crate::remote_session::enabled() {
                 // A correlation fingerprint of this acknowledged mirror, not
                 // an authenticated content hash or a new snapshot guarantee.
                 env.retain(|(key, _)| key != crate::remote_session::SOURCE_ID);
@@ -3767,6 +3983,7 @@ fn run(
                     source_receipt(&mut st, &roots)?,
                 ));
             }
+            d.scope.verify()?;
             let (barrier_tx, barrier_rx) = channel();
             {
                 let mut rt = link.routes.lock().unwrap();
@@ -4470,6 +4687,183 @@ mod tests {
         }
     }
 
+    #[test]
+    fn macos_accepts_only_foreground_runs_and_management_frames() {
+        let mac = DaemonScope::Macos("a".repeat(24));
+        let linux = DaemonScope::Other("linux");
+        for msg in [
+            Msg::Warm,
+            Msg::PreSync {
+                roots: vec!["/project".into()],
+            },
+            Msg::HostedWarmReady {
+                key_hash: "hash".into(),
+            },
+            Msg::HostedAdmit {
+                key: "test".into(),
+                body: "{}".into(),
+                timing: false,
+            },
+            Msg::CacheKeys { id: 1 },
+        ] {
+            assert!(!mac.accepts(&msg), "{msg:?}");
+            assert!(linux.accepts(&msg));
+        }
+        assert!(mac.accepts(&Msg::Ping));
+        assert!(mac.accepts(&Msg::Shutdown));
+        assert!(mac.accepts(&Msg::RunSync {
+            id: 1,
+            cwd: "/project".into(),
+            args: vec!["check".into()],
+            env: vec![],
+            roots: vec!["/project".into()],
+            start: true,
+            run_id: "test".into(),
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_daemon_binds_private_state_and_authority_to_credentials() {
+        // The fixture uses real config resolution and a real daemon socket,
+        // never the caller's home, credentials, backend, or a network target.
+        const FIXTURE: &str = "JUSTRUST_TEST_MACOS_DAEMON";
+        if std::env::var_os(FIXTURE).is_none() {
+            let base =
+                std::env::temp_dir().join(format!("jr-mac-{}", remote_checkpoint::new_token()));
+            std::fs::create_dir(&base).unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "remote_daemon::tests::macos_daemon_binds_private_state_and_authority_to_credentials",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, &base)
+                .env("JUSTRUST_HOME", base.join("x".repeat(100)))
+                .env("JCODE_HOME", &base)
+                .env_remove("JCODE_API_KEY")
+                .env_remove("JCODE_API_BASE")
+                .env_remove("JUSTRUST_BUILD_BASE")
+                .env_remove("JUSTRUST_HOST_PLATFORM")
+                .env_remove("JUSTRUST_PEER_SOCK")
+                .env_remove("JUSTRUST_DEPCACHE_NAMESPACE")
+                .env("JUSTRUST_HOSTED_SESSION", "1")
+                .env("JUSTRUST_HOSTED_LEASES", "1")
+                .env("JUSTRUST_HOSTED_MIRROR_ISOLATION", "0")
+                .env("JUSTRUST_PEER_CACHE", "1")
+                .env("JUSTRUST_DEPCACHE", "1")
+                .output().unwrap();
+            std::fs::remove_dir_all(base).unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let base = PathBuf::from(std::env::var_os(FIXTURE).unwrap());
+        assert_eq!(base.parent().unwrap(), std::env::temp_dir());
+        assert_eq!(crate::paths::home().unwrap(), base.join("x".repeat(100)));
+        let config = crate::remote_hosted::env_file_path().unwrap();
+        assert!(config.starts_with(base.join("config")));
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let login = |key: &str, endpoint: &str| {
+            std::fs::write(
+                &config,
+                format!("JCODE_API_KEY={key}\nJCODE_API_BASE=https://{endpoint}.invalid/v1\n"),
+            )
+            .unwrap();
+        };
+        remote_backend::save(&Backend::Hosted).unwrap();
+        login("key-one", "first");
+        let linux = DaemonScope::current().unwrap();
+        let dir = crate::remote::dir().unwrap();
+        assert_eq!(linux.socket().unwrap(), dir.join("daemon.sock"));
+        assert!(!linux.isolated_mirror());
+        assert!(hosted_leases_enabled(&linux));
+        assert!(crate::remote_session::enabled());
+        save_active_prefix(&linux, "/linux");
+        crate::remote_windows::select("macos").unwrap();
+        let first = DaemonScope::current().unwrap();
+        let id = first.macos().unwrap();
+        let socket = first.socket().unwrap();
+        assert!(socket.as_os_str().len() < 104);
+        let private = crate::remote_hosted::dir().unwrap();
+        assert!(private.ends_with(id));
+        assert_eq!(
+            first.file("daemon.lock").unwrap(),
+            private.join("daemon.lock")
+        );
+        for name in ["daemon.log", "daemon-status", "active-prefix"] {
+            assert_eq!(first.state(name).unwrap(), private.join(name));
+        }
+        assert!(active_prefix().is_empty());
+        save_active_prefix(&first, "/mac-one");
+        assert_eq!(active_prefix(), "/mac-one");
+        let target = remote_backend::Target {
+            dest: "jrbuild@macos-test.invalid".into(),
+            opts: vec![
+                "-i".into(),
+                private.join("id_ed25519").display().to_string(),
+            ],
+            native: None,
+        };
+        first.check_target(&target).unwrap();
+        assert!(first.isolated_mirror());
+        assert!(!hosted_leases_enabled(&first));
+        assert!(!crate::remote_session::enabled());
+        assert!(!peercache::enabled());
+        assert!(connect().is_err());
+        assert!(!hosted_warm_ready("key-one"));
+
+        login("key-two", "first");
+        let second = DaemonScope::current().unwrap();
+        assert_ne!(second.socket().unwrap(), socket);
+        assert_ne!(second.identity(), first.identity());
+        assert!(second.check_target(&target).is_err());
+        assert!(first.verify().is_err());
+        assert!(connect_for_run(Some(id)).is_err());
+        assert!(active_prefix().is_empty());
+        login("key-two", "other");
+        assert!(second.verify().is_err());
+        assert_ne!(second.macos(), DaemonScope::current().unwrap().macos());
+        std::fs::remove_file(&config).unwrap();
+        assert!(DaemonScope::current().is_err());
+        assert!(active_prefix().is_empty());
+        login("key-one", "first");
+        remote_backend::save(&Backend::Aws).unwrap();
+        assert!(first.verify().is_err());
+        remote_backend::save(&Backend::Hosted).unwrap();
+        assert_eq!(active_prefix(), "/mac-one");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("active-prefix")).unwrap(),
+            "/linux"
+        );
+
+        let expected = id.to_owned();
+        std::thread::spawn(move || daemon(Some(&expected)).unwrap());
+        let start = Instant::now();
+        while status().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "daemon did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut stream = connect_for_run(Some(id)).unwrap();
+        assert!(!peercache::sock_path().unwrap().exists());
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write_frame(&mut stream, &Msg::PreSync { roots: vec![] }, &[]).unwrap();
+        assert!(read_frame(&mut stream).unwrap().is_none());
+        login("key-two", "first");
+        assert!(status().is_none());
+        std::fs::remove_file(socket).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn remote_disconnect_retains_bounded_cause_for_waiting_run() {
@@ -4557,6 +4951,7 @@ mod tests {
         let (tx, rx) = channel();
         link.routes.lock().unwrap().runs.insert(77, tx);
         let d = Daemon {
+            scope: DaemonScope::Other("linux"),
             status_hint: None,
             sync: SyncQueue::new(Sync {
                 install_retry: Default::default(),
@@ -4572,7 +4967,7 @@ mod tests {
                 ..Default::default()
             }),
             next_id: AtomicU64::new(100),
-            watcher: Watcher::new(channel().0).unwrap(),
+            watcher: Some(Watcher::new(channel().0).unwrap()),
             sock: (sock.clone(), crate::sys::file_id(&md)),
             lock: Mutex::new(Some(lock)),
             draining: AtomicBool::new(false),
@@ -4969,6 +5364,7 @@ mod tests {
             },
         });
         let d = Daemon {
+            scope: DaemonScope::Other("linux"),
             status_hint: None,
             sync: SyncQueue::new(Sync {
                 install_retry: Default::default(),
@@ -4981,7 +5377,7 @@ mod tests {
             }),
             info: Mutex::default(),
             next_id: AtomicU64::new(1),
-            watcher: Watcher::new(channel().0).unwrap(),
+            watcher: Some(Watcher::new(channel().0).unwrap()),
             sock: (base.join("unused.sock"), (0, 0)),
             lock: Mutex::new(None),
             draining: AtomicBool::new(false),
@@ -5006,7 +5402,7 @@ mod tests {
         assert_eq!(st.repair_roots(), vec![a.clone()]);
         // B is the next requested workspace. Repair A first, even though A
         // has no new local changes, and do not resend unrelated source.
-        assert_eq!(repair_sources(&d, &mut st, &link).unwrap(), 2);
+        assert_eq!(repair_sources(&d, &mut st, &link, &[]).unwrap(), 2);
         assert_eq!(push_root(&d, &mut st, &b).unwrap(), 0);
         assert_eq!(
             read_frame(&mut frames).unwrap().unwrap(),
@@ -5031,10 +5427,10 @@ mod tests {
         // Sending retries is not proof of remote success. An outstanding
         // ENOSPC receipt still rejects the build and schedules them again.
         assert!(check_sync_failures(&mut st, &full, None).is_err());
-        assert_eq!(repair_sources(&d, &mut st, &link).unwrap(), 2);
+        assert_eq!(repair_sources(&d, &mut st, &link, &[]).unwrap(), 2);
         assert!(check_sync_failures(&mut st, &SyncAck::default(), None).is_ok());
         assert!(st.repair_roots().is_empty());
-        assert_eq!(repair_sources(&d, &mut st, &link).unwrap(), 0);
+        assert_eq!(repair_sources(&d, &mut st, &link, &[]).unwrap(), 0);
         // A unavailable or changed into a non-regular source must not be
         // interpreted as a successful repair, or authorize B on stale A.
         let receipt = SyncAck {
@@ -5045,10 +5441,10 @@ mod tests {
         assert!(check_sync_failures(&mut st, &receipt, None).is_err());
         std::fs::remove_file(a.join("lib.rs")).unwrap();
         std::fs::create_dir(a.join("lib.rs")).unwrap();
-        assert!(repair_sources(&d, &mut st, &link).is_err());
+        assert!(repair_sources(&d, &mut st, &link, &[]).is_err());
         assert_eq!(st.repair_roots(), vec![a.clone()]);
         std::fs::rename(&a, base.join("unavailable-a")).unwrap();
-        assert!(repair_sources(&d, &mut st, &link).is_err());
+        assert!(repair_sources(&d, &mut st, &link, &[]).is_err());
         assert_eq!(st.repair_roots(), vec![a]);
         link.kill();
         drop(st);
@@ -5092,6 +5488,7 @@ mod tests {
             clean_event_gen: None,
         };
         let d = Daemon {
+            scope: DaemonScope::Other("linux"),
             status_hint: None,
             sync: SyncQueue::new(Sync {
                 install_retry: Default::default(),
@@ -5104,7 +5501,7 @@ mod tests {
             }),
             info: Mutex::default(),
             next_id: AtomicU64::new(1),
-            watcher: Watcher::new(channel().0).unwrap(),
+            watcher: Some(Watcher::new(channel().0).unwrap()),
             sock: (base.join("unused.sock"), (0, 0)),
             lock: Mutex::new(None),
             draining: AtomicBool::new(false),
@@ -5307,6 +5704,7 @@ mod tests {
         };
         let other = base.join("unrelated");
         let d = Daemon {
+            scope: DaemonScope::Other("linux"),
             status_hint: None,
             sync: SyncQueue::new(Sync {
                 install_retry: Default::default(),
@@ -5319,7 +5717,7 @@ mod tests {
             }),
             info: Mutex::default(),
             next_id: AtomicU64::new(1),
-            watcher: Watcher::new(channel().0).unwrap(),
+            watcher: Some(Watcher::new(channel().0).unwrap()),
             sock: (base.join("unused.sock"), (0, 0)),
             lock: Mutex::new(None),
             draining: AtomicBool::new(false),

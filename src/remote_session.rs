@@ -1292,13 +1292,19 @@ fn enabled_value(value: Option<&std::ffi::OsStr>, compatible: bool) -> bool {
 }
 
 pub fn enabled() -> bool {
-    enabled_value(
-        std::env::var_os("JUSTRUST_HOSTED_SESSION").as_deref(),
-        cfg!(all(target_os = "linux", target_arch = "x86_64")),
-    )
+    // The broker and its pinned executable are a Linux-host protocol. A
+    // Linux client selecting a Mac must not upload its binary, even on opt-in.
+    matches!(crate::remote_windows::selected_platform(), Ok("linux"))
+        && enabled_value(
+            std::env::var_os("JUSTRUST_HOSTED_SESSION").as_deref(),
+            cfg!(all(target_os = "linux", target_arch = "x86_64")),
+        )
 }
 
 pub fn command(target: &Target, prefix: &str) -> Result<Command> {
+    if crate::remote_windows::selected_platform()? != "linux" {
+        bail!("durable hosted sessions require a Linux host");
+    }
     check_prefix(prefix)?;
     let executable = crate::remote_build::ensure_session_executable(target)?;
     command_with_executable(target, prefix, &executable)

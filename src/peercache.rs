@@ -84,6 +84,9 @@ const SYNC_MAX_ITEMS: usize = 400;
 
 pub fn enabled() -> bool {
     depcache::enabled()
+        // The default peer socket belongs to a different backend. A Mac
+        // invocation must neither warm that daemon nor fetch from its relay.
+        && !matches!(crate::remote_windows::selected_platform(), Ok("macos"))
         // The relay serves the daemon's default cache, which would make a
         // namespaced (deliberately empty) cache warm again.
         && matches!(paths::cache_namespace(), Ok(None))
@@ -263,9 +266,10 @@ pub fn known_toolchains(root: &Path) -> HashSet<String> {
 /// After a successful store by the shim: remember it for push and pull.
 /// Runs even when this build opted out of the peer cache
 /// (`JUSTRUST_PEER_CACHE=0` only stops it fetching): the journal is how the
-/// other machine gets the entry later, and appending a line is cheap.
+/// other machine gets the entry later, and appending a line is cheap. The
+/// Mac backend never participates in that shared journal, even on opt-in.
 pub fn record_store(plan: &Plan, line: &str, wall: f64, tc: &str) {
-    if !depcache::enabled() {
+    if !depcache::enabled() || matches!(crate::remote_windows::selected_platform(), Ok("macos")) {
         return;
     }
     let root = &plan.root;
