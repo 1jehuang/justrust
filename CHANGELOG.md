@@ -17,6 +17,9 @@ All notable changes. Versions follow [semver](https://semver.org); while in
   See [Build macOS binaries on hosted Linux](docs/macos-linux.md).
 - Remote builds and `test --no-run` now fetch artifacts from the mirror used
   by that build, even when a second daemon connects during compilation.
+- After an edit, `test --no-run` now returns the selected executables and
+  manifest even when it joins or replays a prebuild. A background prediction
+  with different connection settings no longer disconnects a foreground build.
 - Hosted failure telemetry now correlates failures with their run ID, including
   speculative `-pre` runs, and reports a fixed transport cause and last reached
   phase instead of only `remote_transport`. Typed I/O and malformed-frame causes

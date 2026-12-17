@@ -2695,18 +2695,16 @@ fn run_remote_inner(
                 let artifact_cwd = || format!("{remote_prefix}{}", cwd.display());
                 if compile_only {
                     compile_stdout.finish(&mut so, &mut se, json_output)?;
-                    // A prebuild only warms the machine's target dir: the
-                    // request it guessed runs its tests there.
-                    if code == 0 && !crate::buildd::is_guess() {
+                    // Exact --no-run predictions are also final answers.
+                    if code == 0 && crate::buildd::return_test_artifacts() {
                         crate::remote_macos::verify_scope(macos_scope)?;
                         compile_stdout.require_success()?;
                         diagnostic.stage = "remote_artifacts";
                         diagnostic.transport_phase = "artifact_download";
+                        let cwd = artifact_cwd();
+                        let producer = test_artifact_run(run_id, &summary, &cwd, &full)?;
                         let (line, artifacts) = crate::remote_artifacts::fetch_tests(
-                            &full,
-                            started_at,
-                            run_id,
-                            &artifact_cwd(),
+                            &full, started_at, &producer, &cwd,
                         )
                         .context(
                             "compiled tests remotely, but returning selected executables failed",
@@ -2894,6 +2892,43 @@ impl CompileOutput {
         }
         Ok(())
     }
+}
+
+/// Worker buildd can attach the admitted request to an identical running
+/// build or replay an exact prebuild. Its run alias points at the producer's
+/// receipt (buildd::link_run). The artifact server checks the producer ID
+/// against that receipt. Only the fetch uses it, never admission or the
+/// directory where we publish this request's manifest.
+fn test_artifact_run(request: &str, summary: &[u8], cwd: &str, args: &[String]) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Receipt {
+        id: String,
+        subcommand: String,
+        exit: i32,
+        cwd: String,
+        args: Vec<String>,
+    }
+    // Missing recording data cannot authorize a different run. Preserve
+    // direct fetches on older workers: selected_run checks the disk receipt.
+    let Ok(receipt) = serde_json::from_slice::<Receipt>(summary) else {
+        return Ok(request.to_owned());
+    };
+    if receipt.id != request {
+        anyhow::ensure!(
+            !receipt.id.is_empty()
+                && receipt
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && receipt.exit == 0
+                && receipt.subcommand == "test"
+                && receipt.cwd == cwd
+                && crate::remote_artifacts::test_no_run(args)
+                && receipt.args == compile_only_args(args),
+            "shared test receipt does not match the requested compile-only run"
+        );
+    }
+    Ok(receipt.id)
 }
 
 /// Force Cargo's machine-readable artifact stream without changing selectors.
@@ -3254,6 +3289,53 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn shared_test_fetch_uses_only_the_producer_from_the_matching_exit() {
+        let cwd = "/isolated/workspace";
+        let args = [
+            "test",
+            "--target=aarch64-apple-darwin",
+            "--bin=fixture",
+            "--no-run",
+            "--message-format=json",
+        ]
+        .map(String::from);
+        let receipt = serde_json::json!({
+            "id":"shared-pre", "subcommand":"test", "exit":0, "cwd":cwd,
+            "args":super::compile_only_args(&args)
+        });
+        let select = |value: &serde_json::Value| {
+            super::test_artifact_run("requested", &serde_json::to_vec(value).unwrap(), cwd, &args)
+        };
+        assert_eq!(select(&receipt).unwrap(), "shared-pre");
+        assert_eq!(
+            super::test_artifact_run("requested", b"", cwd, &args).unwrap(),
+            "requested"
+        );
+        for id in ["requested", "concurrent-42"] {
+            let mut other = receipt.clone();
+            other["id"] = id.into();
+            assert_eq!(select(&other).unwrap(), id);
+        }
+        for (key, value) in [
+            ("id", "../other".into()),
+            ("id", "".into()),
+            ("exit", 101.into()),
+            ("subcommand", "build".into()),
+            ("cwd", "/another/workspace".into()),
+            ("args", serde_json::json!(["test", "--no-run"])),
+        ] {
+            let mut other = receipt.clone();
+            other[key] = value;
+            assert!(select(&other).is_err(), "{key}");
+        }
+        for (i, arg) in [(1, "--target=x86_64-apple-darwin"), (2, "--bin=other")] {
+            let mut other = receipt.clone();
+            other["args"][i] = arg.into();
+            assert!(select(&other).is_err());
+        }
     }
 
     #[test]

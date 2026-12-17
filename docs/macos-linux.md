@@ -33,8 +33,11 @@ The worker uses Rust's Mach-O linker and Zig's `libSystem` stub, not a full
 Apple SDK. The default hosted toolchain selection installs matching Rust
 target libraries. An explicit `JUSTRUST_TOOLCHAIN=system` opts out of
 managed cross tools. Omit `--release` for a debug build. `test --no-run` returns
-the selected test executables and prints their paths. It does **not** run them.
-Run and test on a compatible Mac.
+the selected test executables and prints their paths, including when a
+background build already compiled them. With `--message-format=json`, read
+the `executable` field of each `compiler-artifact` with `profile.test` set
+to `true` instead of scanning the target directory for old harnesses.
+The command does **not** run them. Run and test on a compatible Mac.
 
 Pass exactly one `--target`. Use the default target directory: omit `--config`
 and `--target-dir`, and leave `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR`

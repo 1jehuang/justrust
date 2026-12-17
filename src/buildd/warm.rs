@@ -78,7 +78,7 @@ pub(super) fn niceness(req: &Request) -> i32 {
     let warm = req
         .env
         .iter()
-        .any(|(k, v)| k == GUESS_ENV && v == GUESS_WARM);
+        .any(|(k, v)| k == GUESS_ENV && matches!(v.as_str(), GUESS_WARM | GUESS_WARM_NO_RUN));
     if warm { 19 } else { 10 }
 }
 
@@ -86,7 +86,12 @@ pub(super) fn niceness(req: &Request) -> i32 {
 pub(super) fn mark(req: &mut Request) {
     for (k, v) in req.env.iter_mut() {
         if k == GUESS_ENV {
-            *v = GUESS_WARM.into();
+            *v = if v == GUESS_NO_RUN {
+                GUESS_WARM_NO_RUN
+            } else {
+                GUESS_WARM
+            }
+            .into();
         }
     }
     if cfg!(target_os = "linux") && !req.env.iter().any(|(k, _)| k == crate::memgov::ENV) {

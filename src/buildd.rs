@@ -66,8 +66,10 @@ const CHILD_ENV: &str = "JUSTRUST_BUILDD_CHILD";
 /// Set on a prebuild: a guess nobody waits for. It routes like the request
 /// it copies (hosted when that is where the request goes), never falls back
 /// to a local compile after a remote failure, never compiles locally on
-/// battery, and does not bring compile-only test executables back.
+/// battery, and only brings test executables back for an exact `--no-run`.
 pub const GUESS_ENV: &str = "JUSTRUST_BUILDD_GUESS";
+const GUESS_NO_RUN: &str = "no-run";
+const GUESS_WARM_NO_RUN: &str = "warm-no-run";
 
 /// Set on a build whose units a compile-only prebuild compiled first:
 /// `<prebuild run id> <seconds this request waited for it>`. That build
@@ -220,6 +222,17 @@ fn no_result(b: &Build, l: &Log) -> bool {
 /// This process is a prebuild: started on a guess, with nobody waiting.
 pub fn is_guess() -> bool {
     std::env::var_os(GUESS_ENV).is_some()
+}
+
+/// Only a prediction of a test *run* can leave the executables on the
+/// worker. An explicit `test --no-run` can be attached to or replayed as
+/// the final answer, including its local paths and selected manifest.
+pub fn return_test_artifacts() -> bool {
+    returns_tests(std::env::var_os(GUESS_ENV).as_deref())
+}
+
+fn returns_tests(guess: Option<&std::ffi::OsStr>) -> bool {
+    guess.is_none_or(|v| matches!(v.to_str(), Some(GUESS_NO_RUN | GUESS_WARM_NO_RUN)))
 }
 
 /// On by default; `JUSTRUST_BUILDD=0` builds in the client as before.
@@ -2223,6 +2236,29 @@ fn needs_compile_only(argv: &[String]) -> bool {
             .any(|a| a == "--no-run")
 }
 
+/// Record the distinction before adding `--no-run`: the resulting Cargo
+/// argv alone cannot tell which predictions must deliver executables.
+fn prepare_guess(req: &mut Request, queued: bool) -> (bool, Option<String>) {
+    let compile_only = needs_compile_only(&req.argv);
+    // Compare units using the original environment, not the guess markers
+    // or the warm queue's memory governor.
+    let units = compile_only.then(|| units_key(req)).flatten();
+    let marker = if is_test(&req.argv) && !compile_only {
+        GUESS_NO_RUN
+    } else {
+        "1"
+    };
+    if compile_only {
+        req.argv = no_run_argv(&req.argv);
+    }
+    req.env.retain(|(k, _)| k != GUESS_ENV);
+    req.env.push((GUESS_ENV.into(), marker.into()));
+    if queued {
+        warm::mark(req);
+    }
+    (compile_only, units)
+}
+
 /// `test ARGS -- FILTERS` -> `test ARGS --no-run`: the same units, no run.
 fn no_run_argv(argv: &[String]) -> Vec<String> {
     let mut out: Vec<String> = argv.iter().take_while(|a| *a != "--").cloned().collect();
@@ -2551,11 +2587,7 @@ fn prebuild_loop(dm: &Arc<Daemon>, rx: std::sync::mpsc::Receiver<PathBuf>) {
             // Never run an agent's tests on a guess: they may touch files,
             // sockets or processes, and a cancelled prebuild would kill
             // them mid-run. Compile the same units only.
-            let compile_only = needs_compile_only(&req.argv);
-            let units = compile_only.then(|| units_key(&req)).flatten();
-            if compile_only {
-                req.argv = no_run_argv(&req.argv);
-            }
+            let (compile_only, units) = prepare_guess(&mut req, queued.contains(&key));
             // Its own run id: never the pinned id of the request it copies.
             // A pinned id also keeps the router from sending it remote.
             req.env.retain(|(k, _)| k != "JUSTRUST_RUN_ID_OVERRIDE");
@@ -2564,11 +2596,6 @@ fn prebuild_loop(dm: &Arc<Daemon>, rx: std::sync::mpsc::Receiver<PathBuf>) {
             // Nobody waits for it: not an agent build in history and trend
             // statistics. The slot stays the agent's (JUSTRUST_SLOT_SESSION).
             req.env.retain(|(k, _)| k != "JCODE_SESSION_ID");
-            req.env.retain(|(k, _)| k != GUESS_ENV);
-            req.env.push((GUESS_ENV.into(), "1".into()));
-            if queued.contains(&key) {
-                warm::mark(&mut req);
-            }
             // One prebuild of a command in a build directory at a time, over
             // all daemons: wait for the other one, then find its units Fresh.
             let claim = match dir().map(|d| prebuild_claim(&d.join("prebuild"), &req)) {
@@ -3096,6 +3123,26 @@ mod tests {
             "--message-format=json-render-diagnostics"
         ])));
         assert!(!needs_compile_only(&v(&["check"])));
+    }
+
+    #[test]
+    fn only_replayable_no_run_predictions_return_selected_tests() {
+        assert!(returns_tests(None));
+        for queued in [false, true] {
+            for sub in ["test", "t"] {
+                let mut exact = req(&[], &[sub, "--lib", "--no-run"]);
+                let mut run = req(&[], &[sub, "--lib", "--", "--no-run"]);
+                let original = units_key(&run);
+                assert_eq!(prepare_guess(&mut exact, queued), (false, None));
+                assert_eq!(prepare_guess(&mut run, queued), (true, original));
+                assert_eq!(run.argv, exact.argv);
+                for (predicted, expected) in [(&exact, true), (&run, false)] {
+                    let (_, marker) = predicted.env.iter().find(|(k, _)| k == GUESS_ENV).unwrap();
+                    assert_eq!(returns_tests(Some(marker.as_ref())), expected);
+                    assert_eq!(warm::niceness(predicted), if queued { 19 } else { 10 });
+                }
+            }
+        }
     }
 
     #[test]
