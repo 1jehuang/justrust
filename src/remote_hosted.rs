@@ -1984,7 +1984,7 @@ fn macos_destination(address: &str, user: &str, port: u16) -> bool {
     // The original private relay has a server-selected login. Isolated guest
     // leases have a fixed build user and a lease-specific host key name.
     if address == "macos-ssh.jcode.sh" {
-        return !user.eq_ignore_ascii_case("root") && user != "0";
+        return !user.eq_ignore_ascii_case("root") && user != "0" && user != "jrbuild";
     }
     user == "jrbuild"
         && address
@@ -1992,6 +1992,10 @@ fn macos_destination(address: &str, user: &str, port: u16) -> bool {
             .and_then(|s| s.strip_suffix(".jcode.sh"))
             .is_some_and(|id| {
                 id.len() == 32
+                    && !matches!(
+                        id,
+                        "00000000000000000000000000000000" | "00000000000000000000000000000001"
+                    )
                     && id
                         .bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -2428,7 +2432,11 @@ fn macos_target(d: &Path, user: &str, address: &str, proxy: &str) -> Result<Targ
     }
     let dest = format!("{user}@{address}");
     let mut opts = vec!["-F".to_owned(), "none".to_owned()];
-    opts.extend(pinned_ssh_options(d, true));
+    // Let OpenSSH associate -i with its adjacent id_ed25519-cert.pub. An
+    // explicit CertificateFile plus the cert-only filter can discard the
+    // bare identity and leave ssh trying to sign with the public certificate.
+    // Keep the filter: a missing sidecar must not permit bare-key login.
+    opts.extend(pinned_ssh_options(d, false));
     for s in [
         // If -i disappears, OpenSSH must not try its default key files.
         "IdentityFile=none",
@@ -4545,6 +4553,15 @@ mod tests {
             ),
             ("address", json!("macos-0123456789abcdef.jcode.sh")),
             (
+                "address",
+                json!("macos-00000000000000000000000000000000.jcode.sh"),
+            ),
+            (
+                "address",
+                json!("macos-00000000000000000000000000000001.jcode.sh"),
+            ),
+            ("address", json!("macos-ssh.jcode.sh")),
+            (
                 "native",
                 json!({"address":ready.address,"port":443,"server_name":"x.invalid",
                 "certificate_sha256":"a".repeat(64),"key_path":"key","resume_path":"resume"}),
@@ -4640,6 +4657,18 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
         assert!(target.native.is_none());
         assert_eq!(&target.opts[..2], ["-F", "none"]);
+        assert!(
+            !target
+                .opts
+                .iter()
+                .any(|o| o.starts_with("CertificateFile="))
+        );
+        assert!(
+            target
+                .opts
+                .windows(2)
+                .any(|pair| { pair[0] == "-i" && Path::new(&pair[1]) == d.join("id_ed25519") })
+        );
         assert_eq!(
             target
                 .opts
@@ -4657,13 +4686,6 @@ mod tests {
             "ForwardX11=no",
             "ClearAllForwardings=yes",
             "PubkeyAcceptedAlgorithms=ssh-ed25519-cert-v01@openssh.com",
-            &format!(
-                "CertificateFile=\"{}\"",
-                d.join("id_ed25519-cert.pub")
-                    .display()
-                    .to_string()
-                    .replace('\\', "\\\\")
-            ),
             &format!(
                 "UserKnownHostsFile=\"{}\"",
                 d.join("known_hosts")
