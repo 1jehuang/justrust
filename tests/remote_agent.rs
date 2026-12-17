@@ -147,6 +147,11 @@ impl Agent {
     }
 
     fn start_in(dir: PathBuf, copy: bool) -> Agent {
+        // ENOSPC recovery sweeps TMPDIR and looks for idle builds in
+        // ~/.cache and ~/.jcode/scratch, not just JUSTRUST_HOME. Keep it
+        // away from other builds on the runner, even under disk pressure.
+        let tmp = dir.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
         let executable = if copy {
             let path = dir.join("justrust");
             std::fs::copy(env!("CARGO_BIN_EXE_justrust"), &path).unwrap();
@@ -155,10 +160,18 @@ impl Agent {
             PathBuf::from(env!("CARGO_BIN_EXE_justrust"))
         };
         let mut command = Command::new(executable);
+        // The offline Cargo checks still need the installed toolchain.
+        if std::env::var_os("RUSTUP_HOME").is_none()
+            && let Some(home) = dirs::home_dir()
+        {
+            command.env("RUSTUP_HOME", home.join(".rustup"));
+        }
         command
             .arg("__agent")
             .arg(dir.join("root"))
+            .env("HOME", &dir)
             .env("JUSTRUST_HOME", dir.join("home"))
+            .env("TMPDIR", tmp)
             .env("JUSTRUST_NO_TELEMETRY", "1")
             .env("JUSTRUST_NO_UPDATE", "1")
             .env("JUSTRUST_PREBUILT", "off")
@@ -213,6 +226,7 @@ impl Agent {
         write_frame(self.w.as_mut().unwrap(), &m, payload).unwrap();
     }
 
+    #[track_caller]
     fn recv(&self) -> (Msg, Vec<u8>) {
         self.rx
             .recv_timeout(Duration::from_secs(20))
@@ -484,6 +498,8 @@ fn authenticated_enrollment_survives_agent_exit_and_native_gc_defaults_dry() {
     let output = Command::new(env!("CARGO_BIN_EXE_justrust"))
         .args(["remote", "gc", "--prefix"])
         .arg(agent.dir.join("root"))
+        .env("HOME", &agent.dir)
+        .env("TMPDIR", agent.dir.join("tmp"))
         .env("JUSTRUST_HOME", agent.dir.join("home"))
         .env("JUSTRUST_REMOTE_EVICT", "on")
         .env("JUSTRUST_NO_TELEMETRY", "1")
