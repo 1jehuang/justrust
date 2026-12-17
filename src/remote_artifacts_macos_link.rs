@@ -28,11 +28,12 @@ impl Request {
 pub(super) fn serve(request: &str, out: impl Write) -> Result<()> {
     let req: Request = serde_json::from_str(request)?;
     let dir = job_dir(&req.job)?;
+    let summary_path = dir.join("summary.json");
     ensure!(
-        dir.symlink_metadata()?.is_dir(),
-        "invalid link run directory"
+        dir.symlink_metadata()?.is_dir() && summary_path.symlink_metadata()?.is_file(),
+        "invalid link run directory or summary"
     );
-    let summary = serde_json::from_slice(&fs::read(dir.join("summary.json"))?)?;
+    let summary = serde_json::from_slice(&fs::read(summary_path)?)?;
     verify_run(&summary, &req.job, &req.cwd, &req.args)?;
     let path = dir.join(FILE);
     let meta = path.symlink_metadata()?;
@@ -102,4 +103,85 @@ pub(crate) fn fetch_macos_link(args: &[String], job: &str) -> Result<()> {
     );
     response?.persist_noclobber(dir.join(FILE))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> Request {
+        Request {
+            job: "run-123".into(),
+            cwd: "/work".into(),
+            args: vec![
+                crate::macos_link::ARG.into(),
+                "--target=aarch64-apple-darwin".into(),
+                "--bin=app".into(),
+            ],
+        }
+    }
+
+    #[test]
+    fn private_package_is_not_published_until_transport_success() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        let req = request();
+        let data = crate::macos_link::sample_package(&req.job);
+        let mut wire = Vec::new();
+        send(&data, &mut wire)?;
+        let received = receive(&wire[..], dir, &req)?;
+        let path = dir.join(FILE);
+        assert!(!path.exists());
+        received.persist_noclobber(&path)?;
+        assert_eq!(fs::read(&path)?, data);
+        #[cfg(unix)]
+        assert_eq!(crate::sys::mode(&path.metadata()?, &path) & 0o777, 0o600);
+        fs::write(&path, b"existing")?;
+        assert!(
+            receive(&wire[..], dir, &req)?
+                .persist_noclobber(&path)
+                .is_err()
+        );
+        assert_eq!(fs::read(path)?, b"existing");
+        Ok(())
+    }
+
+    #[test]
+    fn transfer_rejects_wrong_run_sizes_corruption_and_truncation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut req = request();
+        let mut data = crate::macos_link::sample_package(&req.job);
+        let mut wire = Vec::new();
+        send(&data, &mut wire)?;
+        for len in [0, 7, 8, wire.len() - 1] {
+            assert!(receive(&wire[..len], dir.path(), &req).is_err());
+        }
+        for size in [
+            0,
+            data.len() as u64 - 1,
+            data.len() as u64 + 1,
+            MAX_BYTES + 1,
+            u64::MAX,
+        ] {
+            let mut bad = wire.clone();
+            bad[..8].copy_from_slice(&size.to_le_bytes());
+            assert!(receive(&bad[..], dir.path(), &req).is_err());
+        }
+        data[25] ^= 1;
+        let mut damaged = Vec::new();
+        send(&data, &mut damaged)?;
+        assert!(receive(&damaged[..], dir.path(), &req).is_err());
+        req.job = "run-456".into();
+        assert!(receive(&wire[..], dir.path(), &req).is_err());
+        req.job = "../other".into();
+        assert!(serve(&serde_json::to_string(&req)?, Vec::new()).is_err());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("redirect");
+            std::os::unix::fs::symlink(dir.path(), &link)?;
+            assert!(receive(&wire[..], &link, &request()).is_err());
+        }
+        Ok(())
+    }
 }

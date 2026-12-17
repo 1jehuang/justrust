@@ -69,6 +69,13 @@ fn with_checksum(mut data: Vec<u8>) -> Vec<u8> {
     data
 }
 
+pub(crate) fn sample_package(job: &str) -> Vec<u8> {
+    let obj = macho(CPU_TYPE_ARM64, MH_OBJECT, MACOS);
+    let mut header = plan(obj.len());
+    header.job = job.into();
+    packet(&header, &obj)
+}
+
 #[test]
 fn typed_round_trip_binds_run_and_target_and_extracts_by_position() {
     for (cpu, target, other) in [(CPU_TYPE_ARM64, ARM, INTEL), (CPU_TYPE_X86_64, INTEL, ARM)] {
@@ -241,4 +248,141 @@ fn receiver_checks_objects_and_every_archive_member() {
     plan.inputs.push(Input::Archive(8));
     let thin = [obj.as_slice(), b"!<thin>\n"].concat();
     assert!(validate(&packet(&plan, &thin), ARM, JOB).is_err());
+}
+
+#[test]
+fn complete_and_unambiguous_macos_load_commands() {
+    let legacy = macho(
+        CPU_TYPE_X86_64,
+        MH_OBJECT,
+        &[LC_VERSION_MIN_MACOSX, 16, 0x000a_0c00, 0],
+    );
+    let mut intel = plan(legacy.len());
+    intel.target = INTEL.into();
+    validate(&packet(&intel, &legacy), INTEL, JOB).unwrap();
+
+    let mut duplicate = macho(CPU_TYPE_ARM64, MH_OBJECT, &MACOS.repeat(2));
+    let trailing = duplicate.clone();
+    duplicate[16..20].copy_from_slice(&2_u32.to_le_bytes());
+    let mut truncated_tools = macho(CPU_TYPE_ARM64, MH_OBJECT, MACOS);
+    truncated_tools[52] = 1;
+    let mut absent = macho(CPU_TYPE_ARM64, MH_OBJECT, &[]);
+    absent[16] = 0;
+    for bad in [duplicate, trailing, truncated_tools, absent] {
+        assert!(validate(&packet(&plan(bad.len()), &bad), ARM, JOB).is_err());
+    }
+}
+
+#[test]
+fn only_the_requested_successful_compile_can_supply_inputs() {
+    let args = [
+        super::ARG,
+        "--target=aarch64-apple-darwin",
+        "--bin=app",
+        "--locked",
+    ]
+    .map(String::from);
+    let p = super::request(args.iter().map(Into::into)).unwrap();
+    let mut s = crate::summary::Summary {
+        id: JOB.into(),
+        cwd: "/work".into(),
+        subcommand: "rustc".into(),
+        args: super::compile_args(&p, JOB, "/agent/snapshot/justrust").unwrap(),
+        ..Default::default()
+    };
+    use super::verify_run as check;
+    check(&s, JOB, "/work", &args).unwrap();
+    assert!(check(&s, "other", "/work", &args).is_err());
+    assert!(check(&s, JOB, "/elsewhere", &args).is_err());
+    for name in [
+        "--bin=other",
+        "--bin=../app",
+        "--bin=*",
+        "--config=foo",
+        "--profile=release",
+    ] {
+        let mut other = args.clone();
+        other[2] = name.into();
+        assert!(check(&s, JOB, "/work", &other).is_err());
+    }
+    assert!(check(&s, JOB, "/work", &args[..3]).is_err());
+    s.exit = 101;
+    assert!(check(&s, JOB, "/work", &args).is_err());
+    s.exit = 0;
+    s.args.insert(4, "--release".into());
+    assert!(check(&s, JOB, "/work", &args).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn capture_resolves_cc_archives_in_place_but_never_exports_search_paths() {
+    use super::capture::parse;
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = tmp.path().join(super::PROFILE_NAME);
+    let dir = profile.join("build/dep-123/out");
+    fs::create_dir_all(&dir).unwrap();
+    let object = macho(CPU_TYPE_ARM64, MH_OBJECT, MACOS);
+    let main = dir.join("main.o");
+    let lib = dir.join("libhello.a");
+    fs::write(&main, &object).unwrap();
+    fs::write(&lib, archive(&[&object])).unwrap();
+    let out = profile.join("app");
+    let args = [
+        "-flavor",
+        "darwin",
+        main.to_str().unwrap(),
+        "-lhello",
+        "-framework",
+        "CoreFoundation",
+        "-lSystem",
+        "-arch",
+        "arm64",
+        "-platform_version",
+        "macos",
+        "11.0",
+        "11.0",
+        "-syslibroot",
+        "/linux/sdk",
+        "-L",
+        dir.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "-dead_strip",
+        "--jr-job=run-123",
+    ]
+    .map(String::from);
+    let (plan, files, output) = parse(&args).unwrap();
+    assert_eq!(output, out);
+    assert_eq!(files, [main, lib.clone()]);
+    assert!(
+        matches!(&plan.inputs[..], [Input::Object(_), Input::Archive(_), Input::Framework(f), Input::Library(l)] if f=="CoreFoundation" && l=="System")
+    );
+    assert!(plan.dead_strip);
+    assert!(!serde_json::to_string(&plan).unwrap().contains('/'));
+    bundle::write(&plan, &files, &output).unwrap();
+    assert!(!crate::sys::is_executable(&output));
+    for extra in [
+        "@options",
+        "-force_load",
+        "-lc/../foo",
+        "-lnot_available",
+        "--jr-job=other",
+        "-L",
+        "-F/Mac",
+        "-o",
+    ] {
+        let mut bad = args.to_vec();
+        bad.push(extra.into());
+        assert!(parse(&bad).is_err(), "{extra}");
+    }
+    let mut outside = args.clone();
+    outside[16] = tmp.path().display().to_string();
+    assert!(parse(&outside).is_err());
+    let dynamic = dir.join("libhello.dylib");
+    fs::write(&dynamic, &object).unwrap();
+    assert!(parse(&args).is_err());
+    fs::remove_file(dynamic).unwrap();
+    fs::remove_file(&lib).unwrap();
+    std::os::unix::fs::symlink(&output, &lib).unwrap();
+    assert!(parse(&args).is_err());
 }

@@ -4,7 +4,7 @@
 //! the boundary. Like a test bundle this is for the builder's own trusted
 //! inputs. A checksum is not authentication and a linker is not a sandbox.
 use anyhow::{Context, Result, bail, ensure};
-use object::read::macho::MachOFile64;
+use object::read::macho::{LoadCommandVariant, MachOFile64};
 use object::{Architecture, LittleEndian, Object, ObjectKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -57,25 +57,50 @@ fn object(data: &[u8], cpu: Architecture) -> Result<()> {
         file.kind() == ObjectKind::Relocatable && file.architecture() == cpu,
         "wrong architecture or non-relocatable link input"
     );
+    let mut platform = false;
+    let mut consumed = 0;
     for command in file.macho_load_commands()? {
         let command = command?;
-        match command.cmd() {
-            object::macho::LC_LINKER_OPTION => bail!("embedded linker options are not portable"),
-            object::macho::LC_BUILD_VERSION => {
-                let Some(build) = command.build_version()? else {
-                    bail!("bad build version")
-                };
-                ensure!(
-                    build.platform.get(LittleEndian) == object::macho::PLATFORM_MACOS,
-                    "non-macOS input"
-                );
+        ensure!(
+            command.cmdsize().is_multiple_of(8),
+            "misaligned load command"
+        );
+        consumed += command.cmdsize();
+        match command.variant()? {
+            LoadCommandVariant::LinkerOption(_) => {
+                bail!("embedded linker options are not portable")
             }
-            object::macho::LC_VERSION_MIN_IPHONEOS
-            | object::macho::LC_VERSION_MIN_TVOS
-            | object::macho::LC_VERSION_MIN_WATCHOS => bail!("non-macOS input"),
-            _ => {}
+            LoadCommandVariant::BuildVersion(build) => {
+                ensure!(
+                    !platform
+                        && build.platform.get(LittleEndian) == object::macho::PLATFORM_MACOS
+                        && u64::from(command.cmdsize())
+                            == size_of_val(build) as u64
+                                + 8 * u64::from(build.ntools.get(LittleEndian)),
+                    "invalid or non-macOS input"
+                );
+                platform = true;
+            }
+            LoadCommandVariant::VersionMin(min) => {
+                ensure!(
+                    !platform
+                        && command.cmd() == object::macho::LC_VERSION_MIN_MACOSX
+                        && command.cmdsize() as usize == size_of_val(min),
+                    "invalid or non-macOS input"
+                );
+                platform = true;
+            }
+            LoadCommandVariant::Segment64(..)
+            | LoadCommandVariant::Symtab(_)
+            | LoadCommandVariant::Dysymtab(_)
+            | LoadCommandVariant::LinkeditData(_) => {}
+            _ => bail!("unsupported Mach-O object command {}", command.cmd()),
         }
     }
+    ensure!(
+        platform && consumed == file.macho_header().sizeofcmds.get(LittleEndian),
+        "missing macOS platform or malformed load command table"
+    );
     Ok(())
 }
 

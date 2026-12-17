@@ -9,6 +9,8 @@ mod capture;
 mod tests;
 #[cfg(target_os = "linux")]
 pub(crate) use capture::capture;
+#[cfg(test)]
+pub(crate) use tests::sample_package;
 
 use anyhow::{Context, Result, bail, ensure};
 use bundle::Input;
@@ -21,12 +23,15 @@ pub(crate) const ARG: &str = "__macos-link";
 pub(crate) const FILE: &str = "macos.jrlink";
 pub(crate) const MAX_BYTES: u64 = bundle::LIMIT as u64;
 pub(crate) const CAPTURE: &str = "JUSTRUST_MACOS_LINK_JOB";
-const PROFILE: &str = "--profile=jr-macos-link-v1";
+const PROFILE_NAME: &str = "jr-macos-link-v1";
 
 pub(crate) fn capturing(args: &[std::ffi::OsString]) -> bool {
     cfg!(target_os = "linux")
         && crate::record::subcommand(args).as_deref() == Some("rustc")
-        && args.iter().take_while(|a| *a != "--").any(|a| a == PROFILE)
+        && args
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a.to_str().and_then(|a| a.strip_prefix("--profile=")) == Some(PROFILE_NAME))
         && std::env::var_os(CAPTURE).is_some()
 }
 
@@ -148,8 +153,6 @@ pub(crate) fn run(command: Command) -> Result<()> {
     Ok(())
 }
 
-/// The agent supplies the job identity. A fresh link argument makes Cargo
-/// regenerate this run's package, without rebuilding its dependencies.
 fn request(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Prepare> {
     use clap::Parser;
     #[derive(Parser)]
@@ -171,18 +174,44 @@ pub(crate) fn verify_run(
         "not a macOS link request"
     );
     let request = request(args.iter().map(Into::into))?;
-    let mut expected = vec!["rustc".to_string()];
-    expected.extend(request.args()?);
-    expected.push(PROFILE.into());
+    // The agent pins an immutable executable snapshot. __artifacts is a
+    // separate process with a different executable path. Validate the shape
+    // of that one argument but never open, trust or return the recorded path.
+    let (_, [linker, _, _]) = summary
+        .args
+        .split_last_chunk::<3>()
+        .context("missing link arguments")?;
+    let linker = linker
+        .strip_prefix("-Clinker=")
+        .context("missing capture linker")?;
     ensure!(
         summary.id == job
             && summary.cwd == cwd
             && summary.exit == 0
-            && summary.args.starts_with(&expected)
-            && summary.args.last() == Some(&format!("-Clink-arg=--jr-job={job}")),
+            && summary.subcommand == "rustc"
+            && linker.starts_with('/')
+            && summary.args == compile_args(&request, job, linker)?,
         "link request does not match a successful macOS preparation"
     );
     Ok(())
+}
+
+/// The agent supplies the job identity. A fresh link argument makes Cargo
+/// regenerate this run's package without rebuilding its dependencies.
+fn compile_args(p: &Prepare, id: &str, linker: &str) -> Result<Vec<String>> {
+    let mut args = vec!["rustc".to_string()];
+    args.extend(p.args()?);
+    args.extend([
+        format!("--profile={PROFILE_NAME}"),
+        format!("--config=profile.{PROFILE_NAME}.inherits=\"release\""),
+        format!("--config=profile.{PROFILE_NAME}.debug=false"),
+        format!("--config=profile.{PROFILE_NAME}.strip=\"none\""),
+        "--".into(),
+        format!("-Clinker={linker}"),
+        "-Clinker-flavor=ld64.lld".into(),
+        format!("-Clink-arg=--jr-job={id}"),
+    ]);
+    Ok(args)
 }
 
 #[cfg(target_os = "linux")]
@@ -193,23 +222,8 @@ pub(crate) fn compile() -> Result<()> {
         valid_job(&id) && std::env::var_os(crate::route::ON_AGENT).is_some(),
         "macOS link preparation requires a build agent"
     );
-    let mut args = vec!["rustc".to_string()];
-    args.extend(p.args()?);
-    args.extend([
-        PROFILE.into(),
-        "--config=profile.jr-macos-link-v1.inherits=\"release\"".into(),
-        "--config=profile.jr-macos-link-v1.debug=false".into(),
-        "--config=profile.jr-macos-link-v1.strip=\"none\"".into(),
-        "--".into(),
-        format!(
-            "-Clinker={}",
-            std::env::current_exe()?
-                .to_str()
-                .context("invalid agent path")?
-        ),
-        "-Clinker-flavor=ld64.lld".into(),
-        format!("-Clink-arg=--jr-job={id}"),
-    ]);
+    let exe = std::env::current_exe()?;
+    let args = compile_args(&p, &id, exe.to_str().context("invalid agent path")?)?;
     // SAFETY: only the dedicated single-threaded agent child reaches this
     // entry point, before normal CLI initialization or telemetry starts.
     unsafe { std::env::set_var(CAPTURE, id) };
@@ -258,9 +272,13 @@ fn finish(input: &Path, out: &Path) -> Result<()> {
     ensure!(!out.try_exists()?, "refusing to replace {}", out.display());
     let out = std::path::absolute(out)?;
     let parent = out.parent().context("invalid output path")?;
-    let temp = tempfile::Builder::new()
-        .prefix(".jr-link-")
-        .tempdir_in(parent)?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let temp = builder.prefix(".jr-link-").tempdir_in(parent)?;
     let dir = temp.path();
     let plan = bundle::decode(&bundle::read(input)?, None, Some(dir))?;
     let sdk = sdk_value(dir, "--show-sdk-path")?;

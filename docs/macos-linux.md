@@ -47,11 +47,20 @@ for an executable. `prepare` takes one `--bin` and uses a release-based profile:
 justrust macos-link prepare --target "$target" --bin myapp
 ```
 
+Use `-p PACKAGE`, `-F FEATURES`, `--no-default-features` and `--locked`
+as needed. To select the deployment version, set `MACOSX_DEPLOYMENT_TARGET`
+when preparing, not when finishing. For example, `MACOSX_DEPLOYMENT_TARGET=12.3`
+selects macOS 12.3 for either target. Each preparation gets a new run ID.
+
 `prepare` prints the path to `macos.jrlink`. Transfer that file to your Mac or
 macOS CI runner over an authenticated channel. It contains objects, archives
 and link instructions, not an executable. The limit is 512 MiB and 4,096
-inputs. The package supports SDK framework names and selected system libraries,
-not arbitrary linker flags or search paths.
+inputs. Copy it before your build history is cleaned up. Static archives from
+`cc` build scripts are resolved inside the Cargo profile's `build` directory
+on Linux. The Mac receives their validated contents, not Linux search paths.
+SDK framework names and selected system libraries are supported. Custom
+linker flags, third-party dynamic libraries and external search paths require
+a native build.
 
 **Only link packages from builds you trust.** The checksum detects corruption
 but does not authenticate the producer. The linker is not a sandbox.
