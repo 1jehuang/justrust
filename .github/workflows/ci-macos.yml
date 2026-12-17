@@ -28,20 +28,21 @@ env:
 
 jobs:
   linux-link-inputs:
-    name: Compile CoreFoundation fixture on Linux
+    name: Cross-build macOS binaries, tests and link packages on Linux
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --bin justrust
       - run: bash ci/check-darwin-handoff.sh prepare "$PWD/target/debug/justrust"
       - uses: actions/upload-artifact@v4
         with:
           name: darwin-link-inputs
-          path: ${{ runner.temp }}/handoff/*.jrlink
+          path: |
+            ${{ runner.temp }}/handoff/*.jrlink
+            ${{ runner.temp }}/handoff/*.portable
+            ${{ runner.temp }}/handoff/*.harness
           if-no-files-found: error
           retention-days: 2
 
@@ -69,7 +70,7 @@ jobs:
         with:
           name: darwin-link-inputs
           path: ${{ runner.temp }}/handoff
-      - name: Finish Linux-built CoreFoundation fixture, then test it natively
+      - name: Finish CoreFoundation link and run Linux-built app and tests natively
         run: bash ci/check-darwin-handoff.sh finish "$PWD/target/debug/justrust"
       # The recorder, sampler, and report on a real macOS build.
       - name: Smoke test the binary
@@ -140,7 +141,7 @@ jobs:
           "$bin" test 2>&1 | tee pinned.txt
           grep -q "1 passed" pinned.txt
           grep -E "pinned toolchain 1\.98\.1" pinned.txt
-          ls ~/.justrust/toolchains/1.98.1/lib/rustlib | grep -E "apple-darwin"
+          test -d "$HOME/.justrust/toolchains/1.98.1/lib/rustlib/$(rustc -vV | awk '/^host:/ {print $2}')"
           rm justrust.toml
       # The release binary (thin LTO, stripped), as the installer ships it.
       - name: Release build runs
@@ -149,12 +150,11 @@ jobs:
             --config profile.release.strip=true
           cd "$RUNNER_TEMP/dc-a" && "$GITHUB_WORKSPACE/target/release/justrust" test 2>&1 | tee rel.txt
           grep -q "1 passed" rel.txt
-      # Run last: Homebrew may link rsync into a directory already on PATH.
-      # Earlier integration steps must keep exercising Apple's stock rsync.
+      # Only this test needs upstream rsync. Avoid building Homebrew's entire
+      # dependency tree from source on Intel. Leave Apple's stock rsync alone.
       - name: Native rsync shell parser
         run: |
-          brew install rsync
-          rsync_prefix="$(brew --prefix rsync)"
-          export PATH="$rsync_prefix/bin:$PATH"
+          bash ci/check-macos-rsync.sh
+          export PATH="$RUNNER_TEMP/rsync-bin:$PATH"
           rsync --version
           cargo test --locked --lib remote_sync::tests::rsync_shell_parser_preserves_quoted_program_and_endpoint -- --exact

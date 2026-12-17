@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# No account or SDK on Linux. Transfer only the known fixture's link inputs
-# between jobs in this workflow. Never run customer code in this check.
+# No account or SDK on Linux. Only run outputs of this workflow's own fixture.
 set -euo pipefail
+test "${GITHUB_ACTIONS:-}" = true
 bin=$2
 handoff="$RUNNER_TEMP/handoff"
+fixture=$(cd "$(dirname "$0")/darwin-smoke" && pwd -P)
 work=$(mktemp -d "$RUNNER_TEMP/jr-link.XXXXXXXX")
 cd "$work"
 export JUSTRUST_HOME="$work/home"
@@ -11,34 +12,33 @@ export JUSTRUST_HOME="$work/home"
 case $1 in
   prepare)
     test "$(uname -s)" = Linux
-    mkdir -p src empty-sdk "$handoff"
-    cat > Cargo.toml <<'TOML'
-[package]
-name = "darwin-smoke"
-version = "0.1.0"
-edition = "2021"
-[workspace]
-TOML
-    cat > src/main.rs <<'RS'
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" { fn CFAbsoluteTimeGetCurrent() -> f64; }
-fn main() {
-    assert!(unsafe { CFAbsoluteTimeGetCurrent() } > 0.0);
-    std::fs::write("ran", std::env::consts::ARCH).unwrap();
-}
-RS
-    # Exercise the actual worker entry point with the workflow's Rust target
-    # libraries. No Zig is needed for this pure Rust capture-only fixture.
+    mkdir "$handoff"
+    cp -R "$fixture"/{Cargo.toml,Cargo.lock,build.rs,answer.c,src} .
+    # A required official pin uses the same target installation, Zig and
+    # rust-lld as a Linux worker. Never supply SDKROOT or a custom linker.
+    export JUSTRUST_ON_REMOTE_AGENT=1 JUSTRUST_TOOLCHAIN=1.99.0
+    export JUSTRUST_TOOLCHAIN_REQUIRED=1 MACOSX_DEPLOYMENT_TARGET=12.3
     for cpu in x86_64 aarch64; do
+      target="$cpu-apple-darwin"
+      args=(--target="$target" --bin=darwin-smoke --locked)
+      "$bin" build "${args[@]}" --release
+      cp "target/$target/release/darwin-smoke" "$handoff/$cpu.portable"
+      "$bin" test "${args[@]}" --no-run --message-format=json > tests.jsonl
+      harness=$(jq -ers '[.[] | select(.reason == "compiler-artifact" and .profile.test
+        and .target.name == "darwin-smoke") | .executable] |
+        if length == 1 then .[0] else error("expected one test executable") end' tests.jsonl)
+      test -x "$harness"
+      cp "$harness" "$handoff/$cpu.harness"
+
       run=smoke-${cpu//_/}
-      JUSTRUST_ON_REMOTE_AGENT=1 JUSTRUST_RUN_ID_OVERRIDE="$run" \
-        JUSTRUST_TOOLCHAIN=system SDKROOT="$work/empty-sdk" MACOSX_DEPLOYMENT_TARGET=12.3 \
-        "$bin" __macos-link --target="$cpu-apple-darwin" --bin=darwin-smoke
+      JUSTRUST_RUN_ID_OVERRIDE="$run" "$bin" __macos-link "${args[@]}" --features=framework
       path="$JUSTRUST_HOME/runs/$run/macos.jrlink"
-      test -s "$path" && test ! -x "$path" || exit 1
+      test -s "$path"
+      test ! -x "$path"
       "$bin" macos-link inspect "$path" | tee inspect.txt
-      grep -F "$cpu-apple-darwin macOS 12.3" inspect.txt
+      grep -F "$target macOS 12.3" inspect.txt
       grep -Fx 'framework: CoreFoundation' inspect.txt
+      grep -Fx 'library: System' inspect.txt
       cp "$path" "$handoff/$cpu.jrlink"
     done
     ;;
@@ -60,6 +60,20 @@ RS
     xcrun vtool -show-build app | grep -F 'minos 12.3'
     ./app
     grep -Fx "$cpu" ran
+    # Actions strips execute bits. Restore those only, without relinking or
+    # re-signing the portable binary or harness produced on Linux.
+    mkdir portable
+    cd portable
+    for kind in portable harness; do
+      file="$handoff/$cpu.$kind"
+      chmod 700 "$file"
+      lipo "$file" -verify_arch "$(uname -m)"
+      xcrun vtool -show-build "$file" | grep -F 'minos 12.3'
+    done
+    "$handoff/$cpu.portable"
+    grep -Fx "$cpu" ran
+    "$handoff/$cpu.harness" --exact darwin_c_archive | tee test.log
+    grep -F '1 passed' test.log
     ;;
   *) exit 1 ;;
 esac
