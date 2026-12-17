@@ -892,7 +892,8 @@ pub fn charge_run_labeled(
     cmd: Option<&str>,
     project: Option<&str>,
 ) -> std::result::Result<Option<Builds>, String> {
-    match admit_run_labeled(c, run_id, cmd, project)? {
+    let platform = crate::remote_windows::selected_platform().map_err(|e| e.to_string())?;
+    match admit_run_labeled(c, run_id, cmd, project, platform)? {
         RunAdmission::Charged { builds, .. } => Ok(builds),
         RunAdmission::Updating(update) => Err(format!(
             "planned hosted update {}: {}",
@@ -940,8 +941,8 @@ pub fn admit_run_labeled(
     run_id: &str,
     cmd: Option<&str>,
     project: Option<&str>,
+    platform: &str,
 ) -> std::result::Result<RunAdmission, String> {
-    let platform = crate::remote_windows::selected_platform().map_err(|e| e.to_string())?;
     if platform == "macos" {
         // Reject incompatible transport settings before charging this run.
         macos_proxy().map_err(|e| e.to_string())?;
@@ -1085,25 +1086,6 @@ fn run_label(s: &str, max: usize) -> String {
         .chars()
         .take(max)
         .collect()
-}
-
-/// `POST {build}/build/runs/<id>/event` (running, done, abandoned) for the
-/// operator dashboard. Fire and forget: a detached curl that never delays
-/// or fails the build, and errors are ignored.
-pub fn report_run_event(
-    run_id: &str,
-    event: &str,
-    exit_code: Option<i32>,
-    wall_s: Option<f64>,
-    failure: Option<&crate::failure::Wire>,
-) {
-    let Ok(c) = creds() else {
-        return;
-    };
-    let Ok(platform) = crate::remote_windows::selected_platform() else {
-        return;
-    };
-    report_run_event_for(&c, platform, run_id, event, exit_code, wall_s, failure);
 }
 
 /// Use the original admission identity even when the account changes while

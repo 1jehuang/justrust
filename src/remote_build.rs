@@ -1157,6 +1157,9 @@ fn machine_justrust_for(sha: Option<&str>) -> String {
 /// second served the first one's artifact requests. A copy named by its
 /// digest is never anyone else's.
 pub fn machine_justrust() -> String {
+    if crate::remote_macos::selected() {
+        return crate::remote_macos::agent_word().into();
+    }
     let stamp = crate::remote::dir()
         .ok()
         .and_then(|d| std::fs::read_to_string(d.join("remote-justrust")).ok());
@@ -1254,6 +1257,9 @@ pub fn remote_justrust_intact(t: &Target) -> Option<bool> {
 /// machine, else copy it. Otherwise build it there from crates.io at this
 /// version.
 pub fn ensure_remote_justrust(t: &Target) -> Result<()> {
+    if crate::remote_macos::selected() {
+        return crate::remote_macos::check_agent(t);
+    }
     let stamp = crate::remote::dir()?.join("remote-justrust");
     // Hosted machines run the fleet version the service advertises, so a
     // shared machine and its caches see one justrust regardless of which
@@ -1479,29 +1485,49 @@ pub const BILLING: &str = "justrust: ";
 /// Marks an [`Infra`] caused by this invocation, not the remote.
 pub const CLIENT_SIDE: &str = "local: ";
 
-/// Hosted only: charge this run before anything runs remotely. Err holds
-/// the line to show; the build then runs locally.
-/// `Ok(true)` when a hosted charge happened (the run then reports its
-/// lifecycle to the operator dashboard).
+// Preserve the charged identity, including across login and platform changes.
+type AdmittedHost = Option<(crate::remote_hosted::Creds, &'static str)>;
+type ChargeResult = Result<std::result::Result<AdmittedHost, String>>;
+
+/// Hosted only: authorize this run before anything runs remotely.
 fn charge_hosted(
+    macos_scope: Option<&str>,
     run_id: &str,
     cmd: &str,
     project: Option<&str>,
-) -> Result<std::result::Result<bool, String>> {
+) -> ChargeResult {
     if remote_backend::load() != Some(remote_backend::Backend::Hosted) {
-        return Ok(Ok(false));
+        anyhow::ensure!(
+            macos_scope.is_none(),
+            "Mac backend changed before admission"
+        );
+        return Ok(Ok(None));
     }
     let c = match crate::remote_hosted::creds() {
         Ok(c) => c,
         Err(e) => return Ok(Err(format!("{BILLING}{e}"))),
     };
+    if let Some(scope) = macos_scope {
+        anyhow::ensure!(
+            crate::remote_hosted::macos_scope_for(&c)? == scope,
+            "macOS credentials changed before admission"
+        );
+    }
+    let platform = crate::remote_windows::selected_platform()?;
+    anyhow::ensure!(
+        (platform == "macos") == macos_scope.is_some(),
+        "host platform changed before admission"
+    );
     let admission = await_hosted_admission(
-        || crate::remote_hosted::admit_run_labeled(&c, run_id, Some(cmd), project),
+        || {
+            crate::remote_macos::verify_scope(macos_scope).map_err(|e| e.to_string())?;
+            crate::remote_hosted::admit_run_labeled(&c, run_id, Some(cmd), project, platform)
+        },
         crate::remote_hosted::current_update,
         wait_for_hosted_update,
     )?;
     Ok(match admission {
-        Ok(_) => Ok(true),
+        Ok(_) => Ok(Some((c, platform))),
         Err(e)
             if e.contains("justrust upgrade")
                 || e.contains("justrust update")
@@ -1743,12 +1769,14 @@ fn heartbeat_loop(mut wait: impl FnMut() -> bool, report: impl Fn()) {
 }
 
 impl HostedRun {
-    fn new(hosted: bool, run_id: &str, started: Instant) -> Self {
+    fn new(hosted: AdmittedHost, run_id: &str, started: Instant) -> Self {
         let run_id = run_id.to_owned();
-        Self::with_reporter(hosted.then(|| {
+        Self::with_reporter(hosted.map(|(creds, platform)| {
             Arc::new(
                 move |event: &str, code, failure: Option<&crate::failure::Wire>| {
-                    crate::remote_hosted::report_run_event(
+                    crate::remote_hosted::report_run_event_for(
+                        &creds,
+                        platform,
                         &run_id,
                         event,
                         code,
@@ -1828,6 +1856,7 @@ pub fn run_remote(
     args: &[String],
     start: bool,
 ) -> Result<std::result::Result<Outcome, Infra>> {
+    let macos_scope = crate::remote_macos::preflight(sub, args)?;
     let _cancel_guard = cancel_signal::Guard::install();
     let started = Instant::now();
     let mut diagnostic = RemoteDiagnostic::default();
@@ -1840,6 +1869,7 @@ pub fn run_remote(
     let result = loop {
         let attempt_started = crate::paths::now() as u64;
         let result = run_remote_inner(
+            macos_scope.as_deref(),
             sub,
             args,
             start,
@@ -2144,7 +2174,7 @@ fn report_remote_failure(sub: &str, d: &RemoteDiagnostic, elapsed: f64) {
     crate::telemetry::maybe_spawn_background();
 }
 
-type OverlapAdmitRx = std::sync::mpsc::Receiver<Result<std::result::Result<bool, String>>>;
+type OverlapAdmitRx = std::sync::mpsc::Receiver<ChargeResult>;
 
 fn settle_pending_overlap_admit(
     hosted_run: &mut Option<HostedRun>,
@@ -2162,6 +2192,7 @@ fn settle_pending_overlap_admit(
 
 #[allow(clippy::too_many_arguments)]
 fn run_remote_inner(
+    macos_scope: Option<&str>,
     sub: &str,
     args: &[String],
     start: bool,
@@ -2207,7 +2238,9 @@ fn run_remote_inner(
     mark("roots");
     crate::e2e::mark("remote_roots");
     diagnostic.stage = "remote_admission";
-    let overlap_admit = admitted.is_none()
+    crate::remote_macos::verify_scope(macos_scope)?;
+    let overlap_admit = macos_scope.is_none()
+        && admitted.is_none()
         && remote_backend::load() == Some(remote_backend::Backend::Hosted)
         && !matches!(crate::remote_windows::selected(), Ok(true))
         && std::env::var("JUSTRUST_HOSTED_OVERLAP_ADMIT").as_deref() != Ok("0")
@@ -2215,6 +2248,7 @@ fn run_remote_inner(
             .ok()
             .is_some_and(|c| c.warm_admit_ready());
     if !overlap_admit
+        && macos_scope.is_none()
         && admitted.is_none()
         && remote_backend::load() == Some(remote_backend::Backend::Hosted)
         && !matches!(crate::remote_windows::selected(), Ok(true))
@@ -2231,22 +2265,24 @@ fn run_remote_inner(
             let cmd = label.join(" ");
             let proj = project.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(charge_hosted(&rid, &cmd, proj.as_deref()));
+                let _ = tx.send(charge_hosted(None, &rid, &cmd, proj.as_deref()));
             });
             *overlap_admit_rx = Some(rx);
             mark("charged (overlapped)");
             crate::e2e::mark("admitted");
         } else {
-            let hosted = match charge_hosted(run_id, &label.join(" "), project.as_deref())? {
-                Ok(h) => h,
-                Err(m) => return infra(m),
-            };
+            let hosted =
+                match charge_hosted(macos_scope, run_id, &label.join(" "), project.as_deref())? {
+                    Ok(h) => h,
+                    Err(m) => return infra(m),
+                };
             *admitted = Some(HostedRun::new(hosted, run_id, total));
         }
     }
     if cancel_signal::received().is_some() {
         return Err(RemoteCancelled.into());
     }
+    crate::remote_macos::verify_scope(macos_scope)?;
     if crate::remote_windows::selected()? {
         let hosted_run = admitted.as_mut().expect("windows run admitted above");
         if remote_backend::load() != Some(remote_backend::Backend::Hosted) {
@@ -2297,7 +2333,7 @@ fn run_remote_inner(
     // Visible to `justrust status` (and the status bar) while it runs.
     let mut live = LiveRun::start(run_id, &cwd, &label, started_at);
     diagnostic.stage = "remote_transport";
-    let sock = match crate::remote_daemon::connect() {
+    let sock = match crate::remote_daemon::connect_for_run(macos_scope) {
         Ok(s) => s,
         Err(e) => return infra(format!("{e:#}")),
     };
@@ -2319,9 +2355,10 @@ fn run_remote_inner(
     }
     // The machine builds with its cargo home at our path, so dependency
     // artifacts are interchangeable with ours (peer cache).
-    if let Some(h) = crate::depcache::cargo_home()
-        .to_str()
-        .filter(|h| !h.is_empty())
+    if macos_scope.is_none()
+        && let Some(h) = crate::depcache::cargo_home()
+            .to_str()
+            .filter(|h| !h.is_empty())
     {
         env.push((
             crate::remote_agent::CLIENT_CARGO_HOME.to_string(),
@@ -2633,6 +2670,7 @@ fn run_remote_inner(
                     // A prebuild only warms the machine's target dir: the
                     // request it guessed runs its tests there.
                     if code == 0 && !crate::buildd::is_guess() {
+                        crate::remote_macos::verify_scope(macos_scope)?;
                         compile_stdout.require_success()?;
                         diagnostic.stage = "remote_artifacts";
                         diagnostic.transport_phase = "artifact_download";
@@ -2675,6 +2713,7 @@ fn run_remote_inner(
                 if code == 0 && matches!(sub, "build" | "zigbuild") {
                     diagnostic.stage = "remote_artifacts";
                     diagnostic.transport_phase = "artifact_download";
+                    crate::remote_macos::verify_scope(macos_scope)?;
                     match crate::remote_artifacts::fetch(&full, started_at) {
                         Ok(line) => eprintln!("justrust remote: {line}"),
                         Err(e) => {

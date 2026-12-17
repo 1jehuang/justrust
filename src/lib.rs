@@ -90,6 +90,7 @@ mod remote_backend;
 mod remote_build;
 mod remote_daemon;
 mod remote_hosted;
+mod remote_macos;
 mod remote_status_watch;
 // Parts are used only by the remote agent, which is not built on Windows.
 mod feedback;
@@ -688,7 +689,7 @@ enum RemoteCmd {
     },
     /// Create the machine, or start it if it is stopped.
     Up {
-        /// Hosted worker OS (linux or windows), independent of Cargo --target.
+        /// Hosted worker OS (linux, windows or macos), independent of Cargo --target.
         #[arg(long = "platform", alias = "host-platform")]
         platform: Option<String>,
         /// AWS region (default us-west-2).
@@ -871,14 +872,23 @@ fn agent(sub: &str, args: Vec<OsString>) -> ! {
     }
     let mut full = vec![OsString::from(sub)];
     full.extend(args);
-    match remote_windows::selected() {
-        Ok(true) if route_mode != Some("off") => {
+    match remote_windows::selected_platform() {
+        // Explicit native hosts never fall through to a local test result,
+        // Linux build daemon or a differently configured SSH destination.
+        Ok(platform @ ("windows" | "macos"))
+            if std::env::var_os(route::ON_AGENT).is_none()
+                && if platform == "macos" {
+                    route::mode() != route::Mode::Off
+                } else {
+                    route_mode != Some("off")
+                } =>
+        {
             let args = full[1..]
                 .iter()
                 .map(|a| {
                     a.to_str()
                         .map(str::to_owned)
-                        .ok_or_else(|| anyhow::anyhow!("native Windows arguments must be UTF-8"))
+                        .ok_or_else(|| anyhow::anyhow!("native {platform} arguments must be UTF-8"))
                 })
                 .collect::<anyhow::Result<Vec<_>>>();
             let result = args.and_then(|args| remote_build::run(sub, args));
@@ -887,9 +897,15 @@ fn agent(sub: &str, args: Vec<OsString>) -> ! {
             }
             std::process::exit(2);
         }
-        Ok(true) if !cfg!(windows) => {
+        Ok("windows") if !cfg!(windows) => {
             eprintln!(
                 "justrust: native Windows execution cannot run locally on this platform; remove --local"
+            );
+            std::process::exit(2);
+        }
+        Ok("macos") if !cfg!(all(target_os = "macos", target_arch = "aarch64")) => {
+            eprintln!(
+                "justrust: native Apple Silicon execution cannot run locally on this platform; remove --local"
             );
             std::process::exit(2);
         }

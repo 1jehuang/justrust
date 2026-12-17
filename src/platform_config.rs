@@ -48,8 +48,8 @@ fn validate(key: &str, value: &str) -> Result<()> {
     env_name(key)?;
     match key {
         "host-platform" => ensure!(
-            matches!(value, "linux" | "windows"),
-            "host-platform must be linux or windows"
+            matches!(value, "linux" | "windows" | "macos"),
+            "host-platform must be linux, windows or macos"
         ),
         "microsoft-sdk-license" | "install-llvm-tools" => {
             ensure!(matches!(value, "0" | "1"), "{key} must be 0 or 1")

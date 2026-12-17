@@ -1,4 +1,4 @@
-//! Real CLI routing guards for Windows hosted selection. No credentials,
+//! Real CLI routing guards for native hosted selection. No credentials,
 //! network, Cargo installation or native Windows host is used by these tests.
 #![cfg(unix)]
 use std::path::PathBuf;
@@ -44,6 +44,58 @@ impl Drop for Fixture {
 }
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn macos_requires_the_hosted_backend_before_cargo_or_ssh() {
+    let f = Fixture::new();
+    for sub in ["check", "test", "clippy", "build"] {
+        let out = f
+            .command()
+            .args([sub, "--host-platform=macos"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("no remote machine configured"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    let setup = f
+        .command()
+        .args(["setup", "set", "host-platform", "macos"])
+        .output()
+        .unwrap();
+    assert!(setup.status.success(), "{}", stderr(&setup));
+    let remote = f.0.join("state/remote");
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::write(
+        remote.join("backend.json"),
+        r#"{"kind":"ssh","host":"unused.invalid","opts":[]}"#,
+    )
+    .unwrap();
+    let out = f.command().arg("test").output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("requires the hosted backend"),
+        "{}",
+        stderr(&out)
+    );
+    std::fs::write(remote.join("backend.json"), r#"{"kind":"hosted"}"#).unwrap();
+    let out = f
+        .command()
+        .args(["check", "--target=x86_64-unknown-linux-gnu"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("Apple Silicon target"),
+        "{}",
+        stderr(&out)
+    );
+    f.assert_no_local_build();
+    assert!(!remote.join("daemon.sock").exists());
 }
 
 #[test]

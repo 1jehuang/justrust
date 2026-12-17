@@ -400,7 +400,7 @@ fn daemon_state() -> Option<DaemonState> {
 
 // Invalid selections must not expose Linux session data either.
 fn hosted_unix_metrics() -> bool {
-    matches!(crate::remote_windows::selected(), Ok(false))
+    matches!(crate::remote_windows::selected_platform(), Ok("linux"))
 }
 
 /// `justrust <version> (published release)` or `(source build)`.

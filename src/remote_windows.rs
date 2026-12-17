@@ -69,7 +69,7 @@ pub fn setup_args(args: &[String]) -> Result<String> {
             (
                 args[i].as_str(),
                 args.get(i + 1)
-                    .context("expected --platform linux|windows [--target x86_64-pc-windows-msvc]")?
+                    .context("expected --platform linux|windows|macos [--target TRIPLE]")?
                     .as_str(),
                 2,
             )
@@ -110,7 +110,7 @@ pub fn take_platform_flags(args: Vec<OsString>) -> Result<Vec<OsString>> {
         let value = if text == "--host-platform" {
             Some(
                 iter.next()
-                    .context("--host-platform requires linux or windows")?,
+                    .context("--host-platform requires linux, windows or macos")?,
             )
         } else {
             text.strip_prefix("--host-platform=").map(OsString::from)
@@ -500,13 +500,13 @@ pub fn verify_certificate(certificate: &str, public_key: &str, now: u64) -> Resu
     ensure!(
         !certificate.contains(['\n', '\r'])
             && words.next() == Some("ssh-ed25519-cert-v01@openssh.com"),
-        "invalid Windows SSH certificate type"
+        "invalid hosted SSH certificate type"
     );
     let cert = decode(words.next().context("SSH certificate data missing")?)?;
     let mut public = public_key.split_whitespace();
     ensure!(
         public.next() == Some("ssh-ed25519"),
-        "Windows hosted requires an Ed25519 client key"
+        "native hosted execution requires an Ed25519 client key"
     );
     let key = decode(public.next().context("SSH public key data missing")?)?;
     let mut key = SshReader(&key);
@@ -561,7 +561,7 @@ pub fn verify_certificate(certificate: &str, public_key: &str, now: u64) -> Resu
             && before <= now.saturating_add(600)
             && before > after
             && before - after <= 660,
-        "Windows SSH certificate is expired or not short-lived"
+        "hosted SSH certificate is expired or not short-lived"
     );
     let _critical = cert.string()?;
     let _extensions = cert.string()?;
