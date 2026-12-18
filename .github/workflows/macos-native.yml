@@ -1,0 +1,31 @@
+name: Mac native acceptance
+on:
+  push:
+    branches: [stable]
+    paths:
+      - '.github/workflows/macos-native.yml'
+      - 'ci/mac-xcode-smoke/**'
+      - 'src/darwin_native/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Native system imports
+        run: /usr/bin/python3 -I ci/check-darwin-imports.py
+      - name: App Sandbox entitlement enforcement on a disposable Mac
+        if: always() && !cancelled()
+        run: bash ci/mac-xcode-smoke/check-sandbox.sh
+      - name: Offline Xcode build, native execution and XCTest
+        if: always() && !cancelled()
+        run: bash ci/mac-xcode-smoke/check.sh

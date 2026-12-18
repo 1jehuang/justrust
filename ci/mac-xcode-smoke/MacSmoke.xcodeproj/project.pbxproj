@@ -1,0 +1,103 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		100000000000000000000001 /* MacSmoke */ = {
+			isa = PBXProject;
+			buildConfigurationList = 700000000000000000000001;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base);
+			mainGroup = 200000000000000000000001;
+			productRefGroup = 200000000000000000000002;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (300000000000000000000001, 300000000000000000000002);
+		};
+		200000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				400000000000000000000001 /* main.c */,
+				400000000000000000000002 /* answer.h */,
+				400000000000000000000003 /* MacSmokeTests.m */,
+				200000000000000000000002 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		200000000000000000000002 /* Products */ = {
+			isa = PBXGroup;
+			children = (400000000000000000000004, 400000000000000000000005);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		300000000000000000000001 /* MacSmoke */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 700000000000000000000002;
+			buildPhases = (600000000000000000000001, 600000000000000000000002);
+			buildRules = ();
+			dependencies = ();
+			name = MacSmoke;
+			productName = MacSmoke;
+			productReference = 400000000000000000000004;
+			productType = "com.apple.product-type.tool";
+		};
+		300000000000000000000002 /* MacSmokeTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 700000000000000000000003;
+			buildPhases = (600000000000000000000003, 600000000000000000000004);
+			buildRules = ();
+			dependencies = ();
+			name = MacSmokeTests;
+			productName = MacSmokeTests;
+			productReference = 400000000000000000000005;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		400000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = main.c; sourceTree = "<group>"; };
+		400000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = answer.h; sourceTree = "<group>"; };
+		400000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = MacSmokeTests.m; sourceTree = "<group>"; };
+		400000000000000000000004 = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = MacSmoke; sourceTree = BUILT_PRODUCTS_DIR; };
+		400000000000000000000005 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MacSmokeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		500000000000000000000001 /* main.c in Sources */ = {isa = PBXBuildFile; fileRef = 400000000000000000000001; };
+		500000000000000000000002 /* MacSmokeTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 400000000000000000000003; };
+		600000000000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (500000000000000000000001); runOnlyForDeploymentPostprocessing = 0; };
+		600000000000000000000002 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		600000000000000000000003 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (500000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
+		600000000000000000000004 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		700000000000000000000001 = {isa = XCConfigurationList; buildConfigurations = (800000000000000000000001); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		700000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (800000000000000000000002); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		700000000000000000000003 = {isa = XCConfigurationList; buildConfigurations = (800000000000000000000003); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		800000000000000000000001 /* Project */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				MACOSX_DEPLOYMENT_TARGET = 12.0;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		800000000000000000000002 /* MacSmoke */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {CODE_SIGNING_ALLOWED = NO; };
+			name = Release;
+		};
+		800000000000000000000003 /* MacSmokeTests */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				ENABLE_TESTING_SEARCH_PATHS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				OTHER_LDFLAGS = ("$(inherited)", "-framework", XCTest, "-framework", Foundation);
+				PRODUCT_BUNDLE_IDENTIFIER = sh.jcode.justrust.MacSmokeTests;
+			};
+			name = Release;
+		};
+	};
+	rootObject = 100000000000000000000001;
+}
