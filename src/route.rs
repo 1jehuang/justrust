@@ -467,8 +467,50 @@ fn custom_target_dir(args: &[String]) -> bool {
         .any(|arg| arg == "--target-dir" || arg.starts_with("--target-dir="))
 }
 
+/// Only a foreground `build --remote` can redirect verified release products.
+/// Ordinary routing, native Macs and support sessions keep their original rules.
+pub(crate) fn explicit_darwin_output(full: &[OsString]) -> anyhow::Result<Option<i32>> {
+    if !full
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--target-dir" || a.to_str().is_some_and(|v| v.starts_with("--target-dir=")))
+        || remote_backend::load() != Some(Backend::Hosted)
+    {
+        return Ok(None);
+    }
+    let mut args: Vec<_> = full
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if !crate::remote_artifacts::build_target(&args).is_some_and(crate::darwin_tools::supported) {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        full.iter().all(|a| a.to_str().is_some()),
+        "expected UTF-8 build arguments"
+    );
+    let output = crate::remote_artifacts::DarwinOutput::take(&mut args)?;
+    anyhow::ensure!(
+        darwin_route(&args, Some(&Backend::Hosted), darwin_worker) == DarwinRoute::LinuxCross,
+        "use hosted Linux without CARGO_TARGET_DIR or CARGO_BUILD_TARGET_DIR"
+    );
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    args.insert(end, output.worker_flag());
+    eprintln!("justrust: remote (hosted Linux, macOS release with client --target-dir)");
+    match remote_build::run_remote_with_output("build", &args[1..], true, Some(&output))? {
+        Ok(outcome) => Ok(Some(outcome.code)),
+        Err(Infra(reason)) => anyhow::bail!("{}", crate::nolocal::without_local_promise(&reason)),
+    }
+}
+
 fn local_only(sub: &str, args: &[String]) -> String {
     match sub {
+        "build" if custom_target_dir(args) && crate::remote_artifacts::build_target(args).is_some_and(crate::darwin_tools::supported) => {
+            "macOS --target-dir needs an explicit `justrust build --remote --release` on hosted Linux, or remove --target-dir".into()
+        }
         "build" | "zigbuild" if custom_target_dir(args) => {
             "custom --target-dir is not supported by remote artifact return; remove --target-dir to allow hosted builds (even --remote cannot route this configuration)".into()
         }

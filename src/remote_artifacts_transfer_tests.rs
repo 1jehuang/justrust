@@ -72,6 +72,7 @@ fi"#,
         &["build", target].map(String::from),
         0.0,
         &format!("/isolated{cwd}"),
+        None,
     )
     .unwrap();
     fetch_tests(
@@ -703,6 +704,89 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn redirected_darwin_release_round_trip_from_deep_workspace() {
+    use object::macho::{CPU_TYPE_ARM64, MH_EXECUTE, PLATFORM_MACOS};
+    let body = darwin_tests::image(CPU_TYPE_ARM64, PLATFORM_MACOS, MH_EXECUTE);
+    let mut f = Fixture::new("redirected-mac", &body);
+    let target = "aarch64-apple-darwin";
+    let local = f.root.join("client output");
+    let mut args = vec![
+        "build".to_string(),
+        "--release".into(),
+        format!("--target={target}"),
+        "--bin=app".into(),
+        format!("--target-dir={}", local.display()),
+    ];
+    let output = DarwinOutput::take(&mut args).unwrap();
+    args.push(output.worker_flag());
+    f.req.args = artifact_args(&args);
+    f.req.have.clear();
+    assert!(!f.req.args.join(" ").contains("client output"));
+    let flag = f
+        .req
+        .args
+        .last()
+        .unwrap()
+        .strip_prefix("--target-dir=")
+        .unwrap();
+    let remote = f
+        .remote
+        .join("subdir/".repeat(30))
+        .join(flag)
+        .join(target)
+        .join("release");
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::copy(f.remote.join("app"), remote.join("app")).unwrap();
+    f.remote = remote;
+    let frames = f.frames();
+    let (
+        Frame::File {
+            name,
+            mode,
+            size,
+            patch: false,
+            id,
+            ..
+        },
+        data,
+    ) = &frames[1]
+    else {
+        panic!("expected a complete release executable");
+    };
+    let dir = output.profile_dir().unwrap();
+    DarwinOutput::check_file(&dir, name).unwrap();
+    let path = apply(
+        &dir,
+        name,
+        *mode,
+        *size,
+        None,
+        data,
+        Validation::DarwinBuild(target),
+    )
+    .unwrap();
+    assert_eq!(
+        path,
+        local
+            .canonicalize()
+            .unwrap()
+            .join(target)
+            .join("release/app")
+    );
+    assert_eq!(std::fs::read(path).unwrap(), body);
+    f.req.have.push(Have {
+        name: name.clone(),
+        id: Some(id.clone()),
+        mtime: 0.0,
+    });
+    assert_eq!(
+        f.frames().len(),
+        2,
+        "fresh artifact should need no new body"
+    );
 }
 
 #[test]

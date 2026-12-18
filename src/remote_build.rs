@@ -1880,6 +1880,15 @@ pub fn run_remote(
     args: &[String],
     start: bool,
 ) -> Result<std::result::Result<Outcome, Infra>> {
+    run_remote_with_output(sub, args, start, None)
+}
+
+pub(crate) fn run_remote_with_output(
+    sub: &str,
+    args: &[String],
+    start: bool,
+    output: Option<&crate::remote_artifacts::DarwinOutput>,
+) -> Result<std::result::Result<Outcome, Infra>> {
     let prepare = (sub == crate::macos_link::ARG)
         .then(PrepareScope::current)
         .transpose()?;
@@ -1898,6 +1907,7 @@ pub fn run_remote(
         let result = run_remote_inner(
             macos_scope.as_deref(),
             prepare.as_ref(),
+            output,
             sub,
             args,
             start,
@@ -2222,6 +2232,7 @@ fn settle_pending_overlap_admit(
 fn run_remote_inner(
     macos_scope: Option<&str>,
     prepare: Option<&PrepareScope>,
+    output: Option<&crate::remote_artifacts::DarwinOutput>,
     sub: &str,
     args: &[String],
     start: bool,
@@ -2262,6 +2273,16 @@ fn run_remote_inner(
             "{CLIENT_SIDE}{} is not inside a synced root",
             cwd.display()
         ));
+    }
+    if let Some(output) = output {
+        anyhow::ensure!(
+            sub == "build"
+                && !crate::support::active()
+                && remote_backend::load() == Some(remote_backend::Backend::Hosted)
+                && crate::remote_windows::selected_platform()? == "linux",
+            "redirected macOS releases require an explicit hosted Linux build"
+        );
+        output.check_roots(&roots)?;
     }
     let mut label = vec![sub.to_string()];
     label.extend(args.iter().cloned());
@@ -2774,7 +2795,8 @@ fn run_remote_inner(
                     diagnostic.stage = "remote_artifacts";
                     diagnostic.transport_phase = "artifact_download";
                     crate::remote_macos::verify_scope(macos_scope)?;
-                    match crate::remote_artifacts::fetch(&full, started_at, &artifact_cwd()) {
+                    match crate::remote_artifacts::fetch(&full, started_at, &artifact_cwd(), output)
+                    {
                         Ok(line) => eprintln!("justrust remote: {line}"),
                         Err(e) => {
                             return Ok(Err(Infra(format!(

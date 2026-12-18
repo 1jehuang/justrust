@@ -965,6 +965,19 @@ fn agent(sub: &str, args: Vec<OsString>) -> ! {
         }
         _ => {}
     }
+    // A caller-selected Darwin destination is local to this invocation. It
+    // must not become a daemon prediction, a support retry or a worker path.
+    if route_mode == Some("force") && sub == "build" && std::env::var_os(route::ON_AGENT).is_none()
+    {
+        match route::explicit_darwin_output(&full) {
+            Ok(Some(code)) => std::process::exit(code),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("justrust: hosted macOS build: {e:#} (no local fallback)");
+                std::process::exit(1);
+            }
+        }
+    }
     // An identical passing test run needs no sync, build or run at all.
     if !rerun && let Some(code) = test_reuse::try_reuse(&full) {
         std::process::exit(code);

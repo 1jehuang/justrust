@@ -46,9 +46,33 @@ the `executable` field of each `compiler-artifact` with `profile.test` set
 to `true` instead of scanning the target directory for old harnesses.
 The command does **not** run them. Run and test on a compatible Mac.
 
-Pass exactly one `--target`. Use the default target directory: omit `--config`
-and `--target-dir`, and leave `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR`
-unset.
+Pass exactly one `--target`. Omit `--config` and leave `CARGO_TARGET_DIR`
+and `CARGO_BUILD_TARGET_DIR` unset.
+
+### Choose where the release binary comes back
+
+Starting with v0.1.124, an explicit `justrust build --remote --release` on
+hosted Linux also accepts `--target-dir`. For example, with a checked-in
+lockfile and a binary named `myapp`:
+
+```sh
+out="$HOME/justrust-output/myapp"
+justrust build --remote --locked --release --target aarch64-apple-darwin \
+  --bin myapp --target-dir "$out"
+file "$out/aarch64-apple-darwin/release/myapp"
+```
+
+Use a dedicated output directory outside the synced projects, or exclude it
+with `.justrustignore` at the sync root. You can also use `--target-dir target`
+or a directory under `target/` if Cargo has tagged that tree as a cache or
+Git ignores the directory and it contains no tracked files. Avoid symlinks
+and `..` components.
+The worker uses a separate directory keyed by a hash instead of receiving
+your local output argument. JustRust returns validated binaries and shared
+libraries, not Cargo's working cache. Use the same directory for warm builds.
+
+For debug builds, tests, automatic routing, support sessions, native Mac jobs,
+custom profiles or `--message-format`, omit `--target-dir`.
 
 ## Compile on Linux, link on your Mac
 

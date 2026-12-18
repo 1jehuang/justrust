@@ -11,7 +11,7 @@ fn put(data: &mut [u8], offset: usize, word: u32) {
     data[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
 }
 
-fn image(cpu: u32, platform: u32, kind: u32) -> Vec<u8> {
+pub(super) fn image(cpu: u32, platform: u32, kind: u32) -> Vec<u8> {
     // __PAGEZERO (no sections), __TEXT with one byte at file offset 320,
     // LC_MAIN or an install name, then the platform declaration.
     let mut data = vec![0; 321];

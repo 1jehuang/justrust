@@ -30,12 +30,15 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+#[path = "remote_artifacts_darwin_output.rs"]
+mod darwin_output;
 #[path = "remote_artifacts_macos_link.rs"]
 mod macos_link;
 #[path = "remote_artifact_prediction.rs"]
 mod prediction;
 #[path = "remote_artifact_stream.rs"]
 mod stream;
+pub(crate) use darwin_output::DarwinOutput;
 pub(crate) use macos_link::fetch_macos_link;
 
 /// Hidden subcommand the machine runs (`justrust __artifacts`).
@@ -710,7 +713,18 @@ fn produce_files(
         }
         let packing = Instant::now();
         let path = dir.join(&name);
-        let key = path.display().to_string().replace('/', "%");
+        // A path flattened into a single cache filename can exceed NAME_MAX
+        // in deep workspaces. Leave room for .new and .zst, keeping existing
+        // short-path bases reusable. Hash the original, unflattened bytes.
+        let key = if path.as_os_str().as_encoded_bytes().len() > 251 {
+            use sha2::{Digest, Sha256};
+            format!(
+                "path-{:x}",
+                Sha256::digest(path.as_os_str().as_encoded_bytes())
+            )
+        } else {
+            path.display().to_string().replace('/', "%")
+        };
         let mut sent = sent_root.join(&key);
         let sent_id = sent_root.join(format!("{key}.id"));
         let mut patch = scratch.is_none()
@@ -1550,8 +1564,14 @@ fn apply_frame(
 
 /// Client side: bring back what the remote `build` (args, subcommand
 /// first) produced. Returns a one-line summary.
-pub fn fetch(args: &[String], start: f64, remote_cwd: &str) -> Result<String> {
-    retry_full(|full| fetch_inner(args, start, None, remote_cwd, full)).map(|(line, _)| line)
+pub(crate) fn fetch(
+    args: &[String],
+    start: f64,
+    remote_cwd: &str,
+    output: Option<&DarwinOutput>,
+) -> Result<String> {
+    retry_full(|full| fetch_inner(args, start, None, remote_cwd, full, output))
+        .map(|(line, _)| line)
 }
 
 /// A delta only decodes against the exact base the machine remembers. When
@@ -1584,7 +1604,7 @@ pub(crate) fn fetch_tests(
     run_id: &str,
     remote_cwd: &str,
 ) -> Result<(String, Vec<serde_json::Value>)> {
-    retry_full(|full| fetch_inner(args, start, Some(run_id), remote_cwd, full))
+    retry_full(|full| fetch_inner(args, start, Some(run_id), remote_cwd, full, None))
 }
 
 /// Selected tests may have no File frame only when we advertised this copy.
@@ -1700,10 +1720,13 @@ fn fetch_inner(
     test_run: Option<&str>,
     remote_cwd: &str,
     force_full: bool,
+    output: Option<&DarwinOutput>,
 ) -> Result<(String, Vec<serde_json::Value>)> {
     let t0 = Instant::now();
     let cwd = std::env::current_dir()?;
-    let dir = if test_run.is_some() {
+    let dir = if let Some(output) = output {
+        output.profile_dir()?
+    } else if test_run.is_some() {
         let os: Vec<OsString> = args.iter().map(OsString::from).collect();
         crate::slots::target_dir_in_result(&cwd, &os)?
     } else {
@@ -1731,6 +1754,7 @@ fn fetch_inner(
     }
     .into_iter()
     .filter(|h| (matches!(validation, Validation::NativeBuild) && !foreign) || h.id.is_some())
+    .filter(|h| output.is_none() || DarwinOutput::check_file(&dir, &h.name).is_ok())
     .filter(|h| {
         // Only the manifest tells us which cached tests are being reused.
         // Validate those below, not every binary in this target directory.
@@ -1846,6 +1870,12 @@ fn fetch_inner(
                     pack_us,
                     base,
                 } => {
+                    if let Some(output) = output {
+                        DarwinOutput::check_file(&output.profile_dir()?, &name)?;
+                        if patch && !req.have.iter().any(|h| h.name == name && h.id.is_some()) {
+                            bail!("unoffered macOS output basis");
+                        }
+                    }
                     if len == stream::TAG
                         && (!req.stream_full_v1
                             || patch
