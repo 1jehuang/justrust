@@ -3,6 +3,10 @@
 For approved accounts that need native Apple Silicon execution, see
 [managed Mac jobs](managed-macos.md). Ordinary cross-builds do not require it.
 
+To get help reproducing a failed cross-build, see [time-limited hosted
+testing](hosted-support.md). You can authorize retries of one frozen build
+without giving the maintainer your repository or credentials.
+
 Use `justrust build` for a finished Mach-O binary if your program only needs
 `libSystem`. If it needs Apple frameworks **only at the final link**, use
 `justrust macos-link` to compile on hosted Linux and link on a Mac you manage.

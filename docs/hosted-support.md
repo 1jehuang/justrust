@@ -1,0 +1,85 @@
+# Test a build with JustRust support
+
+Requires v0.1.123 or newer. Start in a self-contained project root with your
+own hosted login. Both modes use your normal build quota on your account's
+Linux worker. An Apple Silicon **target** does not enable a native Mac worker.
+Only you can start a session. Pick one of the two modes below.
+
+## Reproduce one build with support
+
+```sh
+justrust support preview
+justrust support watch --target aarch64-apple-darwin --retries 2 -- build --release
+```
+
+1. Review the preview and the files themselves for credentials or sensitive
+   content. Preview is offline and applies to **watch only**. A watch captures
+   fresh working-tree bytes and prints the digest it uses.
+2. The first attempt starts immediately. Share the printed **Support ID**
+   privately with the maintainer, not your API key. On failure, leave the
+   terminal open. This example allows at most **three hosted builds** total.
+3. After a failure, support can request one retry at a time. Your foreground
+   CLI repeats the same command with the same target, tracked files and
+   lockfile in a fresh temporary directory. Later edits are not sent. Support
+   cannot supply a new command or inspect your checkout. The hosted tools,
+   caches and external services may change between attempts.
+4. Success, hitting the limit, Ctrl+C, stopping the session or expiry ends the
+   watch. Use `justrust log ID` with the printed build run ID for details.
+   A watch **discards artifacts** with the temporary copy. Use directory
+   routing instead to keep your binary.
+
+Choose one to five extra attempts. Pass a subcommand after `--`, for example
+`-- check -p engine`, `-- build --bin app --features fast` or `-- test --no-run`.
+Watch adds `--locked` when needed. Other commands are unaffected.
+
+Watch includes regular Git-tracked files below this directory, including
+uncommitted edits. Both `Cargo.toml` and `Cargo.lock` must be tracked. Limits:
+8,192 files, 8 MiB per file, 64 MiB total, 8 MiB Git listing, 1 MiB
+`.justrustignore`. Links, submodules, excluded mirror paths, `target`, `.env*`
+and common credential files are omitted. Filtering cannot detect all secrets.
+
+## Route the builds you start in this directory
+
+```sh
+justrust support start --target aarch64-apple-darwin
+justrust build --release
+justrust test --no-run
+justrust support status
+justrust support stop
+```
+
+This mode authorizes **no retries**. Each time you invoke `justrust build`,
+`check`, `clippy` or a supported `test` here, the client checks the session,
+adds the approved target if omitted and requires hosted Linux. Normal hosted
+sync rules apply, **including non-ignored untracked files**. Exclude sensitive
+files with `.justrustignore`. The mirror is not widened to sibling projects.
+Release binaries return to `target/<target>/release/`.
+
+Support can pause, resume or close the trial. While paused, after a login
+change or when the policy cannot be verified, enrolled commands fail instead
+of silently falling back. `--local=reason` remains a local request subject to
+your local policy. `--auto` and other explicit targets use ordinary routing.
+The Cargo shim, background predictions, `justrust run` and `justrust remote`
+are not enrolled.
+
+## Limits and stopping
+
+- The approval lasts **one hour** at most. Use `justrust support stop` in the
+  same directory to remove permission even offline. An already submitted
+  job may finish. Stop a session before changing modes or after a hard kill.
+  No background process retries jobs. Lost retry permissions are not reissued.
+- Support receives the target, command kind, version, run ID, exit code,
+  result category, timestamps and session state, not raw command arguments,
+  environment, logs or source. The bounded reports are available until the
+  original expiry even after stopping. This does not change ordinary hosted
+  processing, retention or account-private records.
+- If necessary, run `justrust login` and select `justrust remote use hosted
+  --platform linux`. Omit manifest, config and output directory overrides.
+  Unset `CARGO_BUILD_TARGET`, `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR`.
+- Use `x86_64-unknown-linux-gnu` to run tests on Linux. For
+  `aarch64-apple-darwin` and `x86_64-apple-darwin`, `test --no-run` compiles
+  tests without executing them. For `wasm32-unknown-unknown` use build,
+  check or clippy. A Linux run never substitutes for native macOS tests.
+- Need a framework for the final link? [Prepare a package and finish the
+  link on a trusted Mac](macos-linux.md#compile-on-linux-link-on-your-mac).
+  SDK-dependent build scripts and native execution still require macOS.

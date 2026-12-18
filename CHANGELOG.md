@@ -5,6 +5,12 @@ All notable changes. Versions follow [semver](https://semver.org); while in
 
 ## Unreleased
 
+- [Hosted support](docs/hosted-support.md) can now pause or resume a
+  one-hour, customer-approved hosted route for a project. A separate
+  foreground watch allows a bounded retry of a failed build from the same
+  tracked inputs. The operator cannot supply commands or access source
+  through the support controls. Existing accounts are not enrolled.
+
 - `justrust macos` adds an offline upload preview and native Apple Silicon
   check, test and release build commands for separately authorized accounts.
   Managed capacity is not generally available. This path never falls back

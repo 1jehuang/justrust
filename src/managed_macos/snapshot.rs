@@ -40,7 +40,7 @@ struct Entry<'a> {
     data: String,
 }
 
-fn tracked(root: &Path) -> Result<Vec<u8>> {
+pub(crate) fn tracked(root: &Path, jobs: &str) -> Result<Vec<u8>> {
     let mut git = Command::new("git");
     // No credentials, tracing, environment-selected worktree/index, lazy
     // network fetches, pager or project-supplied filesystem monitor.
@@ -75,7 +75,7 @@ fn tracked(root: &Path) -> Result<Vec<u8>> {
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
-        .context("managed Mac jobs require git")?;
+        .with_context(|| format!("{jobs} require git"))?;
     let mut bytes = Vec::new();
     let read = child
         .stdout
@@ -86,10 +86,7 @@ fn tracked(root: &Path) -> Result<Vec<u8>> {
     let status = child.wait()?;
     read?;
     ensure!(bytes.len() <= MAX_LISTING, "Git file list exceeds 8 MiB");
-    ensure!(
-        status.success(),
-        "managed Mac jobs require a Git working tree"
-    );
+    ensure!(status.success(), "{jobs} require a Git working tree");
     Ok(bytes)
 }
 
@@ -148,23 +145,29 @@ fn eligible(path: &str) -> Result<bool> {
     Ok(true)
 }
 
+fn check_names(files: &[Entry<'_>]) -> Result<()> {
+    check_paths(
+        files.iter().map(|entry| entry.path).collect(),
+        "Mac snapshot",
+    )
+}
+
 // Adjacent paths sorted component-wise are sufficient to detect file/dir
 // prefix conflicts and directories differing only in case. The Mac guest
 // also checks Unicode normalization and full case folding before writing.
-fn check_names(files: &[Entry<'_>]) -> Result<()> {
-    let mut paths = files.iter().map(|entry| entry.path).collect::<Vec<_>>();
+pub(crate) fn check_paths(mut paths: Vec<&str>, label: &str) -> Result<()> {
     paths.sort_by_cached_key(|p| p.to_lowercase().replace('/', "\0"));
     for pair in paths.windows(2) {
         let mut a = pair[0].split('/');
         let mut b = pair[1].split('/');
         loop {
             let (Some(x), Some(y)) = (a.next(), b.next()) else {
-                bail!("duplicate file or conflicting directory in Mac snapshot");
+                bail!("duplicate file or conflicting directory in {label}");
             };
             if x != y {
                 ensure!(
                     x.to_lowercase() != y.to_lowercase(),
-                    "case collision in Mac snapshot"
+                    "case collision in {label}"
                 );
                 break;
             }
@@ -174,7 +177,7 @@ fn check_names(files: &[Entry<'_>]) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn working_file(root: &Path, path: &str, _: bool) -> Result<Option<(File, bool)>> {
+fn working_file(root: &Path, path: &str, _: bool) -> Result<Option<(File, u32)>> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::MetadataExt;
@@ -225,11 +228,11 @@ fn working_file(root: &Path, path: &str, _: bool) -> Result<Option<(File, bool)>
         current = unsafe { File::from_raw_fd(fd) };
     }
     let meta = current.metadata()?;
-    Ok((meta.is_file() && meta.nlink() == 1).then_some((current, meta.mode() & 0o111 != 0)))
+    Ok((meta.is_file() && meta.nlink() == 1).then_some((current, meta.mode() & 0o777)))
 }
 
 #[cfg(windows)]
-fn working_file(root: &Path, path: &str, executable: bool) -> Result<Option<(File, bool)>> {
+fn working_file(root: &Path, path: &str, executable: bool) -> Result<Option<(File, u32)>> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -264,7 +267,8 @@ fn working_file(root: &Path, path: &str, executable: bool) -> Result<Option<(Fil
             if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
-            return Ok((info.nNumberOfLinks == 1).then_some((file, executable)));
+            let mode = if executable { 0o755 } else { 0o644 };
+            return Ok((info.nNumberOfLinks == 1).then_some((file, mode)));
         }
         if !meta.is_dir() {
             return Ok(None);
@@ -274,53 +278,109 @@ fn working_file(root: &Path, path: &str, executable: bool) -> Result<Option<(Fil
     Ok(None)
 }
 
-pub(super) fn capture(root: &Path, key: Option<&str>) -> Result<Snapshot> {
-    pack(root, key, &tracked(root)?)
+/// Use the same no-follow checks for a local exclusion file outside the index.
+pub(crate) fn ignore_file(root: &Path) -> Result<Option<File>> {
+    let name = ".justrustignore";
+    if let Some((file, _)) = working_file(root, name, false)? {
+        return Ok(Some(file));
+    }
+    match root.join(name).symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+        Ok(_) => bail!(".justrustignore must be a regular file, not a link"),
+    }
 }
 
-fn pack(root: &Path, key: Option<&str>, listing: &[u8]) -> Result<Snapshot> {
-    let mut files = Vec::new();
-    let mut remaining = MAX_JSON;
+/// Git selects paths, never bytes. Apply caller-specific exclusions before
+/// opening anything, and require both Cargo inputs to survive all filtering.
+pub(crate) fn visit<'a>(
+    root: &Path,
+    listing: &'a [u8],
+    label: &str,
+    include: impl Fn(&str) -> bool,
+    mut add: impl FnMut(&'a str, u32, File) -> Result<()>,
+) -> Result<()> {
+    let mut manifest = false;
+    let mut lock = false;
     for record in listing.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-        let line = std::str::from_utf8(record).context("Mac snapshot requires UTF-8 paths")?;
+        let line =
+            std::str::from_utf8(record).with_context(|| format!("{label} requires UTF-8 paths"))?;
         let (metadata, path) = line.split_once('\t').context("invalid Git file list")?;
         let (mode, _) = metadata.split_once(' ').context("invalid Git file mode")?;
         ensure!(
             metadata.ends_with(" 0"),
             "resolve Git conflicts before submitting"
         );
-        if !matches!(mode, "100644" | "100755") || !eligible(path)? {
+        if !matches!(mode, "100644" | "100755") || !eligible(path)? || !include(path) {
             continue; // Exclude gitlinks and indexed symlinks even if replaced locally.
         }
-        let Some((file, executable)) = working_file(root, path, mode == "100755")? else {
+        let Some((file, mode)) = working_file(root, path, mode == "100755")? else {
             continue;
         };
-        ensure!(files.len() < MAX_FILES, "Mac snapshot exceeds 4096 files");
-        let limit = remaining / 4 * 3;
-        let mut bytes = Vec::new();
-        file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= limit, "Mac snapshot exceeds 16 MiB JSON");
-        let contains = |needle: &[u8]| memchr::memmem::find(&bytes, needle).is_some();
-        ensure!(
-            !key.is_some_and(|k| path.contains(k) || contains(k.as_bytes()))
-                && !(contains(b"-----BEGIN ")
-                    && (contains(b"PRIVATE KEY-----") || contains(b"PGP PRIVATE KEY BLOCK-----"))),
-            "credential or private key detected in tracked source, refusing Mac snapshot"
-        );
-        let data = BASE64_STANDARD.encode(bytes);
-        remaining -= data.len();
-        files.push(Entry {
-            path,
-            executable,
-            data,
-        });
+        add(path, mode, file)?;
+        manifest |= path == "Cargo.toml";
+        lock |= path == "Cargo.lock";
     }
     ensure!(
-        ["Cargo.toml", "Cargo.lock"]
-            .iter()
-            .all(|&name| files.iter().any(|f| f.path == name)),
+        manifest && lock,
         "run from a project with tracked, regular Cargo.toml and Cargo.lock files"
     );
+    Ok(())
+}
+
+pub(crate) fn read_checked(
+    file: File,
+    path: &str,
+    key: Option<&str>,
+    limit: usize,
+    too_large: &str,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= limit, "{too_large}");
+    let contains = |needle: &[u8]| memchr::memmem::find(&bytes, needle).is_some();
+    ensure!(
+        !key.is_some_and(|k| path.contains(k) || contains(k.as_bytes()))
+            && !(contains(b"-----BEGIN ")
+                && (contains(b"PRIVATE KEY-----") || contains(b"PGP PRIVATE KEY BLOCK-----"))),
+        "credential or private key detected in tracked source, refusing {label}"
+    );
+    Ok(bytes)
+}
+
+pub(super) fn capture(root: &Path, key: Option<&str>) -> Result<Snapshot> {
+    pack(root, key, &tracked(root, "managed Mac jobs")?)
+}
+
+fn pack(root: &Path, key: Option<&str>, listing: &[u8]) -> Result<Snapshot> {
+    let mut files = Vec::new();
+    let mut remaining = MAX_JSON;
+    visit(
+        root,
+        listing,
+        "Mac snapshot",
+        |_| true,
+        |path, mode, file| {
+            ensure!(files.len() < MAX_FILES, "Mac snapshot exceeds 4096 files");
+            let bytes = read_checked(
+                file,
+                path,
+                key,
+                remaining / 4 * 3,
+                "Mac snapshot exceeds 16 MiB JSON",
+                "Mac snapshot",
+            )?;
+            let data = BASE64_STANDARD.encode(bytes);
+            remaining -= data.len();
+            files.push(Entry {
+                path,
+                executable: mode & 0o111 != 0,
+                data,
+            });
+            Ok(())
+        },
+    )?;
     check_names(&files)?;
     let paths = files.iter().map(|f| f.path.to_owned()).collect();
     let json = serde_json::to_vec(&Source { schema: 1, files })?;

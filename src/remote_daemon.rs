@@ -65,6 +65,7 @@ enum DaemonScope {
 
 impl DaemonScope {
     fn current() -> Result<Self> {
+        crate::support::verify_transport()?;
         match crate::remote_windows::selected_platform()? {
             "macos" => {
                 if remote_backend::load() != Some(Backend::Hosted) {
@@ -86,6 +87,12 @@ impl DaemonScope {
     /// Only admitted foreground runs may transfer Mac sources. In particular,
     /// do not accept platform-blind admission leases, Warm, or PreSync.
     fn accepts(&self, msg: &Msg) -> bool {
+        if crate::support::active() {
+            return matches!(
+                msg,
+                Msg::Ping | Msg::Shutdown | Msg::HostedAdmit { .. } | Msg::RunSync { .. }
+            );
+        }
         self.macos().is_none()
             || matches!(
                 msg,
@@ -95,12 +102,14 @@ impl DaemonScope {
 
     fn isolated_mirror(&self) -> bool {
         self.macos().is_some()
+            || crate::support::active()
             || hosted_mirror_isolation(
                 crate::remote_hosted::setting("JUSTRUST_HOSTED_MIRROR_ISOLATION").as_deref(),
             )
     }
 
     fn verify(&self) -> Result<()> {
+        crate::support::verify_transport()?;
         if self.macos().is_some() && Self::current()? != *self {
             bail!("macOS hosted credentials or backend changed, retry the build");
         }
@@ -128,6 +137,9 @@ impl DaemonScope {
             Some(ns) => format!("{ns}-{name}"),
             None => name.to_string(),
         };
+        if crate::support::active() {
+            return Ok(crate::remote_hosted::dir()?.join(name));
+        }
         match self {
             Self::Macos(scope) => {
                 let dir = crate::remote_hosted::dir()?;
@@ -143,7 +155,7 @@ impl DaemonScope {
 
     /// The old status and log paths are shared on non-Mac backends.
     fn state(&self, name: &str) -> Result<PathBuf> {
-        if self.macos().is_some() {
+        if self.macos().is_some() || crate::support::active() {
             self.file(name)
         } else {
             Ok(crate::remote::dir()?.join(name))
@@ -155,7 +167,7 @@ impl DaemonScope {
         // Darwin's sun_path holds only 104 bytes, including the NUL. Hash the
         // full name so different homes and development builds remain isolated.
         #[cfg(unix)]
-        if self.macos().is_some() && path.as_os_str().len() >= 104 {
+        if (self.macos().is_some() || crate::support::active()) && path.as_os_str().len() >= 104 {
             let hash = remote_checkpoint::digest(path.as_os_str().as_encoded_bytes());
             return Ok(remote_backend::macos_socket_dir()?.join(format!("daemon-{}", &hash[..32])));
         }
@@ -715,6 +727,9 @@ fn spawn(scope: &DaemonScope) -> Result<()> {
         .open(scope.state("daemon.log")?)?;
     let mut c = Command::new(std::env::current_exe()?);
     c.arg("__daemon");
+    if crate::support::active() {
+        c.arg("support");
+    }
     // A daemon launched from a saved platform selection must not follow a
     // later platform change on its next background reconnect.
     match scope {
@@ -1269,6 +1284,12 @@ fn daemon(macos_scope: Option<&str>) -> Result<()> {
     // worktree spawned us. Once it is deleted, every child rsync fails with
     // "getcwd(): No such file or directory".
     let _ = std::env::set_current_dir("/");
+    let macos_scope = if macos_scope == Some("support") {
+        crate::support::bind_daemon()?;
+        None
+    } else {
+        macos_scope
+    };
     let backend = remote_backend::load().context("no remote backend configured")?;
     let scope = DaemonScope::current()?;
     if scope.macos() != macos_scope || (macos_scope.is_some() && backend != Backend::Hosted) {
@@ -1297,7 +1318,9 @@ fn daemon(macos_scope: Option<&str>) -> Result<()> {
         backend.label(),
         daemon_id(&scope)
     ));
-    let background = scope.macos().is_none();
+    // Do not watch the customer's edits or start any speculative work once
+    // the authorized foreground command has finished.
+    let background = scope.macos().is_none() && !crate::support::active();
     let (wtx, wrx) = channel::<PathBuf>();
     let (relink_tx, relink_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let d = Arc::new(Daemon {
@@ -1601,7 +1624,7 @@ fn client(stream: UnixStream, d: &Arc<Daemon>) -> Result<()> {
     let mut w = BufWriter::new(stream.try_clone()?);
     while let Some((msg, _)) = read_frame(&mut r)? {
         if !d.scope.accepts(&msg) {
-            bail!("macOS hosted daemon only supports foreground runs and status");
+            bail!("scoped hosted daemon only supports foreground runs and status");
         }
         if !matches!(msg, Msg::Shutdown)
             && let Err(error) = d.scope.verify()
@@ -1916,7 +1939,9 @@ fn lease_eligible_body(body: &str) -> bool {
 }
 
 fn hosted_leases_enabled(scope: &DaemonScope) -> bool {
-    scope.macos().is_none() && std::env::var("JUSTRUST_HOSTED_LEASES").as_deref() != Ok("0")
+    !crate::support::active()
+        && scope.macos().is_none()
+        && std::env::var("JUSTRUST_HOSTED_LEASES").as_deref() != Ok("0")
 }
 
 fn checkout_from_pool(

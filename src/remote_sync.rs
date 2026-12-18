@@ -435,7 +435,7 @@ impl JustrustIgnore {
         Self::parse(&text)
     }
 
-    fn parse(text: &str) -> Self {
+    pub(crate) fn parse(text: &str) -> Self {
         let mut rules = Vec::new();
         for raw in text.lines() {
             let line = raw.trim();

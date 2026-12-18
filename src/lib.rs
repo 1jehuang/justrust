@@ -138,6 +138,7 @@ mod split_apply;
 mod split_index;
 mod status;
 mod summary;
+mod support;
 mod sys;
 mod telemetry;
 mod test_bundle;
@@ -216,6 +217,11 @@ enum Command {
     Macos {
         #[command(subcommand)]
         cmd: managed_macos::Command,
+    },
+    /// Authorize temporary hosted build testing in this project, or stop it.
+    Support {
+        #[command(subcommand)]
+        cmd: support::Command,
     },
     /// `cargo check` with compact agent output and a timing profile.
     #[command(disable_help_flag = true)]
@@ -904,6 +910,18 @@ fn agent(sub: &str, args: Vec<OsString>) -> ! {
     }
     let mut full = vec![OsString::from(sub)];
     full.extend(args);
+    // Only a direct foreground request can participate. Resolve the approval
+    // before reusing an old test verdict or asking a speculative daemon.
+    if route_mode != Some("auto") {
+        match support::route(&full) {
+            Ok(Some(code)) => std::process::exit(code),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("justrust: hosted support: {e:#} (no local fallback)");
+                std::process::exit(2);
+            }
+        }
+    }
     match remote_windows::selected_platform() {
         // Explicit native hosts never fall through to a local test result,
         // Linux build daemon or a differently configured SSH destination.
@@ -1062,7 +1080,11 @@ pub fn main() -> anyhow::Result<()> {
     }
     // Managed jobs have their own admission path. In particular --dry-run
     // must not poll login, update, send telemetry or apply host defaults.
-    if name != "cargo" && std::env::args_os().nth(1).is_some_and(|arg| arg == "macos") {
+    if name != "cargo"
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "macos" || arg == "support")
+    {
         return dispatch(Cli::parse().command);
     }
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("setup")) {
@@ -1152,6 +1174,7 @@ fn command_name(c: &Command) -> Option<&'static str> {
         | Command::Run(_)
         | Command::Cargo(_)
         | Command::Macos { .. }
+        | Command::Support { .. }
         | Command::Feedback { .. }
         | Command::Telemetry { .. } => return None,
         Command::SignRelease { .. } => "sign-release",
@@ -1213,6 +1236,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::TestBundle { cmd } => test_bundle::main(cmd),
         Command::MacosLink { cmd } => macos_link::run(cmd)?,
         Command::Macos { cmd } => std::process::exit(managed_macos::run(cmd)?),
+        Command::Support { cmd } => std::process::exit(support::run(cmd)?),
         Command::Check(p) => agent("check", p.args),
         Command::Test(p) => agent("test", p.args),
         Command::Build(p) => agent("build", p.args),

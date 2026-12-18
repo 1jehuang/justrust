@@ -414,6 +414,10 @@ fn install_required_and_reexec(min_version: Option<&str>) -> Result<std::convert
 /// loop guard, or another build running) and `Some(error)` if the download or
 /// install failed. On success this replaces the current process and never returns.
 pub fn try_reexec_for_required_update(min_version: Option<&str>) -> Option<String> {
+    // Re-executing a watch would recapture edited files and reset its budget.
+    if crate::support::active() {
+        return None;
+    }
     if required_update_block_reason(
         release_build(),
         disabled_reason(),

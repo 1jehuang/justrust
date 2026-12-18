@@ -150,6 +150,7 @@ pub fn creds() -> Result<Creds> {
     let key = resolve("JCODE_API_KEY", file.as_deref()).ok_or_else(|| anyhow!(SIGNED_OUT))?;
     let mut c = Creds::new(api_base(), key)?;
     c.set_build_base(build_base())?;
+    crate::support::verify_credentials(&c)?;
     Ok(c)
 }
 
@@ -2325,18 +2326,21 @@ pub fn dir() -> Result<PathBuf> {
 }
 
 fn dir_for_platform(platform: &str) -> Result<PathBuf> {
-    let d = match platform {
-        "windows" => crate::remote::dir()?.join("hosted/windows/x86_64-pc-windows-msvc"),
-        "macos" => crate::remote::dir()?
+    let d = match (platform, crate::support::pin()) {
+        ("linux", Some(pin)) => crate::remote::dir()?
+            .join("hosted/support")
+            .join(&pin[..24]),
+        ("windows", _) => crate::remote::dir()?.join("hosted/windows/x86_64-pc-windows-msvc"),
+        ("macos", _) => crate::remote::dir()?
             .join("hosted/macos/aarch64-apple-darwin")
             .join(macos_scope()?),
         _ => crate::remote::dir()?.join("hosted"),
     };
     std::fs::create_dir_all(&d)?;
-    if platform == "macos" {
+    if platform == "macos" || crate::support::active() {
         let md = std::fs::symlink_metadata(&d)?;
         if !md.is_dir() {
-            bail!("macOS hosted state is not a private directory");
+            bail!("scoped hosted state is not a private directory");
         }
         crate::sys::set_mode(&d, 0o700)?;
     } else {
@@ -2406,10 +2410,23 @@ pub fn target_via(d: &Path, user: &str, address: &str, port: u16, proxy: Option<
     let mut opts = pinned_ssh_options(d, d.join("id_ed25519-cert.pub").is_file());
     // Windows OpenSSH has no connection multiplexing (it rejects
     // ControlMaster): each command opens its own connection there.
-    if cfg!(unix) {
+    #[cfg(unix)]
+    {
+        // A long support path must not collapse to the normal shared %C
+        // socket. Fall back to a fresh connection, never a different login.
+        let path = if crate::support::active() {
+            crate::remote_backend::macos_control_path(
+                d,
+                &format!("{user}@{address}:{port}"),
+                "support",
+            )
+            .unwrap_or_else(|_| "none".into())
+        } else {
+            crate::remote_backend::control_path(d)
+        };
         for s in [
             "ControlMaster=auto".to_string(),
-            format!("ControlPath={}", crate::remote_backend::control_path(d)),
+            format!("ControlPath={path}"),
             "ControlPersist=600".into(),
         ] {
             opts.extend(o(s));

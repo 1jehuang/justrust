@@ -1501,7 +1501,7 @@ fn charge_hosted(
 ) -> ChargeResult {
     if remote_backend::load() != Some(remote_backend::Backend::Hosted) {
         anyhow::ensure!(
-            macos_scope.is_none() && prepare.is_none(),
+            macos_scope.is_none() && prepare.is_none() && !crate::support::active(),
             "hosted backend changed before admission"
         );
         return Ok(Ok(None));
@@ -1529,6 +1529,7 @@ fn charge_hosted(
     );
     let admission = await_hosted_admission(
         || {
+            crate::support::verify_transport().map_err(|e| e.to_string())?;
             crate::remote_macos::verify_scope(macos_scope).map_err(|e| e.to_string())?;
             if let Some(scope) = prepare {
                 scope.verify().map_err(|e| e.to_string())?;
@@ -1758,6 +1759,17 @@ mod cancel_signal {
     }
 }
 
+/// A foreground watch also needs cancellation while *between* builds. Keep
+/// the same guard installed throughout so a signal cannot reset on a retry.
+pub(crate) fn with_watch_interrupts<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = cancel_signal::Guard::install();
+    f()
+}
+
+pub(crate) fn interrupt_code() -> Option<i32> {
+    cancel_signal::received().map(|sig| 128 + sig)
+}
+
 fn fallback_safe(flushed: bool, submitted: bool) -> bool {
     !flushed && !submitted
 }
@@ -1872,7 +1884,7 @@ pub fn run_remote(
         .then(PrepareScope::current)
         .transpose()?;
     let macos_scope = crate::remote_macos::preflight(sub, args)?;
-    let _cancel_guard = cancel_signal::Guard::install();
+    let _cancel_guard = (!crate::support::watching()).then(cancel_signal::Guard::install);
     let started = Instant::now();
     let mut diagnostic = RemoteDiagnostic::default();
     let run_id = crate::record::new_run_id();
@@ -2234,9 +2246,16 @@ fn run_remote_inner(
     let started_at = crate::paths::now();
     let cwd = std::env::current_dir()?;
     let infra = |m: String| Ok(Err(Infra(m)));
-    let roots = match source_roots(&cwd) {
-        Ok(r) => r,
-        Err(e) => return infra(format!("{CLIENT_SIDE}{e:#}")),
+    // Only the approved project, never enclosing repositories, sibling
+    // worktrees, or extra paths learned from an earlier compiler diagnostic.
+    let roots = if crate::support::active() {
+        crate::support::verify_transport()?;
+        vec![cwd.clone()]
+    } else {
+        match source_roots(&cwd) {
+            Ok(r) => r,
+            Err(e) => return infra(format!("{CLIENT_SIDE}{e:#}")),
+        }
     };
     if !roots.iter().any(|r| cwd.starts_with(r)) {
         return infra(format!(
@@ -2259,6 +2278,7 @@ fn run_remote_inner(
     // A link-only preparation must be admitted to the original account on
     // Linux before sending source. Never speculate across platform changes.
     let may_pre_sync = macos_scope.is_none()
+        && !crate::support::active()
         && prepare.is_none()
         && admitted.is_none()
         && remote_backend::load() == Some(remote_backend::Backend::Hosted)
@@ -2418,6 +2438,7 @@ fn run_remote_inner(
         full.clone()
     };
     diagnostic.transport_phase = "request_send";
+    crate::support::verify_transport()?;
     if let Some(scope) = prepare {
         scope.verify()?;
     }
@@ -2681,7 +2702,7 @@ fn run_remote_inner(
                 if let Some(hr) = admitted.as_mut() {
                     hr.finish("done", Some(code), failure.as_ref());
                 }
-                if code != 0 {
+                if code != 0 && !crate::support::active() {
                     for file in learn_missing(&String::from_utf8_lossy(&summary), &cwd, &roots) {
                         eprintln!(
                             "justrust remote: {} exists here but was outside the mirrored roots, so the machine did not have it. It is mirrored from the next build on: run this again.",
