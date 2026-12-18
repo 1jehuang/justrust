@@ -363,6 +363,16 @@ pub fn main(args: Vec<OsString>) -> ! {
 /// Record `cargo <args>` and exit with cargo's exit code.
 pub fn run(args: Vec<OsString>, opts: Options) -> ! {
     crate::e2e::mark("routed");
+    // This is part of worker output placement, not optional recording. Do it
+    // once before either the recorded or the unrecorded Cargo path can run.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(crate::route::ON_AGENT).is_some()
+        && let Err(err) =
+            crate::remote_artifacts::DarwinOutput::prepare_worker(Path::new("."), &args)
+    {
+        eprintln!("justrust: preparing hosted macOS release output: {err:#}");
+        std::process::exit(1);
+    }
     // The build daemon's note is for this process only: out of the
     // environment before cargo or a compiler can inherit it.
     crate::buildd::waited_prebuild();

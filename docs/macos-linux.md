@@ -80,6 +80,12 @@ The worker uses a separate directory keyed by a hash instead of receiving
 your local output argument. JustRust returns validated binaries and shared
 libraries, not Cargo's working cache. Use the same directory for warm builds.
 
+Use v0.1.126 or newer when starting a default-output release and a redirected
+release together on a fresh workspace. Older Linux workers could fail creating
+`target/justrust-darwin` while Cargo initialized `target/` for the other build.
+If you cannot update yet, let the first default-output build finish before
+starting the redirected build.
+
 For debug builds, tests, automatic routing, support sessions, native Mac jobs,
 custom profiles or `--message-format`, omit `--target-dir`.
 

@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "justrust"
-version = "0.1.125"
+version = "0.1.126"
 dependencies = [
  "anyhow",
  "base64",
@@ -1092,6 +1092,7 @@ dependencies = [
  "ratatui",
  "rcgen",
  "regex",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

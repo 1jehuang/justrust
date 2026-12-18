@@ -5,6 +5,12 @@ use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+const WORKER_FLAG: &str = "--target-dir=target/justrust-darwin/";
+
+#[cfg(target_os = "linux")]
+#[path = "remote_artifacts_darwin_worker.rs"]
+mod worker;
+
 /// `target` alone is not enough: some repositories have source fixtures
 /// named target. The mirror skips Cargo-tagged trees, and otherwise includes
 /// Git-listed paths under target, even force-added files in ignored trees.
@@ -124,7 +130,7 @@ impl DarwinOutput {
 
     pub(crate) fn worker_flag(&self) -> String {
         let digest = Sha256::digest(self.root.as_os_str().as_encoded_bytes());
-        format!("--target-dir=target/justrust-darwin/{digest:x}")
+        format!("{WORKER_FLAG}{digest:x}")
     }
 
     /// Do not upload earlier releases as sources on subsequent builds.

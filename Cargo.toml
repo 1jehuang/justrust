@@ -1,6 +1,6 @@
 [package]
 name = "justrust"
-version = "0.1.125"
+version = "0.1.126"
 edition = "2024"
 rust-version = "1.91"
 readme = "README.md"
@@ -67,6 +67,9 @@ opt-level = 3
 # unoptimized, once per new binary now that the digest is remembered.
 [profile.dev.package.sha2]
 opt-level = 3
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1.2.1"
