@@ -17,6 +17,8 @@ for section in (root / 'imports.txt').read_text(encoding='ascii').strip().split(
         raise SystemExit('invalid framework heading')
     version = 'C' if name in ('AppKit', 'Foundation') else 'A'
     path = f'/System/Library/Frameworks/{name}.framework/Versions/{version}/{name}'
+    if name == 'iconv':
+        path = '/usr/lib/libiconv.2.dylib'
     if name == 'objc':
         path = '/usr/lib/libobjc.A.dylib'
         if platform.machine() == 'x86_64':

@@ -56,6 +56,11 @@ pub(super) fn files() -> Files {
                 "usr/lib/libobjc.tbd".to_owned(),
                 "/usr/lib/libobjc.A.dylib".to_owned(),
             )
+        } else if name == "iconv" {
+            (
+                "usr/lib/libiconv.tbd".to_owned(),
+                "/usr/lib/libiconv.2.dylib".to_owned(),
+            )
         } else {
             let version = if matches!(name, "AppKit" | "Foundation") {
                 "C"
