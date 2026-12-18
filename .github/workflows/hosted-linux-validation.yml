@@ -8,6 +8,7 @@ on:
         type: choice
         options:
           - linux-build
+          - mac-client
           - native-retirement
         default: linux-build
         required: true
@@ -114,6 +115,38 @@ jobs:
           path: |
             target/x86_64-unknown-linux-musl/release/justrust
             target/aarch64-unknown-linux-musl/release/justrust
+
+  mac-client:
+    # Only the dispatch commit, never inputs.ref, a PR or a supplied project.
+    if: inputs.mode == 'mac-client' && github.ref == 'refs/heads/stable' && github.repository == '1jehuang/justrust'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      JUSTRUST_NO_UPDATE: '1'
+      JUSTRUST_NO_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            ci/darwin-smoke
+            ci/check-hosted-mac.py
+            scripts/production-dogfood.py
+            scripts/verify-hosted-mac.py
+          sparse-checkout-cone-mode: false
+      - name: Verify production Mac client and preview only the reviewed fixture
+        run: python3 -I ci/check-hosted-mac.py prepare
+      - name: Submit concurrent releases and verify the owner replay on hosted Linux
+        env:
+          JCODE_API_KEY: ${{ secrets.JCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          : "${JCODE_API_KEY:?Hosted credentials required}"
+          unset JUSTRUST_TOOLCHAIN JUSTRUST_TOOLCHAIN_REQUIRED JUSTRUST_RELEASE_BUILD
+          python3 -I ci/check-hosted-mac.py submit
+      - name: Verify and run the returned executables without hosted credentials
+        run: python3 -I ci/check-hosted-mac.py run
 
   retirement:
     if: inputs.mode == 'native-retirement' && github.ref == 'refs/heads/stable'
