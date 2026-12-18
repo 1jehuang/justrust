@@ -1,9 +1,35 @@
 # Test a build with JustRust support
 
-Requires v0.1.123 or newer. Start in a self-contained project root with your
-own hosted login. Both modes use your normal build quota on your account's
-Linux worker. An Apple Silicon **target** does not enable a native Mac worker.
-Only you can start a session. Pick one of the two modes below.
+Start in a self-contained project root with your own hosted login. Builds use
+your normal quota on your account's Linux worker. An Apple Silicon **target**
+does not enable a native Mac worker. Only you can start a support session
+(`watch` or `start`, v0.1.123 or newer). You can also verify a release without
+opening a session.
+
+## Verify two Apple Silicon releases without a support session
+
+With JustRust v0.1.125 or newer, save the standalone
+[release verifier](../scripts/verify-hosted-mac.py) outside the checkout.
+From the root of a trusted, self-contained Git workspace, replace `my-tool`
+with a package that produces a binary:
+
+```sh
+python3 /path/to/verify-hosted-mac.py --package my-tool
+```
+
+This is an **offline preview**. Check the listed files for sensitive content
+and missing inputs. To approve the upload, repeat the command with
+`--approve SHA256_FROM_PREVIEW`. The script rechecks the digest on a private
+temporary copy and uses your own hosted Linux quota for up to two locked
+release builds: the selected package, then the default workspace members with
+an absolute `--target-dir`. Both must return fresh arm64 Mach-O executables.
+The verifier checks the receipts and file headers, not runtime behavior,
+signing or distribution. It discards its temporary files and binaries.
+
+Share just the `RESULT` lines privately. Don't send the preview, source,
+credentials, logs or binaries. This does not authorize support retries. The
+tracked-file and size restrictions below apply. Projects requiring untracked
+files or neighboring checkouts need a [direct build](macos-linux.md) instead.
 
 ## Reproduce one build with support
 

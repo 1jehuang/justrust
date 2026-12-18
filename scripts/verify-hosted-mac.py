@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Verify two Apple Silicon release builds on your own JustRust hosted account.
+
+Run at a trusted, self-contained Git workspace root using JustRust >= 0.1.125.
+Start without --approve. Review the listed working-tree files for secrets and
+confirm that everything needed is included. Nothing is submitted by default.
+--approve DIGEST authorizes two ordinary remote builds of that snapshot using
+your quota. The build service receives the files. No support grant is opened.
+Build scripts run on hosted Linux. Binaries are checked, not run, and discarded
+with the temporary copy. Share only the two RESULT lines, not the preview.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import tempfile
+
+TARGET = 'aarch64-apple-darwin'
+FLAGS = ['--release', '--locked', '--target', TARGET]
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def invoke(root, command, env):
+    return subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, encoding='utf-8', errors='replace')
+
+
+def preview(root, cli, env):
+    result = invoke(root, [cli, 'support', 'preview'], env)
+    lines = result.stdout.splitlines()
+    require(result.returncode == 0 and len(lines) >= 4,
+            'Preview failed. Check justrust support preview locally. No upload.')
+    match = re.fullmatch(r'(\d+) tracked files, \d+ bytes, SHA-256 ([0-9a-f]{64})', lines[-2])
+    paths = lines[:-2]
+    require(match and int(match[1]) == len(paths) and 'Cargo.lock' in paths and 'Cargo.toml' in paths,
+            'Unexpected preview format. No upload.')
+    return paths, match[2]
+
+
+def stage(source, dest, paths, digest, cli, env):
+    # Never send the invoking checkout, its untracked files or its Git directory.
+    for name in paths:
+        rel = Path(name)
+        require(rel.parts and not rel.is_absolute() and not {'.git', '..', 'target'} & set(rel.parts),
+                'Unsupported path in preview. No upload.')
+        src = source / rel
+        info = src.lstat()
+        require(src.resolve() == src and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_size <= 8 << 20, 'Source changed or is not a regular file. No upload.')
+        copy = dest / rel
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        with src.open('rb') as f, copy.open('xb') as out:
+            shutil.copyfileobj(f, out)
+        copy.chmod(info.st_mode & 0o777)
+    for args in (['init', '-q', '--template='], ['add', '-f', '--all']):
+        require(invoke(dest, ['git', *args], env).returncode == 0, 'Cannot stage inputs. No upload.')
+    (dest / '.git/info').mkdir(exist_ok=True)
+    (dest / '.git/info/exclude').write_text('/target/\n')
+    require(preview(dest, cli, env) == (paths, digest), 'Snapshot changed. Review again. No upload.')
+
+
+def arm64_executable(path):
+    if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
+        return False
+    with path.open('rb') as f:
+        header = f.read(32)
+    if len(header) != 32:
+        return False
+    magic, cpu, _, kind, commands, size, _, _ = struct.unpack('<8I', header)
+    return ((magic, cpu, kind) == (0xfeedfacf, 0x0100000c, 2)
+            and 0 < commands <= size // 8 and 32 + size <= path.stat().st_size)
+
+
+def build(root, cli, env, label, extra, output):
+    folder = output / TARGET / 'release'
+    require(not folder.exists() and not folder.is_symlink(), 'Unexpected previous release directory.')
+    print(f'Verifying {label} release on hosted Linux...', flush=True)
+    result = invoke(root, [cli, 'build', '--remote', '--host-platform', 'linux', *FLAGS, *extra], env)
+    ids = set(re.findall(r'justrust show (20\d{6}-\d{9}-\d+)\b', result.stdout))
+    require(len(ids) == 1, f'RESULT {label}: no unambiguous build ID, client exit {result.returncode}. Check locally.')
+    run_id, = ids
+    record = invoke(root, [cli, 'show', run_id, '--json'], env)
+    require(not record.returncode, f'RESULT {label}: {run_id} missing receipt.')
+    r = json.loads(record.stdout)
+    args = r.get('args') or []
+    expected = ['build', *FLAGS]
+    if label == 'package':
+        same_args = args == expected + extra
+    else:
+        same_args = (args[:-1] == expected and bool(re.fullmatch(
+            r'--target-dir=target/justrust-darwin/[a-f0-9]{64}', args[-1])))
+    require(same_args and r.get('id') == run_id and r.get('cwd') == str(root)
+            and r.get('place') == 'hosted' and (r.get('remote') or {}).get('machine') == 'hosted',
+            f'RESULT {label}: {run_id} could not confirm hosted request.')
+    require(result.returncode == 0 and r.get('exit') == 0,
+            f'RESULT {label}: {run_id} hosted build failed. Inspect justrust log {run_id} privately.')
+    count = (sum(arm64_executable(f) for f in folder.iterdir())
+             if folder.is_dir() and folder.resolve() == folder else 0)
+    require(count, f'RESULT {label}: {run_id} missing fresh arm64 executable.')
+    print(f'RESULT {label}: {run_id} hosted exit 0, {count} fresh arm64 executable(s)', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--package', required=True, help='Cargo release-tool package with a binary')
+    parser.add_argument('--approve', help='SHA-256 shown by the offline preview, authorizes both hosted builds')
+    args = parser.parse_args()
+    require(re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_-]*', args.package), 'Expected a Cargo package name.')
+    cli = shutil.which('justrust')
+    require(cli and os.path.isabs(cli), 'Install JustRust and verify your PATH.')
+    root = Path.cwd().resolve()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'JUSTRUST_', 'CARGO_'))
+           or k == 'JUSTRUST_HOME'}
+    env.update(JUSTRUST_NO_UPDATE='1', JUSTRUST_NO_TELEMETRY='1',
+               JUSTRUST_REMOTE_REQUIRED='1', JUSTRUST_HOST_PLATFORM='linux',
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_ALLOW_PROTOCOL='')
+    paths, digest = preview(root, cli, env)
+    if args.approve is None:
+        print('\n'.join(paths))
+        print(f'Offline only. Review these {len(paths)} files for secrets and completeness.')
+        print('To authorize two hosted builds, repeat with --approve', digest)
+        return
+    require(args.approve == digest, 'Approval does not match the current preview. No upload.')
+    with tempfile.TemporaryDirectory(prefix='mac-release-', dir=os.getenv('JCODE_SCRATCH_DIR')) as tmp:
+        work = Path(tmp).resolve()
+        stage(root, work, paths, digest, cli, env)
+        status = invoke(work, [cli, 'remote', 'status', '--json'], env)
+        require(not status.returncode and json.loads(status.stdout).get('backend') == 'hosted',
+                'Select JustRust hosted on your own account first. No project uploaded.')
+        build(work, cli, env, 'package', ['-p', args.package], work / 'target')
+        require(preview(work, cli, env) == (paths, digest), 'Inputs changed after the first build.')
+        out = work / 'target' / 'release products'
+        build(work, cli, env, 'workspace', ['--target-dir', str(out)], out)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError) as err:
+        raise SystemExit(f'Verification stopped ({type(err).__name__}). Inspect the project and CLI locally.')
