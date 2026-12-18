@@ -66,6 +66,22 @@ class HostedReleaseTest(unittest.TestCase):
             (self.root / 'copy/.git').mkdir(parents=True)
             probe.stage(self.root, self.root / 'copy', ['Cargo.toml'], DIGEST, 'jr', {})
 
+    def test_approved_copy_uses_a_mirrorable_home_not_mac_system_temp(self):
+        home = Path('/Users/runner')
+        project = home / 'project'
+        paths = {'TMPDIR': '/private/var/folders/transient', 'JCODE_SCRATCH_DIR': ''}
+        with patch.dict(probe.os.environ, paths), patch.object(Path, 'home', return_value=home), \
+                patch.object(Path, 'is_dir', return_value=True), \
+                patch.object(Path, 'resolve', autospec=True, side_effect=lambda p: p):
+            self.assertEqual(probe.staging_parent(project), home)
+            for scratch in ('/private/var/tmp', '/UsersOther/me', str(project), str(project / 'sub')):
+                with patch.dict(probe.os.environ, JCODE_SCRATCH_DIR=scratch):
+                    self.assertEqual(probe.staging_parent(project), home)
+            with patch.dict(probe.os.environ, JCODE_SCRATCH_DIR='/home/me/scratch'):
+                self.assertEqual(probe.staging_parent(project), Path('/home/me/scratch'))
+            with self.assertRaisesRegex(SystemExit, 'No upload'):
+                probe.staging_parent(home)
+
     def simulate(self, cpu=0x0100000c, redirected=False, names=('private-name',)):
         def invoke(root, command, env):
             if command[1] == 'build':
@@ -174,6 +190,8 @@ class HostedReleaseTest(unittest.TestCase):
         self.assertEqual(log.getvalue(), valid)
         with self.assertRaisesRegex(SystemExit, r'^Owner verifier failed \(os error 28\)$'):
             ci.check_replay(subprocess.CompletedProcess([], 1, 'private path (os error 28)'))
+        with self.assertRaisesRegex(SystemExit, r'^Owner verifier failed at package$'):
+            ci.check_replay(subprocess.CompletedProcess([], 1, 'Verifying package release on hosted Linux...\nprivate'))
         for code, text in [(1, valid), (0, package), (0, valid + package), (0, f'{workspace}\n{package}'),
                            (0, valid.replace('1 fresh', '2 fresh')), (0, valid.replace('2 fresh', '1 fresh')),
                            (0, valid.replace(other, RUN)), (0, valid.replace('exit 0', 'exit 1'))]:

@@ -48,6 +48,20 @@ def preview(root, cli, env):
     return paths, match[2]
 
 
+def staging_parent(root):
+    # Ordinary hosted Linux mirrors keep the client's absolute path. macOS's
+    # default temporary directory resolves under /private/var, which the worker
+    # cannot create. Never nest the approved copy inside the original checkout.
+    for candidate in (os.getenv('JCODE_SCRATCH_DIR'), Path.home()):
+        if not candidate:
+            continue
+        parent = Path(candidate).resolve()
+        if (str(parent).startswith(('/Users/', '/home/')) and parent.is_dir()
+                and parent != root and root not in parent.parents):
+            return parent
+    raise SystemExit('Use a home or scratch directory under /Users or /home outside the project. No upload.')
+
+
 def stage(source, dest, paths, digest, cli, env):
     # Never send the invoking checkout, its untracked files or its Git directory.
     for name in paths:
@@ -140,7 +154,7 @@ def main():
         print('To authorize two hosted builds, repeat with --approve', digest)
         return
     require(args.approve == digest, 'Approval does not match the current preview. No upload.')
-    with tempfile.TemporaryDirectory(prefix='mac-release-', dir=os.getenv('JCODE_SCRATCH_DIR')) as tmp:
+    with tempfile.TemporaryDirectory(prefix='mac-release-', dir=staging_parent(root)) as tmp:
         work = Path(tmp).resolve()
         stage(root, work, paths, digest, cli, env)
         status = invoke(work, [cli, 'remote', 'status', '--json'], env)

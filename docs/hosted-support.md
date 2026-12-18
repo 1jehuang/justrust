@@ -20,9 +20,11 @@ python3 /path/to/verify-hosted-mac.py --package my-tool
 This is an **offline preview**. Check the listed files for sensitive content
 and missing inputs. To approve the upload, repeat the command with
 `--approve SHA256_FROM_PREVIEW`. The script rechecks the digest on a private
-temporary copy and uses your own hosted Linux quota for up to two locked
-release builds: the selected package, then the default workspace members with
-an absolute `--target-dir`. Both must return fresh arm64 Mach-O executables.
+temporary copy under your home directory (or `JCODE_SCRATCH_DIR`). This must
+be outside the project, under `/Users` or `/home`. It uses your hosted Linux
+quota for up to two locked release builds: the selected package, then the
+default workspace members with an absolute `--target-dir`. Both must return
+fresh arm64 Mach-O executables.
 The verifier checks the receipts and file headers, not runtime behavior,
 signing or distribution. It discards its temporary files and binaries.
 

@@ -96,7 +96,12 @@ def fixture_products(root, redirected):
 
 
 def check_replay(result):
-    probe.require(result.returncode == 0, f'Owner verifier failed{probe.os_error_hint(result.stdout)}')
+    if result.returncode:
+        # Allowlisted milestones only. Never print paths, CLI output or exceptions.
+        step = next((s for s in ('workspace', 'package')
+                     if f'Verifying {s} release on hosted Linux...' in result.stdout), None)
+        where = f' at {step}' if step else ''
+        raise SystemExit(f'Owner verifier failed{where}{probe.os_error_hint(result.stdout)}')
     lines = [line for line in result.stdout.splitlines() if line.startswith('RESULT')]
     probe.require(len(lines) == 2, 'Expected two successful owner verifier results')
     ids = set()
