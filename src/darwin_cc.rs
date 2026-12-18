@@ -35,13 +35,13 @@ fn publish(dir: &Path, name: &str, script: &str) -> Result<PathBuf> {
 
 /// Only the two target-specific cc-rs spellings are set. Host build dependencies
 /// and rustc keep their own compiler, linker and SDK settings.
-pub(crate) fn apply(cmd: &mut Command, target: &str, zig_dir: &Path) -> Result<()> {
+pub(crate) fn apply(cmd: &mut Command, target: &str, root: &Path) -> Result<()> {
     let (arch, major, minor) = match target {
         "aarch64-apple-darwin" => ("aarch64", 11, 0),
         "x86_64-apple-darwin" => ("x86_64", 10, 12),
         _ => bail!("unsupported pinned Darwin C target: {target}"),
     };
-    let dir = std::path::absolute(zig_dir)?.join(format!("justrust-darwin-c-v1-{target}"));
+    let dir = std::path::absolute(root)?.join(format!("cc-{target}"));
     if let Err(err) = fs::DirBuilder::new().mode(0o700).create(&dir)
         && err.kind() != std::io::ErrorKind::AlreadyExists
     {
@@ -55,7 +55,7 @@ pub(crate) fn apply(cmd: &mut Command, target: &str, zig_dir: &Path) -> Result<(
     );
 
     // Use the wrapper's absolute location, not PATH or shell-interpolated paths.
-    // The SDK is for rustc's linker only. Zig supplies its own macOS headers.
+    // Keep Zig's libc headers and add only the pinned target framework path.
     // Read deployment at execution time (including Cargo [env]) and mirror rustc's
     // floors. Zig 0.13 uses the last -target, overriding cc-rs's Apple Clang
     // --target=arm64-apple-macosx etc. without re-parsing arbitrary arguments.
@@ -73,12 +73,17 @@ rest=${{version#*.}}
 if [ "$major" -lt {major} ] || {{ [ "$major" -eq {major} ] && [ "${{rest%%.*}}" -lt {minor} ]; }}; then
     version={major}.{minor}
 fi
-exec "${{0%/*}}/../zig" cc "$@" -target "{arch}-macos.$version"
+exec "${{0%/*}}/../../../zig" cc "$@" -F"${{0%/*}}/../System/Library/Frameworks" -target "{arch}-macos.$version"
 "#
     );
+    let cxx = publish(&dir, "c++", &cc.replace(" cc ", " c++ "))?;
     let cc = publish(&dir, "cc", &cc)?;
-    let ar = publish(&dir, "ar", "#!/bin/sh\nexec \"${0%/*}/../zig\" ar \"$@\"\n")?;
-    for (name, path) in [("CC", cc), ("AR", ar)] {
+    let ar = publish(
+        &dir,
+        "ar",
+        "#!/bin/sh\nexec \"${0%/*}/../../../zig\" ar \"$@\"\n",
+    )?;
+    for (name, path) in [("CC", cc), ("CXX", cxx), ("AR", ar)] {
         cmd.env(format!("{name}_{target}"), &path)
             .env(format!("{name}_{}", target.replace('-', "_")), path);
     }
@@ -103,7 +108,9 @@ mod tests {
             "#!/bin/sh\nprintf '%s\\n' \"${SDKROOT-unset}\" \"$@\"\n",
         )
         .unwrap();
-        dir
+        let root = dir.join("justrust-darwin-v2/test");
+        fs::create_dir_all(&root).unwrap();
+        root
     }
 
     fn run(cmd: &mut Command) -> String {
@@ -130,10 +137,10 @@ mod tests {
                 .get_envs()
                 .map(|(k, v)| (k.to_str().unwrap().to_owned(), v.unwrap()))
                 .collect();
-            assert_eq!(vars.len(), 6); // No host, PATH or global CC/AR changes.
+            assert_eq!(vars.len(), 8); // No host, PATH or global CC/AR changes.
             assert_eq!(vars[&linker], "/rust-lld");
             assert_eq!(vars["SDKROOT"], "/link/sdk");
-            for tool in ["CC", "AR"] {
+            for tool in ["CC", "AR", "CXX"] {
                 assert_eq!(
                     vars[&format!("{tool}_{target}")],
                     vars[&format!("{tool}_{suffix}")]
@@ -156,7 +163,8 @@ mod tests {
                 assert_eq!(
                     run(&mut cc),
                     format!(
-                        "unset\ncc\n{flag}\n-c\ninput file.c\n-target\n{arch}-macos.{expected}\n"
+                        "unset\ncc\n{flag}\n-c\ninput file.c\n-F{}/cc-{target}/../System/Library/Frameworks\n-target\n{arch}-macos.{expected}\n",
+                        dir.display()
                     )
                 );
             }
@@ -168,7 +176,7 @@ mod tests {
                 "/link/sdk\nar\ncq\nlib name.a\ninput file.o\n"
             );
         }
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir.parent().unwrap().parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -178,7 +186,7 @@ mod tests {
         assert!(apply(&mut cmd, "../other", &dir).is_err());
         let target = "aarch64-apple-darwin";
         apply(&mut cmd, target, &dir).unwrap();
-        let path = dir.join(format!("justrust-darwin-c-v1-{target}/cc"));
+        let path = dir.join(format!("cc-{target}/cc"));
         let before = fs::metadata(&path).unwrap();
         apply(&mut cmd, target, &dir).unwrap();
         assert_eq!(before.ino(), fs::metadata(&path).unwrap().ino());
@@ -193,6 +201,6 @@ mod tests {
         fs::rename(wrappers, &other).unwrap();
         symlink(&other, wrappers).unwrap();
         assert!(apply(&mut cmd, target, &dir).is_err());
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir.parent().unwrap().parent().unwrap()).unwrap();
     }
 }

@@ -1,9 +1,9 @@
 //! Build ordinary macOS targets on a Linux agent, without Xcode or a Mac.
 //!
 //! rustc drives the selected compiler's own Mach-O LLD, not a host C driver.
-//! Zig ships the libSystem interface as one text stub. Expose only that stub
-//! at the conventional Darwin library names. In particular, no pretending to
-//! provide Apple frameworks or allowing unresolved imports at runtime.
+//! Zig provides Darwin libc. Our independently specified framework subset
+//! supplies only allowlisted imports and declarations, never an Apple SDK.
+mod interfaces;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -46,7 +46,7 @@ pub(crate) fn apply(
         std::env::var_os("MACOSX_DEPLOYMENT_TARGET").as_deref(),
     )?;
     configure(cmd, target, &root);
-    crate::darwin_cc::apply(cmd, target, &zig)
+    crate::darwin_cc::apply(cmd, target, &root)
 }
 
 fn configure(cmd: &mut Command, target: &str, root: &Path) {
@@ -62,63 +62,117 @@ fn prepare(
     stub: &[u8],
     deployment: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf> {
-    // Cargo fingerprints the linker path, but rustc does not record changes
-    // to MACOSX_DEPLOYMENT_TARGET in dep-info. Separate even warm artifacts.
+    let settings = fs::read(zig.join("lib/libc/darwin/SDKSettings.json"))?;
+    // New paths invalidate both the Cargo linker fingerprint and cc-rs's
+    // rerun-if-env-changed tracking, even with warm caches or old clients.
+    let files = interfaces::files();
     let mut hash = Sha256::new();
-    hash.update(lld.as_os_str().as_encoded_bytes());
-    hash.update([0]);
-    hash.update(stub);
+    for bytes in [
+        lld.as_os_str().as_encoded_bytes(),
+        stub,
+        &settings,
+        include_bytes!("darwin_cc.rs"),
+    ] {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    for (name, data) in &files {
+        hash.update(name);
+        hash.update([0]);
+        hash.update((data.len() as u64).to_le_bytes());
+        hash.update(data);
+    }
     if let Some(version) = deployment {
         hash.update([1]);
         hash.update(version.as_encoded_bytes());
     }
-    let parent = zig.join("justrust-darwin-v1");
+    let parent = zig.join("justrust-darwin-v2");
     fs::create_dir_all(&parent)?;
+    ensure!(
+        parent.symlink_metadata()?.is_dir(),
+        "redirected Darwin tool store"
+    );
     let root = parent.join(format!("{:x}", hash.finalize()));
     if !root.try_exists()? {
-        let stage = parent.join(format!(
-            ".stage-{}-{}",
-            std::process::id(),
-            crate::record::new_run_id()
-        ));
-        fs::create_dir(&stage)?;
-        let res = (|| -> Result<()> {
-            let lib = stage.join("usr/lib");
-            fs::create_dir_all(&lib)?;
-            let system = lib.join("libSystem.tbd");
-            fs::write(&system, stub)?;
-            for name in &LIBS[1..] {
-                fs::hard_link(&system, lib.join(format!("lib{name}.tbd")))?;
-            }
-            fs::copy(
-                zig.join("lib/libc/darwin/SDKSettings.json"),
-                stage.join("SDKSettings.json"),
-            )?;
-            symlink(lld, stage.join("rust-lld"))?;
-            if let Err(error) = fs::rename(&stage, &root)
-                && !root.is_dir()
-            {
-                return Err(error.into());
-            }
-            Ok(())
-        })();
-        let _ = fs::remove_dir_all(&stage);
-        res?;
+        let stage = tempfile::Builder::new()
+            .prefix(".stage-")
+            .tempdir_in(&parent)?;
+        for (name, data) in &files {
+            let path = stage.path().join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, data)?;
+        }
+        let lib = stage.path().join("usr/lib");
+        let system = lib.join("libSystem.tbd");
+        fs::write(&system, stub)?;
+        for name in &LIBS[1..] {
+            fs::hard_link(&system, lib.join(format!("lib{name}.tbd")))?;
+        }
+        fs::write(stage.path().join("SDKSettings.json"), &settings)?;
+        symlink(lld, stage.path().join("rust-lld"))?;
+        // Another build may publish the identical SDK concurrently. Validate
+        // the winner in either case. TempDir only removes a losing stage.
+        if let Err(error) = fs::rename(stage.path(), &root)
+            && !root.is_dir()
+        {
+            return Err(error.into());
+        }
     }
     ensure!(
-        fs::read_link(root.join("rust-lld"))? == lld,
-        "unexpected Darwin linker"
+        root.symlink_metadata()?.is_dir() && fs::read_link(root.join("rust-lld"))? == lld,
+        "unexpected Darwin linker or root"
     );
-    let lib = root.join("usr/lib");
+    let mut expected: std::collections::BTreeMap<PathBuf, &[u8]> = files
+        .iter()
+        .map(|(name, data)| (PathBuf::from(name), data.as_slice()))
+        .collect();
     for name in LIBS {
-        let path = lib.join(format!("lib{name}.tbd"));
-        ensure!(
-            path.symlink_metadata()?.is_file() && fs::read(&path)? == stub,
-            "invalid macOS library interface: {}",
-            path.display()
-        );
+        expected.insert(format!("usr/lib/lib{name}.tbd").into(), stub);
     }
+    verify(&root, Path::new("usr"), &mut expected)?;
+    verify(&root, Path::new("System"), &mut expected)?;
+    let metadata = root.join("SDKSettings.json");
+    ensure!(
+        expected.is_empty()
+            && metadata.symlink_metadata()?.is_file()
+            && fs::read(metadata)? == settings,
+        "incomplete Darwin tool interfaces"
+    );
     Ok(root)
+}
+
+// Validate the entire linker search tree, not just the known files. Otherwise
+// a stray dylib, framework or symlink could take precedence over a pinned stub.
+fn verify(
+    root: &Path,
+    dir: &Path,
+    expected: &mut std::collections::BTreeMap<PathBuf, &[u8]>,
+) -> Result<()> {
+    let full = root.join(dir);
+    ensure!(
+        full.symlink_metadata()?.is_dir() && expected.keys().any(|p| p.starts_with(dir)),
+        "unexpected macOS framework directory: {}",
+        dir.display()
+    );
+    for entry in fs::read_dir(full)? {
+        let entry = entry?;
+        let name = dir.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            verify(root, &name, expected)?;
+        } else {
+            let bytes = expected
+                .remove(&name)
+                .context("unexpected file in macOS framework search path")?;
+            ensure!(
+                entry.file_type()?.is_file()
+                    && entry.metadata()?.len() == bytes.len() as u64
+                    && fs::read(entry.path())? == bytes,
+                "invalid macOS interface: {}",
+                name.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -145,7 +199,26 @@ mod tests {
             Some(root.join("rust-lld").as_os_str())
         );
         assert_eq!(vars.len(), 3);
-        assert!(!root.join("System/Library/Frameworks").exists());
+        let fw = root.join("System/Library/Frameworks/CoreFoundation.framework");
+        let tbd = fw.join("CoreFoundation.tbd");
+        let api = fs::read_to_string(&tbd)?;
+        assert!(api.contains("_CFAbsoluteTimeGetCurrent"));
+        assert!(api.contains("CoreFoundation.framework/Versions/A/CoreFoundation"));
+        assert!(fs::read_to_string(fw.join("Headers/CoreFoundation.h"))?.contains("CFStringRef"));
+        fs::write(fw.join("CoreFoundation"), "untracked dylib")?;
+        assert!(make("11.0").is_err());
+        fs::remove_file(fw.join("CoreFoundation"))?;
+        fs::write(&tbd, "tampered")?;
+        assert!(make("11.0").is_err());
+        fs::write(&tbd, api)?;
+        let header = fw.join("Headers/CFBase.h");
+        let saved = fs::read(&header)?;
+        fs::remove_file(&header)?;
+        symlink(&tbd, &header)?;
+        assert!(make("11.0").is_err());
+        fs::remove_file(&header)?;
+        fs::write(header, saved)?;
+        assert_eq!(make("11.0")?, root);
         fs::write(root.join("usr/lib/libc.tbd"), b"tampered")?;
         assert!(make("11.0").is_err());
         fs::remove_dir_all(dir)?;

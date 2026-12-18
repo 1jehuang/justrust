@@ -42,6 +42,7 @@ jobs:
           path: |
             ${{ runner.temp }}/handoff/*.jrlink
             ${{ runner.temp }}/handoff/*.portable
+            ${{ runner.temp }}/handoff/*.framework
             ${{ runner.temp }}/handoff/*.harness
           if-no-files-found: error
           retention-days: 2
@@ -69,6 +70,8 @@ jobs:
           path: ${{ runner.temp }}/handoff
       - name: Finish CoreFoundation link and run Linux-built app and tests natively
         run: bash ci/check-darwin-handoff.sh finish "$PWD/target/debug/justrust"
+      - name: Resolve each allowlisted Linux import on the target OS
+        run: /usr/bin/python3 -I ci/check-darwin-imports.py
       - run: cargo clippy --all-targets --locked
       # Native rsync requires secluded arguments, which Apple's openrsync does
       # not implement. Keep the other tests on the stock macOS implementation.

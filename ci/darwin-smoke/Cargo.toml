@@ -5,6 +5,8 @@ edition = "2021"
 
 [features]
 framework = []
+headers = ["framework"]
+objc = ["framework"]
 
 [build-dependencies]
 cc = "1"

@@ -13,7 +13,24 @@ case $1 in
   prepare)
     test "$(uname -s)" = Linux
     mkdir "$handoff"
-    cp -R "$fixture"/{Cargo.toml,Cargo.lock,build.rs,answer.c,src} .
+    # Keep the two bad imports out of normal builds, even with --all-features.
+    for dir in smoke missing-framework missing-symbol; do
+      mkdir "$dir"
+      cp -R "$fixture"/{Cargo.toml,Cargo.lock,build.rs,answer.c,foundation.m,src} "$dir"
+    done
+    sed -i 's/"CoreFoundation"/"JustrustMissingFramework"/' missing-framework/src/main.rs
+    sed -i 's/CFAbsoluteTimeGetCurrent/CFJustrustMissingSymbol/g' missing-symbol/src/main.rs
+    expect_link_error() (
+      cd "$work/$1"
+      run="$1-${cpu//_/}"
+      if JUSTRUST_RUN_ID_OVERRIDE="$run" CARGO_TERM_COLOR=never \
+          "$bin" build "${args[@]}" --release --features=framework; then
+        echo "$target: $1 linked unexpectedly" >&2
+        exit 1
+      fi
+      "$bin" log "$run" | grep -E "$2"
+    )
+    cd smoke
     # A required official pin uses the same target installation, Zig and
     # rust-lld as a Linux worker. Never supply SDKROOT or a custom linker.
     export JUSTRUST_ON_REMOTE_AGENT=1 JUSTRUST_TOOLCHAIN=1.99.0
@@ -23,6 +40,8 @@ case $1 in
       args=(--target="$target" --bin=darwin-smoke --locked)
       "$bin" build "${args[@]}" --release
       cp "target/$target/release/darwin-smoke" "$handoff/$cpu.portable"
+      "$bin" build "${args[@]}" --release --features=framework,headers,objc
+      cp "target/$target/release/darwin-smoke" "$handoff/$cpu.framework"
       "$bin" test "${args[@]}" --no-run --message-format=json > tests.jsonl
       harness=$(jq -ers '[.[] | select(.reason == "compiler-artifact" and .profile.test
         and .target.name == "darwin-smoke") | .executable] |
@@ -40,6 +59,9 @@ case $1 in
       grep -Fx 'framework: CoreFoundation' inspect.txt
       grep -Fx 'library: System' inspect.txt
       cp "$path" "$handoff/$cpu.jrlink"
+
+      expect_link_error missing-framework 'framework not found.*JustrustMissingFramework'
+      expect_link_error missing-symbol 'undefined symbol: _?CFJustrustMissingSymbol'
     done
     ;;
   finish)
@@ -61,17 +83,23 @@ case $1 in
     ./app
     grep -Fx "$cpu" ran
     # Actions strips execute bits. Restore those only, without relinking or
-    # re-signing the portable binary or harness produced on Linux.
-    mkdir portable
-    cd portable
-    for kind in portable harness; do
+    # re-signing any of the executables produced on Linux.
+    for kind in portable framework harness; do
       file="$handoff/$cpu.$kind"
       chmod 700 "$file"
       lipo "$file" -verify_arch "$(uname -m)"
       xcrun vtool -show-build "$file" | grep -F 'minos 12.3'
     done
-    "$handoff/$cpu.portable"
-    grep -Fx "$cpu" ran
+    otool -L "$handoff/$cpu.framework" | tee imports.txt
+    for name in CoreFoundation Security IOKit SystemConfiguration CoreGraphics Foundation; do
+      grep -F "/$name.framework/" imports.txt
+    done
+    grep -F '/usr/lib/libobjc.A.dylib' imports.txt
+    for kind in portable framework; do
+      mkdir "$kind"
+      (cd "$kind" && "$handoff/$cpu.$kind")
+      grep -Fx "$cpu" "$kind/ran"
+    done
     "$handoff/$cpu.harness" --exact darwin_c_archive | tee test.log
     grep -F '1 passed' test.log
     ;;
