@@ -1320,15 +1320,52 @@ fn ensure_local_dirs_writable(dir: &Path) {
     }
 }
 
+/// Exit 255 also covers authentication and host key failures. Require evidence
+/// of an established stream and allow only rsync's own optional error trailer,
+/// never a disconnect accompanied by a separate fatal diagnostic.
+fn rsync_stream_closed(stderr: &str) -> bool {
+    fn positive_decimal(s: &str) -> bool {
+        s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|n| n > 0)
+    }
+
+    let mut lines = stderr.lines();
+    if !lines
+        .next()
+        .and_then(|line| line.strip_prefix("rsync: connection unexpectedly closed ("))
+        .and_then(|s| s.strip_suffix(" bytes received so far) [sender]"))
+        .is_some_and(positive_decimal)
+    {
+        return false;
+    }
+    let Some(trailer) = lines.next() else {
+        return true;
+    };
+    let Some((line, version)) = trailer
+        .strip_prefix("rsync error: unexplained error (code 255) at io.c(")
+        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|s| s.split_once(") [sender="))
+    else {
+        return false;
+    };
+    lines.next().is_none()
+        && positive_decimal(line)
+        && !version.is_empty()
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
+}
+
 /// Exit 24 means the sender's file list raced local source replacement. A
-/// fresh invocation rescans it and applies deletions. Never accept a partial
-/// transfer as success, even after exhausting retries.
+/// fresh invocation rescans it and applies deletions. One interrupted stream
+/// may also be retried within the same budget. Never accept a partial transfer.
 fn rsync_retry(
     root: &Path,
     mut transfer: impl FnMut() -> Result<std::process::Output>,
 ) -> Result<usize> {
+    const MAX_ATTEMPTS: usize = 3;
     let mut sent = 0;
-    for attempt in 0..3 {
+    let mut retried_stream = false;
+    for attempt in 1..=MAX_ATTEMPTS {
         let out = transfer()?;
         sent += String::from_utf8_lossy(&out.stdout)
             .lines()
@@ -1337,7 +1374,11 @@ fn rsync_retry(
         if out.status.success() {
             return Ok(sent);
         }
-        if out.status.code() == Some(24) && attempt < 2 {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let retry_stream =
+            !retried_stream && out.status.code() == Some(255) && rsync_stream_closed(&stderr);
+        if attempt < MAX_ATTEMPTS && (out.status.code() == Some(24) || retry_stream) {
+            retried_stream |= retry_stream;
             std::thread::sleep(std::time::Duration::from_millis(25));
             continue;
         }
@@ -1345,7 +1386,7 @@ fn rsync_retry(
             "rsync {} failed ({}): {}",
             root.display(),
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            stderr.trim()
         );
     }
     unreachable!()
@@ -1490,37 +1531,88 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn scripted_rsync(steps: &[(i32, &str)]) -> Result<usize> {
+        use std::os::unix::process::ExitStatusExt;
+        let mut remaining = steps.iter();
+        let result = rsync_retry(Path::new("/source"), || {
+            let &(code, stderr) = remaining.next().expect("unexpected rsync retry");
+            // Negative codes model termination by signal.
+            let raw = if code < 0 { -code } else { code << 8 };
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(raw),
+                stdout: b">f+++++++++ source.rs\n".to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        });
+        assert_eq!(remaining.len(), 0, "missing rsync retry: {steps:?}");
+        result
+    }
+
+    #[cfg(unix)]
     #[test]
     fn rsync_vanished_retries_require_a_successful_fresh_transfer() {
-        use std::os::unix::process::ExitStatusExt;
-        for (codes, expected_calls, success) in [
-            (vec![24, 0], 2, true),
-            (vec![24, 24, 24], 3, false),
-            (vec![23], 1, false),
-            (vec![24, 12], 2, false),
+        let vanished = (24, "source transfer failed");
+        assert_eq!(scripted_rsync(&[vanished, (0, "")]).unwrap(), 2);
+        for steps in [
+            &[vanished, vanished, vanished][..],
+            &[(23, "source transfer failed")],
+            &[vanished, (12, "source transfer failed")],
         ] {
-            let mut calls = 0;
-            let result = rsync_retry(Path::new("/source"), || {
-                let code = codes[calls];
-                calls += 1;
-                Ok(std::process::Output {
-                    status: std::process::ExitStatus::from_raw(code << 8),
-                    stdout: b">f+++++++++ source.rs\n".to_vec(),
-                    stderr: b"source transfer failed".to_vec(),
-                })
-            });
-            assert_eq!(calls, expected_calls);
-            assert_eq!(result.is_ok(), success);
-            if success {
-                assert_eq!(result.unwrap(), expected_calls);
-            } else {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("source transfer failed")
-                );
-            }
+            let error = scripted_rsync(steps).unwrap_err();
+            assert!(error.to_string().contains("source transfer failed"));
+        }
+    }
+
+    #[cfg(unix)]
+    const STREAM_CLOSED: &str = "rsync: connection unexpectedly closed (312 bytes received so far) [sender]\n\
+        rsync error: unexplained error (code 255) at io.c(303) [sender=3.5.2-g41bbd895]\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn rsync_stream_retries_once_within_the_source_attempt_budget() {
+        let closed = (255, STREAM_CLOSED);
+        let vanished = (24, "file vanished");
+        let ok = (0, "");
+        assert_eq!(scripted_rsync(&[closed, ok]).unwrap(), 2);
+        assert_eq!(scripted_rsync(&[vanished, closed, ok]).unwrap(), 3);
+        assert_eq!(scripted_rsync(&[closed, vanished, ok]).unwrap(), 3);
+        assert!(scripted_rsync(&[vanished, vanished, closed]).is_err());
+
+        let first = "rsync: connection unexpectedly closed (42 bytes received so far) [sender]";
+        let error = scripted_rsync(&[(255, first), closed]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "rsync /source failed (exit status: 255): {}",
+                STREAM_CLOSED.trim()
+            )
+        );
+        let error = scripted_rsync(&[closed, (23, "permission denied")]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "rsync /source failed (exit status: 23): permission denied"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rsync_stream_rejects_fatal_or_unestablished_failures() {
+        for code in [-9, 12, 23] {
+            assert!(scripted_rsync(&[(code, STREAM_CLOSED)]).is_err());
+        }
+        for stderr in [
+            String::new(),
+            STREAM_CLOSED.replace("312", "0"),
+            STREAM_CLOSED.replace("312", "+1"),
+            STREAM_CLOSED.replace("312", "3x"),
+            STREAM_CLOSED.replace("312", "18446744073709551616"),
+            STREAM_CLOSED.replace("[sender]", "[receiver]"),
+            STREAM_CLOSED.replace("code 255", "code 12"),
+            format!("Permission denied (publickey).\n{STREAM_CLOSED}"),
+            format!("Host key verification failed.\n{STREAM_CLOSED}"),
+            format!("{STREAM_CLOSED}No space left on device\n"),
+        ] {
+            assert!(scripted_rsync(&[(255, &stderr)]).is_err());
         }
     }
 
