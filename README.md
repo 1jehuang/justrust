@@ -91,6 +91,11 @@ waterfall across runs to show where agent wait goes.
 
 Other cargo commands (`cargo fmt`, `cargo add`, `cargo tree`) stay plain cargo.
 
+For Apple Silicon and Intel, [build macOS binaries on hosted Linux](docs/macos-linux.md).
+`justrust macos-link build` compiles once and uses a trusted Mac only for a
+missing SDK link or requested native work. You can select your own Mac with
+`--mac local` or `--mac ssh:builder@my-mac`.
+
 ### Justrust Personal Dashboard, explicitly interactive
 
 The normal justrust install includes the **Justrust Personal Dashboard**, a

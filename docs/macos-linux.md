@@ -1,16 +1,18 @@
 # Build macOS binaries on hosted Linux
 
-For approved accounts that need native Apple Silicon execution, see
-[managed Mac jobs](managed-macos.md). Ordinary cross-builds do not require it.
+Use **`justrust build`** to stay entirely on hosted Linux. Use
+**`justrust macos-link build`** when a binary may need the Apple SDK at the
+last link, or when you also want to sign, verify or run it on a trusted Mac.
+Neither command rebuilds the Cargo workspace on a Mac.
+
+The private hosted finisher is **owner-only**. Other accounts can finish on
+their own Mac using `--mac local` or `--mac ssh:builder@my-mac`. Neither
+option grants access to a hosted Mac. [Managed Mac jobs](managed-macos.md)
+are a separate, approval-only service for native Cargo builds.
 
 To get help reproducing a failed cross-build, see [time-limited hosted
 testing](hosted-support.md). You can authorize retries of one frozen build
 without giving the maintainer your repository or credentials.
-
-Use `justrust build` for a finished Mach-O binary if your program only needs
-`libSystem`. If it needs Apple frameworks **only at the final link**, use
-`justrust macos-link` to compile on hosted Linux and link on a Mac you manage.
-If build scripts need Xcode or Apple SDK headers, build natively on a Mac instead.
 
 At the workspace root, replace `myapp` with your Cargo binary name. Choose
 `aarch64-apple-darwin` for Apple Silicon or `x86_64-apple-darwin` for Intel.
@@ -36,8 +38,15 @@ file "target/$target/release/myapp"
 justrust test --remote --target "$target" --no-run
 ```
 
-The worker uses Rust's Mach-O linker and Zig's `libSystem` stub, not a full
-Apple SDK. The default hosted toolchain selection installs matching Rust
+The worker uses Rust's Mach-O linker, Zig's `libSystem` stub and a
+[list of supported imports](../src/darwin_cross/imports.txt) for 20 frameworks,
+the Objective-C runtime and `libiconv`. Target C and Objective-C code built
+with `cc` can use [partial headers](../src/darwin_cross/include) for
+CoreFoundation, CoreGraphics, Foundation, IOKit, Security and SystemConfiguration.
+No Apple SDK is bundled. Not every API in those frameworks is available and a
+successful link does not guarantee support on an older deployment OS.
+
+The default hosted toolchain selection installs matching Rust
 target libraries. An explicit `JUSTRUST_TOOLCHAIN=system` opts out of
 managed cross tools. Omit `--release` for a debug build. `test --no-run` returns
 the selected test executables and prints their paths, including when a
@@ -74,7 +83,125 @@ libraries, not Cargo's working cache. Use the same directory for warm builds.
 For debug builds, tests, automatic routing, support sessions, native Mac jobs,
 custom profiles or `--message-format`, omit `--target-dir`.
 
-## Compile on Linux, link on your Mac
+## Compile once, finish only what needs a Mac
+
+```sh
+mac=ssh:builder@my-mac  # or local when running JustRust on your own Mac
+justrust macos-link build --target "$target" --bin myapp --locked \
+  --mac "$mac" --out ./myapp
+```
+
+This uses a release-based profile. Choose a **new file** in an existing
+directory. The command prints the executable's SHA-256 and path on success.
+Use `-p`, `-F`, `--no-default-features` and `MACOSX_DEPLOYMENT_TARGET` as for
+`prepare` below. Omit `--locked` if your project has no lockfile.
+
+1. Linux compiles the dependencies and binary, then tries `rust-lld`. If it
+   succeeds and you requested no native actions, JustRust returns the checked
+   Mach-O without contacting a Mac.
+2. For a missing framework, library or symbol in a supported SDK link plan,
+   JustRust sends the already compiled objects, archives and link instructions
+   to the selected Mac for `ld`. If the Linux link succeeded but you requested
+   a native action, only the executable goes to the Mac instead.
+3. JustRust checks the run, target, length and SHA-256 before publishing the
+   result. A failed native operation never publishes `--out`. There is no
+   automatic execution retry or switch to another Mac.
+
+Compiler failures, missing headers and unsupported linker options are not
+repaired by a final SDK link. If a build script needs Xcode, an unavailable
+header or another macOS-only tool **during compilation**, use a native build.
+
+### Choose the finishing Mac
+
+`--mac` takes precedence over `JUSTRUST_MACOS_FINISH`, then the saved setting,
+then `hosted`. On Unix, save or remove a default with:
+
+```sh
+justrust setup set macos-finish ssh:builder@my-mac
+justrust setup show
+justrust setup unset macos-finish
+```
+
+- `hosted` requests a separately admitted Mac run only when needed. Keep the
+  build backend set to hosted **Linux**. A denied request does not enroll the
+  account, use a managed guest or fall back to a local build.
+- `local` means this Mac. `justrust local off` blocks local linking, hardware
+  probe compilation and Xcode. It does not block checks on an existing binary.
+- `ssh:[user@]host` uses noninteractive SSH to your own Mac. Verify its host
+  key in advance. Put the port and key selection in your SSH config, not the
+  argument. Agent forwarding is disabled. For SDK linking or Developer ID
+  signing, install JustRust on that Mac at `~/.local/bin/justrust` or, if
+  absent, `~/.cargo/bin/justrust`.
+
+Use a non-root Mac account with `/usr/bin/python3` and Command Line Tools.
+The finishing Mac's own no-local policy applies. Native execution, tests and
+Xcode require a matching CPU. Use an Intel Mac for Intel execution. The private
+hosted Mac is Apple Silicon and has Command Line Tools, not full Xcode.
+
+**Use only code you trust.** A digest checks bytes, not authorship or safety.
+The worker uses private temporary directories and a reduced environment, not
+an isolation boundary. A program, test or Xcode build phase runs with the
+finishing user's privileges. Do not give untrusted code access to signing keys.
+
+### Run, verify or test
+
+```sh
+# Sign a new copy for testing, verify it and run it with no arguments.
+justrust macos-link build --target "$target" --bin myapp --mac "$mac" \
+  --ad-hoc --verify --run --out ./myapp-tested
+
+# Use the trusted digest of an existing thin executable, without recompiling.
+justrust macos-link native --target "$target" --mac "$mac" \
+  --input ./myapp-tested --sha256 "$APPROVED_SHA256" --verify --run
+
+# Compile only the selected harness on Linux, then execute it on the Mac.
+justrust macos-link test --target "$target" --mac "$mac" \
+  --bin myapp --locked --filter test_name
+```
+
+`--verify` uses strict `codesign` verification. `--gatekeeper` additionally
+requires `spctl` to accept the image before execution or publication. An ad hoc
+signature is not distribution approval. With `native`, supply `--out` only
+when signing. No `--run` means the application is not launched.
+
+`test` also accepts `--lib`, `--test NAME`, `-p`, `-F` and `--release`.
+It requires Linux-linkable test binaries, not SDK link packages. Each harness
+runs in an empty directory with no project fixtures or source checkout.
+`--filter` is a libtest substring, not a command line. The limit is 256
+harnesses and 512 MiB total. Doctests are not included.
+
+### Hardware checks and Xcode
+
+```sh
+justrust macos-link probe all --mac "$mac"
+```
+
+On a physical Apple Silicon Mac running macOS 13 or newer, choose `metal`
+for a checked GPU computation, `enclave` for signing and verification with
+a temporary Secure Enclave key, or `sandbox` for a Seatbelt file-access test.
+This does not sandbox your executable. The separate [App Sandbox fixture](../ci/mac-xcode-smoke/check-sandbox.sh)
+tests actual entitlement enforcement on disposable Macs.
+
+For a trusted, self-contained project, run from the directory containing its
+tracked `.xcodeproj`. This route sends **source**, unlike the Cargo handoff.
+Select a Mac with full Xcode and a shared scheme:
+
+```sh
+justrust macos-link xcode --project Tool.xcodeproj --scheme Tool --dry-run
+# Review the listed paths and their current contents before approving this digest.
+justrust macos-link xcode --project Tool.xcodeproj --scheme Tool --mac "$mac" \
+  --target "$target" --sha256 "$SNAPSHOT_SHA256" --test --product Tool --out ./Tool
+```
+
+The preview uploads nothing. It includes current working bytes of eligible
+Git-tracked files **under the current directory**, not only files referenced by
+the scheme. `.justrustignore`, link checks and credential exclusions apply.
+Review for other secrets too. Limits: 4,096 files, 16 MiB JSON, 2 MiB gzip.
+A changed snapshot needs fresh approval. Omit `--test` for a Release build
+without XCTest. Omit both `--product` and `--out` for logs only. Product
+return supports a single thin executable, not an `.app` bundle or archive.
+
+## Manual handoff: compile on Linux, link on your Mac
 
 Request this explicitly. A normal `build` never substitutes an unlinked package
 for an executable. `prepare` takes one `--bin` and uses a release-based profile:
@@ -128,8 +255,30 @@ justrust macos-link prepare --target "$target" --bin darwin-smoke --features fra
 
 ## Sign separately for distribution
 
-Treat both outputs as unsigned for distribution. An ad hoc linker signature
-is not a Developer ID signature. On your Mac with Python 3, set `DEVELOPER_ID`
+Developer ID signing is available **only on a Mac you control**. On that Mac,
+set the public 40-hex certificate fingerprint of your installed Developer ID
+Application identity, never the key, password or provisioning profile:
+
+```sh
+justrust setup set darwin-signing-identity "$CERTIFICATE_SHA1"
+```
+
+Then, from the client, approve the exact executable and request a new copy:
+
+```sh
+justrust macos-link native --mac "$mac" --target "$target" --input ./myapp \
+  --sha256 "$APPROVED_SHA256" --developer-id com.example.myapp --out ./myapp-signed
+```
+
+This signs immediately and verifies the identity chain on the selected Mac.
+The identifier is your app's identifier, not a key or certificate. The signing
+key stays on that Mac. Do not combine this with `--ad-hoc` or `--run`.
+Notarization is separate.
+
+### Preview a manual signature on your Mac
+
+An ad hoc linker signature is not a Developer ID signature. On your Mac
+with Python 3, set `DEVELOPER_ID`
 to your full Developer ID Application identity and `APPROVED_SHA256` to the
 trusted digest of the **executable**, not the link package. For example, preview
 signing an Apple Silicon binary copied or linked as `./myapp`:
