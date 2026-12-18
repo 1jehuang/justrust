@@ -10,6 +10,7 @@ Build scripts run on hosted Linux. Binaries are checked, not run, and discarded
 with the temporary copy. Share only the two RESULT lines, not the preview.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import tempfile
 
 TARGET = 'aarch64-apple-darwin'
 FLAGS = ['--release', '--locked', '--target', TARGET]
+RUN_ID = r'20[0-9]{6}-[0-9]{9}-[0-9]+'
 
 
 def require(ok, message):
@@ -80,29 +82,37 @@ def arm64_executable(path):
             and 0 < commands <= size // 8 and 32 + size <= path.stat().st_size)
 
 
+def worker_flag(output):
+    # DarwinOutput::worker_flag hashes the resolved Unix path bytes, not the profile directory.
+    digest = hashlib.sha256(os.fsencode(output.resolve())).hexdigest()
+    return f'--target-dir=target/justrust-darwin/{digest}'
+
+
+def os_error_hint(text):
+    error = re.search(r'\(os error ([1-9][0-9]{0,2})\)', text)
+    return f' (os error {int(error[1])})' if error else ''
+
+
 def build(root, cli, env, label, extra, output):
     folder = output / TARGET / 'release'
     require(not folder.exists() and not folder.is_symlink(), 'Unexpected previous release directory.')
+    expected = ['build', *FLAGS] + (extra if label == 'package' else [worker_flag(output)])
     print(f'Verifying {label} release on hosted Linux...', flush=True)
     result = invoke(root, [cli, 'build', '--remote', '--host-platform', 'linux', *FLAGS, *extra], env)
-    ids = set(re.findall(r'justrust show (20\d{6}-\d{9}-\d+)\b', result.stdout))
-    require(len(ids) == 1, f'RESULT {label}: no unambiguous build ID, client exit {result.returncode}. Check locally.')
+    ids = set(re.findall(rf'justrust show ({RUN_ID})\b', result.stdout))
+    hint = os_error_hint(result.stdout)
+    require(len(ids) == 1,
+            f'RESULT {label}: no unambiguous build ID, client exit {result.returncode}{hint}. Check locally.')
     run_id, = ids
     record = invoke(root, [cli, 'show', run_id, '--json'], env)
     require(not record.returncode, f'RESULT {label}: {run_id} missing receipt.')
     r = json.loads(record.stdout)
-    args = r.get('args') or []
-    expected = ['build', *FLAGS]
-    if label == 'package':
-        same_args = args == expected + extra
-    else:
-        same_args = (args[:-1] == expected and bool(re.fullmatch(
-            r'--target-dir=target/justrust-darwin/[a-f0-9]{64}', args[-1])))
-    require(same_args and r.get('id') == run_id and r.get('cwd') == str(root)
-            and r.get('place') == 'hosted' and (r.get('remote') or {}).get('machine') == 'hosted',
+    require(isinstance(r, dict) and r.get('args') == expected and r.get('id') == run_id
+            and r.get('cwd') == str(root) and r.get('place') == 'hosted'
+            and isinstance(r.get('remote'), dict) and r['remote'].get('machine') == 'hosted',
             f'RESULT {label}: {run_id} could not confirm hosted request.')
-    require(result.returncode == 0 and r.get('exit') == 0,
-            f'RESULT {label}: {run_id} hosted build failed. Inspect justrust log {run_id} privately.')
+    require(result.returncode == 0 and type(r.get('exit')) is int and r['exit'] == 0,
+            f'RESULT {label}: {run_id} hosted build failed{hint}. Inspect justrust log {run_id} privately.')
     count = (sum(arm64_executable(f) for f in folder.iterdir())
              if folder.is_dir() and folder.resolve() == folder else 0)
     require(count, f'RESULT {label}: {run_id} missing fresh arm64 executable.')

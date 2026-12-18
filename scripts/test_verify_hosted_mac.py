@@ -1,5 +1,6 @@
 """Offline tests: no account access or hosted workloads."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -11,11 +12,18 @@ import unittest
 from unittest.mock import patch
 
 
-spec = importlib.util.spec_from_file_location('verify_mac', Path(__file__).with_name('verify-hosted-mac.py'))
-probe = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(probe)
+spec = importlib.util.spec_from_file_location('check_mac', Path(__file__).resolve().parents[1] / 'ci/check-hosted-mac.py')
+ci = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ci)
+probe = ci.probe
 RUN = '20261210-123456789-1234'
 DIGEST = 'a' * 64
+
+
+def product(path, cpu=0x0100000c):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(struct.pack('<10I', 0xfeedfacf, cpu, 0, 2, 1, 8, 0, 0, 0, 8))
+    path.chmod(0o700)
 
 
 class HostedReleaseTest(unittest.TestCase):
@@ -24,9 +32,12 @@ class HostedReleaseTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         self.out = self.root / 'target'
-        self.folder = self.out / probe.TARGET / 'release'
         self.receipt = dict(id=RUN, cwd=str(self.root), exit=0, place='hosted',
                             remote={'machine': 'hosted'}, args=['build', *probe.FLAGS, '-p', 'tool'])
+
+    @property
+    def folder(self):
+        return self.out / probe.TARGET / 'release'
 
     def test_preview_and_wrong_approval_never_contact_remote(self):
         for extra in ([], ['--approve', 'b' * 64]):
@@ -55,14 +66,12 @@ class HostedReleaseTest(unittest.TestCase):
             (self.root / 'copy/.git').mkdir(parents=True)
             probe.stage(self.root, self.root / 'copy', ['Cargo.toml'], DIGEST, 'jr', {})
 
-    def simulate(self, cpu=0x0100000c, redirected=False):
+    def simulate(self, cpu=0x0100000c, redirected=False, names=('private-name',)):
         def invoke(root, command, env):
             if command[1] == 'build':
                 self.assertEqual(command[2:5], ['--remote', '--host-platform', 'linux'])
-                self.folder.mkdir(parents=True)
-                image = self.folder / 'private-name'
-                image.write_bytes(struct.pack('<10I', 0xfeedfacf, cpu, 0, 2, 1, 8, 0, 0, 0, 8))
-                image.chmod(0o700)
+                for name in names:
+                    product(self.folder / name, cpu)
                 return subprocess.CompletedProcess([], 0, f'private-output justrust show {RUN}')
             self.assertEqual(command[1:], ['show', RUN, '--json'])
             return subprocess.CompletedProcess([], 0, json.dumps(self.receipt))
@@ -81,18 +90,92 @@ class HostedReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'previous release'):
             self.simulate()
 
-    def test_accepts_worker_namespace_for_redirected_build(self):
-        self.receipt['args'] = ['build', *probe.FLAGS, '--target-dir=target/justrust-darwin/' + DIGEST]
-        self.assertIn('RESULT workspace:', self.simulate(redirected=True))
+    def test_redirect_requires_exact_resolved_output_bytes(self):
+        alias = self.root / 'alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.out /= 'release products π'
+        prefix = '--target-dir=target/justrust-darwin/'
+        flag = prefix + hashlib.sha256(bytes(self.out)).hexdigest()
+        self.assertEqual(probe.worker_flag(alias / 'target' / self.out.name), flag)
+        self.receipt['args'] = ['build', *probe.FLAGS, prefix + DIGEST]
+        with self.assertRaisesRegex(SystemExit, 'could not confirm hosted request'):
+            self.simulate(redirected=True, names=())
+        self.receipt['args'][-1] = flag
+        result = self.simulate(redirected=True, names=('private-a', 'private-b', 'private-c'))
+        self.assertIn(f'RESULT workspace: {RUN} hosted exit 0, 3 fresh', result)
+        self.assertNotIn('private', result)
+        self.assertNotIn(str(self.out), result)
+
+    def test_only_integer_zero_is_a_successful_receipt_exit(self):
+        for status in ({'exit': False}, {'exit': 0.0}, {'exit': 1}, {'exit': None}, {}):
+            self.receipt.pop('exit', None)
+            self.receipt.update(status)
+            with self.subTest(status=status), self.assertRaisesRegex(SystemExit, 'hosted build failed'):
+                self.simulate(names=())
+
+    def test_failure_exposes_only_numeric_os_error(self):
+        for error, hint in (('28', ' (os error 28)'), ('123456789', ''), ('28 private', '')):
+            failed = subprocess.CompletedProcess([], 1, f'private output (os error {error}) private path')
+            with self.subTest(error=error), patch.object(probe, 'invoke', return_value=failed), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as failure:
+                probe.build(self.root, 'jr', {}, 'package', ['-p', 'tool'], self.out)
+            self.assertEqual(str(failure.exception),
+                             f'RESULT package: no unambiguous build ID, client exit 1{hint}. Check locally.')
 
     def test_intel_executable_is_not_an_arm64_success(self):
         with self.assertRaisesRegex(SystemExit, 'missing fresh arm64'):
             self.simulate(cpu=0x01000007)
 
     def test_rejects_local_or_unrelated_receipts(self):
-        for field, value in [('place', 'local'), ('cwd', '/other'), ('id', 'other'), ('args', ['check'])]:
+        for field, value in [('place', 'local'), ('cwd', '/other'), ('id', 'other'), ('args', ['check']),
+                             ('remote', 'hosted')]:
             with self.subTest(field=field), patch.dict(self.receipt, {field: value}), \
                     self.assertRaisesRegex(SystemExit, 'could not confirm hosted request'):
-                self.simulate()
-            (self.folder / 'private-name').unlink()
-            self.folder.rmdir()
+                self.simulate(names=())
+
+    def test_ci_workspace_is_random_per_run_and_shared_only_within_it(self):
+        other = self.root / 'other-runner'
+        other.mkdir()
+        first = ci.fixture_workspace(self.root, True)
+        second = ci.fixture_workspace(other, True)
+        self.assertNotEqual(first.name, second.name)
+        self.assertEqual(ci.fixture_workspace(self.root, False), first)
+        first.rmdir()
+        first.symlink_to(second, target_is_directory=True)
+        with self.assertRaisesRegex(SystemExit, 'Unexpected fixture workspace'):
+            ci.fixture_workspace(self.root, False)
+
+    def test_ci_fixture_requires_exact_products_in_both_directories(self):
+        redirected = self.out / 'release products'
+        folder = redirected / probe.TARGET / 'release'
+        apps = [self.folder / 'release-tool', folder / 'release-tool', folder / 'darwin-smoke']
+        for app in apps:
+            product(app)
+        self.assertEqual(ci.fixture_products(self.root, redirected), apps)
+        for extra in (self.folder / 'darwin-smoke', folder / 'unexpected'):
+            product(extra)
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                ci.fixture_products(self.root, redirected)
+            extra.unlink()
+        apps[-1].unlink()
+        with self.assertRaises(SystemExit):
+            ci.fixture_products(self.root, redirected)
+        product(apps[-1], cpu=0x01000007)
+        with self.assertRaises(SystemExit):
+            ci.fixture_products(self.root, redirected)
+
+    def test_ci_replay_requires_one_then_two_and_discloses_only_results(self):
+        other = '20261210-123456790-1235'
+        package = f'RESULT package: {RUN} hosted exit 0, 1 fresh arm64 executable(s)'
+        workspace = f'RESULT workspace: {other} hosted exit 0, 2 fresh arm64 executable(s)'
+        valid = f'{package}\n{workspace}\n'
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            ci.check_replay(subprocess.CompletedProcess([], 0, 'private output\n' + valid))
+        self.assertEqual(log.getvalue(), valid)
+        with self.assertRaisesRegex(SystemExit, r'^Owner verifier failed \(os error 28\)$'):
+            ci.check_replay(subprocess.CompletedProcess([], 1, 'private path (os error 28)'))
+        for code, text in [(1, valid), (0, package), (0, valid + package), (0, f'{workspace}\n{package}'),
+                           (0, valid.replace('1 fresh', '2 fresh')), (0, valid.replace('2 fresh', '1 fresh')),
+                           (0, valid.replace(other, RUN)), (0, valid.replace('exit 0', 'exit 1'))]:
+            with self.subTest(code=code, text=text), self.assertRaises(SystemExit):
+                ci.check_replay(subprocess.CompletedProcess([], code, text))
