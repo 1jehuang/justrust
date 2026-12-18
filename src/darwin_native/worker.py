@@ -196,6 +196,17 @@ def image(root, request, app, mode, cli, env, tools):
         return app
 
 
+def helper(mode, home):
+    if mode == 'local':
+        return Path(sys.argv[2])
+    # The public installer and the private relay have different fixed
+    # locations. Never resolve a signing helper through the project or PATH.
+    installed = home / '.local/bin/justrust'
+    if mode == 'customer' and os.path.lexists(installed):
+        return installed
+    return home / '.cargo/bin/justrust'
+
+
 def perform(root, request, paths, mode):
     job = request['job']
     kind = job['type']
@@ -207,7 +218,7 @@ def perform(root, request, paths, mode):
     if kind != 'image' or job['actions']['run']:
         require(os.uname().machine == cpu, 'native CPU required, refusing emulated execution')
     home = Path.home()
-    cli = Path(sys.argv[2]) if mode == 'local' else home / '.cargo/bin/justrust'
+    cli = helper(mode, home)
     jr = Path(os.environ.get('JUSTRUST_HOME', home / '.justrust'))
     if kind in ('probe', 'xcode') or job.get('link'):
         require(not os.path.lexists(jr / 'no-local') and

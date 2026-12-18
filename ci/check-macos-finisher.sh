@@ -12,6 +12,11 @@ target="$cpu-apple-darwin"
 work=$(mktemp -d "$RUNNER_TEMP/jr-finisher.XXXXXXXX")
 export JUSTRUST_HOME="$work/config"
 cd "$(dirname "$0")/mac-xcode-smoke"
+# Exercise the customer-side process directly with an isolated installation.
+# No SSH login, developer account or distribution identity on this runner.
+mkdir -p "$work/.local/bin"
+ln -s "$bin" "$work/.local/bin/justrust"
+HOME="$work" /usr/bin/python3 -IS ../test-darwin-worker.py "$RUNNER_TEMP/handoff/$cpu.sdk.jrlink" "$target"
 "$bin" setup set macos-finish local
 xcode=(macos-link xcode --project MacSmoke.xcodeproj --scheme MacSmoke --target "$target")
 "$bin" "${xcode[@]}" --dry-run | tee "$work/snapshot"

@@ -12,14 +12,27 @@ export JUSTRUST_HOME="$work/home"
 case $1 in
   prepare)
     test "$(uname -s)" = Linux
+    python3 -IS "$fixture/../test-darwin-worker.py"
     mkdir "$handoff"
     # Keep the two bad imports out of normal builds, even with --all-features.
-    for dir in smoke missing-framework missing-symbol; do
+    for dir in smoke missing-framework missing-symbol sdk-only; do
       mkdir "$dir"
       cp -R "$fixture"/{Cargo.toml,Cargo.lock,build.rs,answer.c,foundation.m,src} "$dir"
     done
     sed -i 's/"CoreFoundation"/"JustrustMissingFramework"/' missing-framework/src/main.rs
     sed -i 's/CFAbsoluteTimeGetCurrent/CFJustrustMissingSymbol/g' missing-symbol/src/main.rs
+    # A real SDK import outside the Linux allowlist. Do not weaken normal
+    # framework links or make the main fixture require an SDK.
+    cat > sdk-only/src/main.rs <<'RS'
+#[link(name = "CoreMedia", kind = "framework")]
+extern "C" {
+    fn CMClockGetHostTimeClock() -> *const std::ffi::c_void;
+}
+fn main() {
+    assert!(!unsafe { CMClockGetHostTimeClock() }.is_null());
+    println!("CoreMedia SDK link succeeded");
+}
+RS
     expect_link_error() (
       cd "$work/$1"
       run="$1-${cpu//_/}"
@@ -59,6 +72,15 @@ case $1 in
       grep -Fx 'framework: CoreFoundation' inspect.txt
       grep -Fx 'library: System' inspect.txt
       cp "$path" "$handoff/$cpu.jrlink"
+
+      (
+        cd "$work/sdk-only"
+        run=hybrid-${cpu//_/}
+        JUSTRUST_RUN_ID_OVERRIDE="$run" "$bin" __macos-link "${args[@]}" --linux-first
+        path="$JUSTRUST_HOME/runs/$run/macos.jrlink"
+        "$bin" macos-link inspect "$path" | grep -Fx 'framework: CoreMedia'
+        cp "$path" "$handoff/$cpu.sdk.jrlink"
+      )
 
       expect_link_error missing-framework 'framework not found.*JustrustMissingFramework'
       expect_link_error missing-symbol 'undefined symbol: _?CFJustrustMissingSymbol'

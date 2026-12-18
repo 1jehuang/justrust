@@ -209,7 +209,7 @@ enum Command {
         #[command(subcommand)]
         cmd: test_bundle::BundleCmd,
     },
-    /// Compile a macOS binary on Linux and finish just the Apple SDK link on a trusted Mac.
+    /// Build on hosted Linux first. Use a trusted Mac for SDK links, signing, tests or Xcode.
     MacosLink {
         #[command(subcommand)]
         cmd: macos_link::Command,
