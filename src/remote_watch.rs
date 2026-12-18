@@ -34,7 +34,12 @@ use unwatched as sys;
 
 #[derive(Default)]
 struct Watches {
-    by_wd: HashMap<i32, PathBuf>,
+    /// Every path naming a watched directory. A root reached through a
+    /// symlink (a scratch `jcode -> ~/jcode`) shares the real root's
+    /// inodes, and the kernel returns the same wd for both, so one wd can
+    /// legitimately name several mirrored paths. Each must keep receiving
+    /// events: replacing the old path silently stopped syncing the real root.
+    by_wd: HashMap<i32, Vec<PathBuf>>,
     by_path: HashMap<PathBuf, i32>,
 }
 
@@ -163,12 +168,39 @@ fn add(fd: i32, w: &Mutex<Watches>, d: &Path) -> AddStatus {
     };
     let mut g = w.lock().unwrap();
     // The kernel returns the existing wd for an inode already watched under
-    // another path (a directory that was renamed): forget the old path.
-    if let Some(old) = g.by_wd.insert(wd, d.to_path_buf()) {
+    // another path. A renamed directory's old path no longer names it, so
+    // forget that one. A live alias (symlinked root) still does: keep both.
+    let paths = g.by_wd.remove(&wd).unwrap_or_default();
+    let (kept, stale): (Vec<_>, Vec<_>) = paths
+        .into_iter()
+        .partition(|old| old != d && same_dir(old, d));
+    for old in stale {
         g.by_path.remove(&old);
     }
+    let mut paths = kept;
+    paths.push(d.to_path_buf());
+    g.by_wd.insert(wd, paths);
     g.by_path.insert(d.to_path_buf(), wd);
     AddStatus::Added
+}
+
+/// Both paths currently name the same directory.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!(
+            (std::fs::metadata(a), std::fs::metadata(b)),
+            (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+    }
 }
 
 /// A watched directory moved away: drop the watches of it and everything
@@ -184,8 +216,18 @@ fn remove_tree(fd: i32, w: &Mutex<Watches>, d: &Path) {
         .collect();
     for (p, wd) in gone {
         g.by_path.remove(&p);
-        g.by_wd.remove(&wd);
-        sys::unwatch(fd, wd);
+        let last = match g.by_wd.get_mut(&wd) {
+            Some(paths) => {
+                paths.retain(|q| *q != p);
+                paths.is_empty()
+            }
+            None => true,
+        };
+        // An alias elsewhere still uses this kernel watch.
+        if last {
+            g.by_wd.remove(&wd);
+            sys::unwatch(fd, wd);
+        }
     }
 }
 
@@ -530,7 +572,14 @@ mod inotify {
             if ev.mask & libc::IN_Q_OVERFLOW != 0 {
                 outcome.global_rescan = true;
                 // Lost events: every root gets rescanned.
-                let all: Vec<PathBuf> = w.lock().unwrap().by_wd.values().cloned().collect();
+                let all: Vec<PathBuf> = w
+                    .lock()
+                    .unwrap()
+                    .by_wd
+                    .values()
+                    .flatten()
+                    .cloned()
+                    .collect();
                 for d in all {
                     if !changed.send(tx, d) {
                         return false;
@@ -542,39 +591,41 @@ mod inotify {
                 // The directory is gone (or unmounted): forget it, so a
                 // directory re-created at the same path is watched again.
                 let mut g = w.lock().unwrap();
-                if let Some(p) = g.by_wd.remove(&ev.wd) {
+                for p in g.by_wd.remove(&ev.wd).unwrap_or_default() {
                     g.by_path.remove(&p);
                     outcome.rescan_dirs.push(p);
                 }
                 continue;
             }
-            let dir = w.lock().unwrap().by_wd.get(&ev.wd).cloned();
-            let Some(d) = dir else {
+            let dirs = w.lock().unwrap().by_wd.get(&ev.wd).cloned();
+            let Some(dirs) = dirs.filter(|dirs| !dirs.is_empty()) else {
                 outcome.global_rescan = true;
                 continue;
             };
-            if ev.mask & libc::IN_ISDIR != 0 {
-                if !name.is_empty() && ignored(name) {
-                    continue;
+            for d in dirs {
+                if ev.mask & libc::IN_ISDIR != 0 {
+                    if !name.is_empty() && ignored(name) {
+                        continue;
+                    }
+                    outcome.rescan_dirs.push(d.clone());
+                    if ev.mask & libc::IN_MOVED_FROM != 0 && !name.is_empty() {
+                        remove_tree(fd, w, &d.join(name));
+                    }
+                    if ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0
+                        && !name.is_empty()
+                        && !add_tree(fd, w, &d.join(name))
+                    {
+                        outcome.watch_failed = true;
+                    }
+                } else if name.is_empty() {
+                    outcome.rescan_dirs.push(d.clone());
+                } else if !ignored(name) {
+                    outcome.files.push(d.join(name));
                 }
-                outcome.rescan_dirs.push(d.clone());
-                if ev.mask & libc::IN_MOVED_FROM != 0 && !name.is_empty() {
-                    remove_tree(fd, w, &d.join(name));
+                // Our own editors' temp files still trigger a scan; cheap.
+                if !changed.send(tx, d) {
+                    return false;
                 }
-                if ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0
-                    && !name.is_empty()
-                    && !add_tree(fd, w, &d.join(name))
-                {
-                    outcome.watch_failed = true;
-                }
-            } else if name.is_empty() {
-                outcome.rescan_dirs.push(d.clone());
-            } else if !ignored(name) {
-                outcome.files.push(d.join(name));
-            }
-            // Our own editors' temp files still trigger a scan; cheap.
-            if !changed.send(tx, d) {
-                return false;
             }
         }
         true
@@ -595,6 +646,46 @@ mod inotify {
                 buf.extend_from_slice(name.as_bytes());
                 buf.push(0);
             }
+        }
+
+        #[test]
+        fn symlinked_alias_root_keeps_real_root_watched() {
+            let base = std::env::temp_dir().join(format!("jr-watch-alias-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let real = base.join("jcode");
+            std::fs::create_dir_all(real.join("crates/a/src")).unwrap();
+            let alias = base.join("scratch/jcode");
+            std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            // SAFETY: init returns a fresh descriptor owned by this test.
+            let owned_fd = unsafe { OwnedFd::from_raw_fd(init().unwrap()) };
+            let fd = owned_fd.as_raw_fd();
+            let w = Mutex::new(Watches::default());
+            assert!(add_tree(fd, &w, &real));
+            assert!(add_tree(fd, &w, &alias));
+            let src = real.join("crates/a/src");
+            let wd = {
+                let g = w.lock().unwrap();
+                assert!(g.by_path.contains_key(&src), "real root lost its watch");
+                assert!(g.by_path.contains_key(&alias.join("crates/a/src")));
+                g.by_path[&src]
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut batch = Vec::new();
+            event(&mut batch, wd, libc::IN_CLOSE_WRITE, "lib.rs");
+            let mut outcome = BatchOutcome::default();
+            assert!(process_batch(fd, &w, &tx, &batch, &mut outcome));
+            assert!(outcome.files.contains(&src.join("lib.rs")));
+            assert!(outcome.files.contains(&alias.join("crates/a/src/lib.rs")));
+            let sent: Vec<_> = rx.try_iter().collect();
+            assert!(sent.contains(&src));
+            // Forgetting the alias keeps the real root's kernel watch.
+            remove_tree(fd, &w, &alias);
+            assert_eq!(w.lock().unwrap().by_path.get(&src), Some(&wd));
+            let mut outcome = BatchOutcome::default();
+            assert!(process_batch(fd, &w, &tx, &batch, &mut outcome));
+            assert_eq!(outcome.files, [src.join("lib.rs")]);
+            std::fs::remove_dir_all(&base).unwrap();
         }
 
         #[test]
@@ -757,7 +848,7 @@ mod kqueue {
                     .iter()
                     .filter_map(|ev| {
                         let wd = ev.ident as i32;
-                        Some((wd, ev.fflags, g.by_wd.get(&wd)?.clone()))
+                        Some((wd, ev.fflags, g.by_wd.get(&wd)?.first()?.clone()))
                     })
                     .collect()
             };
