@@ -72,6 +72,8 @@ jobs:
         run: bash ci/check-darwin-handoff.sh finish "$PWD/target/debug/justrust"
       - name: Resolve each allowlisted Linux import on the target OS
         run: /usr/bin/python3 -I ci/check-darwin-imports.py
+      - name: Customer Mac finishing, snapshot-bound XCTest and native signing policy
+        run: bash ci/check-macos-finisher.sh "$PWD/target/debug/justrust"
       - run: cargo clippy --all-targets --locked
       # Native rsync requires secluded arguments, which Apple's openrsync does
       # not implement. Keep the other tests on the stock macOS implementation.

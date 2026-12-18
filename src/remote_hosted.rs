@@ -2867,7 +2867,26 @@ pub fn ensure_ready_for_ssh() -> Result<Target> {
 }
 
 fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target> {
-    let platform = crate::remote_windows::selected_platform()?;
+    ensure_platform(
+        crate::remote_windows::selected_platform()?,
+        refresh,
+        native_mode,
+        None,
+    )
+}
+
+// A second, separately admitted lease. The first leg's Linux defaults,
+// daemon, cached master and credentials must never select the Mac worker.
+pub(crate) fn finish_target(scope: &str) -> Result<Target> {
+    ensure_platform("macos", true, Some(false), Some(scope))
+}
+
+fn ensure_platform(
+    platform: &str,
+    refresh: bool,
+    native_mode: Option<bool>,
+    finish_scope: Option<&str>,
+) -> Result<Target> {
     let windows = platform == "windows";
     let macos = platform == "macos";
     let mac_proxy = macos.then(macos_proxy).transpose()?;
@@ -2922,7 +2941,11 @@ fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target>
         },
         || {
             let c = creds()?;
-            if macos && !d.ends_with(macos_scope_for(&c)?) {
+            if macos
+                && (!d.ends_with(macos_scope_for(&c)?)
+                    || finish_scope
+                        .is_some_and(|s| c.dashboard_cache_scope().as_deref() != Some(s)))
+            {
                 bail!("macOS hosted credentials changed while waiting to connect, retry");
             }
             if windows && let Some(old) = cached_target() {
@@ -2942,6 +2965,11 @@ fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target>
             let r = connect_with_mode(&c, &pubkey, POLL, timeout, (platform, native_mode), |m| {
                 eprintln!("hosted: {m}")
             })?;
+            if finish_scope.is_some() && r.address != "macos-ssh.jcode.sh" {
+                bail!(
+                    "native finishing requires the authorized private Mac relay, not a managed guest"
+                );
+            }
             write_private(&d.join("known_hosts"), known_hosts(&r).as_bytes())?;
             if let Some(cert) = &r.ssh_certificate {
                 write_private(&d.join("id_ed25519-cert.pub"), cert.as_bytes())?;
@@ -3000,6 +3028,12 @@ fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target>
                     key_path: d.join("id_ed25519"),
                     resume_path: d.join(format!("native-resume-{}", offer.certificate_sha256)),
                 });
+            }
+            if finish_scope.is_some() {
+                // A backpressured archive upload can hold the SSH window
+                // longer than the normal interactive 10s probe budget.
+                t.opts
+                    .splice(2..2, ["-o".into(), "ServerAliveCountMax=24".into()]);
             }
             open_master(&t, &d, Duration::from_secs(45), platform)?;
             if native_only_requested(native_mode) {

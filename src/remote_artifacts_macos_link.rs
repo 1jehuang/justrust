@@ -20,8 +20,18 @@ struct Request {
 }
 
 impl Request {
-    fn target(&self) -> Result<&str> {
-        build_target(&self.args).context("missing link target")
+    fn validate(&self, data: &[u8]) -> Result<()> {
+        let target = build_target(&self.args).context("missing link target")?;
+        if self
+            .args
+            .iter()
+            .any(|a| a == crate::macos_link::LINUX_FIRST)
+        {
+            crate::macos_link::linked(data, target, &self.job)?;
+            Ok(())
+        } else {
+            validate(data, target, &self.job)
+        }
     }
 }
 
@@ -42,7 +52,7 @@ pub(super) fn serve(request: &str, out: impl Write) -> Result<()> {
         "invalid link package"
     );
     let data = crate::macos_link::read(&path)?;
-    validate(&data, req.target()?, &req.job)?;
+    req.validate(&data)?;
     send(&data, out)
 }
 
@@ -65,7 +75,7 @@ fn receive(mut input: impl Read, dir: &Path, req: &Request) -> Result<tempfile::
     let mut data = Vec::new();
     decoder.take(size + 1).read_to_end(&mut data)?;
     ensure!(data.len() as u64 == size, "wrong macOS package length");
-    validate(&data, req.target()?, &req.job)?;
+    req.validate(&data)?;
     ensure!(
         dir.symlink_metadata()?.is_dir(),
         "invalid local link run directory"

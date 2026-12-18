@@ -164,3 +164,198 @@ fn reject_embedded_credentials_and_oversize_snapshots() {
     fs::write(&path, random).unwrap();
     assert!(capture().err().unwrap().to_string().contains("2 MiB"));
 }
+
+const XCODE_PROJECT: &str = "Demo App.xcodeproj";
+const PBX: &str = "Demo App.xcodeproj/project.pbxproj";
+const KEY: &str = "synthetic-xcode-key";
+
+fn git(root: &Path, args: &[&str]) {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root).env_clear();
+    for name in ["PATH", "SystemRoot", "WINDIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    let status = cmd
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+fn xcode_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(XCODE_PROJECT)).unwrap();
+    fs::write(root.join(PBX), "project").unwrap();
+    fs::write(root.join("main.swift"), "staged").unwrap();
+    git(root, &["init", "-q", "--template="]);
+    git(root, &["add", "-f", "."]);
+    dir
+}
+
+#[test]
+fn xcode_omits_user_state_signing_material_and_ignored_files_before_reading() {
+    let dir = xcode_project();
+    let root = dir.path();
+    for path in [
+        "build/DerivedData/generated",
+        "Demo App.xcodeproj/xcuserdata/user/breakpoints",
+        "view.XCUSERSTATE",
+        "signing/Dev.mobileprovision",
+        "signing/Store.provisionprofile",
+        "login.keychain-db",
+        "signing/auth.p8",
+        "signing/key.p12",
+        "credentials.json",
+        ".env.local",
+        "private/config",
+        "src/local.tmp",
+    ] {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, KEY).unwrap();
+    }
+    git(root, &["add", "-f", "."]);
+    fs::write(root.join("untracked"), KEY).unwrap();
+    let policy = root.join(".justrustignore");
+    fs::write(&policy, "/private/\n*.tmp\n").unwrap();
+    let snapshot = || xcode(root, XCODE_PROJECT, Some(KEY)).unwrap();
+    let initial = snapshot();
+    assert_eq!(initial.paths, [PBX, "main.swift"]);
+    assert_eq!(initial.sha256, sha256(&initial.gzip));
+    let clean = xcode_project();
+    assert_eq!(
+        initial.gzip,
+        xcode(clean.path(), XCODE_PROJECT, None).unwrap().gzip
+    );
+    fs::write(root.join("main.swift"), "working").unwrap();
+    let edited = snapshot();
+    assert_ne!(edited.sha256, initial.sha256);
+    let payload: serde_json::Value =
+        serde_json::from_reader(GzDecoder::new(edited.gzip.as_slice())).unwrap();
+    assert_eq!(
+        payload["files"][1]["data"],
+        BASE64_STANDARD.encode("working")
+    );
+    git(root, &["add", "-f", ".justrustignore"]);
+    assert_eq!(snapshot().paths, [".justrustignore", PBX, "main.swift"]);
+}
+
+#[test]
+fn only_xcode_accepts_a_project_without_cargo_and_requires_its_own_manifest() {
+    let dir = xcode_project();
+    let root = dir.path();
+    assert!(xcode(root, XCODE_PROJECT, None).is_ok());
+    let err = capture(root, None).err().unwrap().to_string();
+    assert!(err.contains("Cargo.toml") && err.contains("Cargo.lock"));
+    let listing = tracked(root, "support snapshots").unwrap();
+    assert!(visit(root, &listing, "support", |_| true, |_, _, _| Ok(())).is_err());
+    for name in [
+        "Demo App.xcworkspace",
+        ".xcodeproj",
+        "../Demo App.xcodeproj",
+        "./Demo App.xcodeproj",
+        "sub/Demo App.xcodeproj",
+        "/Demo App.xcodeproj",
+        "sub\\Demo App.xcodeproj",
+        "-flag.xcodeproj",
+        "bad\nname.xcodeproj",
+    ] {
+        let err = xcode(root, name, None).err().unwrap().to_string();
+        assert!(err.contains("single .xcodeproj"), "{err}");
+    }
+    fs::create_dir(root.join("Other.xcodeproj")).unwrap();
+    fs::write(root.join("Other.xcodeproj/project.pbxproj"), "untracked").unwrap();
+    assert!(xcode(root, "Other.xcodeproj", None).is_err());
+    let policy = root.join(".justrustignore");
+    fs::write(&policy, PBX).unwrap();
+    let snapshot = || xcode(root, XCODE_PROJECT, None);
+    assert!(
+        snapshot()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("project.pbxproj")
+    );
+    fs::write(&policy, [0xff]).unwrap();
+    assert!(snapshot().is_err());
+    File::create(&policy)
+        .unwrap()
+        .set_len(MAX_IGNORE as u64 + 1)
+        .unwrap();
+    assert!(snapshot().is_err());
+    fs::remove_file(policy).unwrap();
+    fs::remove_file(root.join(PBX)).unwrap();
+    assert!(snapshot().is_err());
+}
+
+#[test]
+fn xcode_rejects_credentials_and_invalid_or_colliding_paths() {
+    let dir = xcode_project();
+    let root = dir.path();
+    for data in [KEY, "-----BEGIN PRIVATE KEY-----"] {
+        fs::write(root.join("main.swift"), data).unwrap();
+        let err = xcode(root, XCODE_PROJECT, Some(KEY))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("credential") && !err.contains(data));
+    }
+    // Inject invalid index records portably, including on case-insensitive hosts.
+    let pack = |listing: &[u8]| {
+        pack_project(
+            root,
+            None,
+            listing,
+            Project::Xcode {
+                manifest: PBX,
+                rules: "",
+            },
+        )
+    };
+    let valid = format!("100644 a 0\t{PBX}\0");
+    let mut invalid = valid.as_bytes().to_vec();
+    invalid.extend_from_slice(b"100644 f 0\tbad\xff\0");
+    assert!(pack(&invalid).err().unwrap().to_string().contains("UTF-8"));
+    assert!(
+        pack(valid.repeat(2).as_bytes())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("duplicate")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn xcode_never_follows_linked_project_manifest_or_exclusions() {
+    use std::os::unix::fs::symlink;
+    let dir = xcode_project();
+    let root = dir.path();
+    let external = tempfile::tempdir().unwrap();
+    let file = external.path().join("project.pbxproj");
+    fs::write(&file, "external").unwrap();
+    let snapshot = || xcode(root, XCODE_PROJECT, None);
+    for path in [root.join(".justrustignore"), root.join(PBX)] {
+        if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+        symlink(&file, &path).unwrap();
+        assert!(snapshot().is_err());
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&file, &path).unwrap();
+        assert!(snapshot().is_err());
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_dir(root.join(XCODE_PROJECT)).unwrap();
+    symlink(external.path(), root.join(XCODE_PROJECT)).unwrap();
+    assert!(snapshot().is_err());
+}

@@ -25,7 +25,7 @@ fn parent(path: &Path) -> &Path {
 
 // Reject a bad destination before spending quota, including dangling symlinks.
 // This is not the no-clobber guarantee: that is enforced at publication time.
-pub(super) fn check_destination(path: &Path) -> Result<()> {
+pub(crate) fn check_destination(path: &Path) -> Result<()> {
     ensure!(
         path.file_name().is_some() && parent(path).is_dir(),
         "--out must name a new file in an existing directory"
@@ -62,9 +62,13 @@ pub(super) fn install(
     crate::remote_artifacts::check_darwin(&data, TARGET)
         .context("expected an Apple Silicon macOS Mach-O executable")?;
 
+    publish(&data, path)
+}
+
+pub(crate) fn publish(data: &[u8], path: &Path) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent(path))
         .map_err(|_| anyhow!("cannot stage artifact in --out directory"))?;
-    file.write_all(&data)?;
+    file.write_all(data)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

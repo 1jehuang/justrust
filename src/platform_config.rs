@@ -36,6 +36,7 @@ struct Config {
 fn env_name(key: &str) -> Result<Option<&'static str>> {
     Ok(match key {
         "host-platform" => Some("JUSTRUST_HOST_PLATFORM"),
+        "macos-finish" => Some("JUSTRUST_MACOS_FINISH"),
         "microsoft-sdk-license" => Some("JUSTRUST_ACCEPT_MICROSOFT_SDK_LICENSE"),
         "install-llvm-tools" => Some("JUSTRUST_INSTALL_LLVM_TOOLS"),
         "darwin-sdk" => Some("JUSTRUST_DARWIN_SDK"),
@@ -47,6 +48,9 @@ fn env_name(key: &str) -> Result<Option<&'static str>> {
 fn validate(key: &str, value: &str) -> Result<()> {
     env_name(key)?;
     match key {
+        "macos-finish" => {
+            crate::darwin_native::Destination::parse(value)?;
+        }
         "host-platform" => ensure!(
             matches!(value, "linux" | "windows" | "macos"),
             "host-platform must be linux, windows or macos"

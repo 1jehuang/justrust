@@ -2,6 +2,7 @@
 //! Git selects paths only. Never invoke Cargo, filters or project hooks here.
 
 use super::sha256;
+use crate::remote_sync::JustrustIgnore;
 use anyhow::{Context, Result, bail, ensure};
 use base64::prelude::*;
 use flate2::{Compression, write::GzEncoder};
@@ -17,10 +18,11 @@ mod tests;
 
 const MAX_FILES: usize = 4096;
 const MAX_LISTING: usize = 8 << 20;
+const MAX_IGNORE: usize = 1 << 20;
 const MAX_JSON: usize = 16 << 20;
 const MAX_GZIP: usize = 2 << 20;
 
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     pub paths: Vec<String>,
     pub expanded: usize,
     pub gzip: Vec<u8>,
@@ -302,6 +304,27 @@ pub(crate) fn visit<'a>(
 ) -> Result<()> {
     let mut manifest = false;
     let mut lock = false;
+    visit_files(root, listing, label, include, |path, mode, file| {
+        add(path, mode, file)?;
+        manifest |= path == "Cargo.toml";
+        lock |= path == "Cargo.lock";
+        Ok(())
+    })?;
+    ensure!(
+        manifest && lock,
+        "run from a project with tracked, regular Cargo.toml and Cargo.lock files"
+    );
+    Ok(())
+}
+
+// Only the explicit project gates below may consume the raw no-follow walk.
+fn visit_files<'a>(
+    root: &Path,
+    listing: &'a [u8],
+    label: &str,
+    include: impl Fn(&str) -> bool,
+    mut add: impl FnMut(&'a str, u32, File) -> Result<()>,
+) -> Result<()> {
     for record in listing.split(|&b| b == 0).filter(|r| !r.is_empty()) {
         let line =
             std::str::from_utf8(record).with_context(|| format!("{label} requires UTF-8 paths"))?;
@@ -318,13 +341,7 @@ pub(crate) fn visit<'a>(
             continue;
         };
         add(path, mode, file)?;
-        manifest |= path == "Cargo.toml";
-        lock |= path == "Cargo.lock";
     }
-    ensure!(
-        manifest && lock,
-        "run from a project with tracked, regular Cargo.toml and Cargo.lock files"
-    );
     Ok(())
 }
 
@@ -354,33 +371,129 @@ pub(super) fn capture(root: &Path, key: Option<&str>) -> Result<Snapshot> {
 }
 
 fn pack(root: &Path, key: Option<&str>, listing: &[u8]) -> Result<Snapshot> {
+    pack_project(root, key, listing, Project::Cargo)
+}
+
+enum Project<'a> {
+    Cargo,
+    Xcode { manifest: &'a str, rules: &'a str },
+}
+
+/// Capture only tracked working files under the current directory. Never use
+/// the project argument as a filesystem path, Git pathspec or lookup root.
+pub(crate) fn xcode(root: &Path, project: &str, key: Option<&str>) -> Result<Snapshot> {
+    ensure!(
+        project.len() <= 255
+            && project.strip_suffix(".xcodeproj").is_some_and(|stem| {
+                !stem.is_empty()
+                    && !stem.starts_with(['-', '.', ' '])
+                    && !stem.ends_with(' ')
+                    && stem
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+            }),
+        "select a single .xcodeproj in the current directory"
+    );
+    let listing = tracked(root, "Xcode snapshots")?;
+    // Apply even untracked rules. A linked, invalid or oversized policy must
+    // fail closed rather than silently disclosing excluded files.
+    let mut rules = String::new();
+    if let Some(file) = ignore_file(root)? {
+        file.take(MAX_IGNORE as u64 + 1)
+            .read_to_string(&mut rules)
+            .context("read .justrustignore as UTF-8")?;
+        ensure!(rules.len() <= MAX_IGNORE, ".justrustignore exceeds 1 MiB");
+    }
+    pack_project(
+        root,
+        key,
+        &listing,
+        Project::Xcode {
+            manifest: &format!("{project}/project.pbxproj"),
+            rules: &rules,
+        },
+    )
+}
+
+fn xcode_source(path: &str) -> bool {
+    path.to_ascii_lowercase().split('/').all(|part| {
+        !matches!(
+            part,
+            "deriveddata"
+                | "xcuserdata"
+                | "provisioning profiles"
+                | ".appstoreconnect"
+                | ".credentials"
+                | "credentials"
+                | "credentials.json"
+                | "credentials.plist"
+                | "credentials.toml"
+        ) && ![
+            ".xcuserstate",
+            ".mobileprovision",
+            ".provisionprofile",
+            ".mobileconfig",
+            ".keychain",
+            ".keychain-db",
+            ".cer",
+            ".crt",
+            ".der",
+        ]
+        .iter()
+        .any(|suffix| part.ends_with(suffix))
+    })
+}
+
+fn pack_project<'a>(
+    root: &Path,
+    key: Option<&str>,
+    listing: &'a [u8],
+    project: Project<'_>,
+) -> Result<Snapshot> {
     let mut files = Vec::new();
     let mut remaining = MAX_JSON;
-    visit(
-        root,
-        listing,
-        "Mac snapshot",
-        |_| true,
-        |path, mode, file| {
-            ensure!(files.len() < MAX_FILES, "Mac snapshot exceeds 4096 files");
-            let bytes = read_checked(
-                file,
-                path,
-                key,
-                remaining / 4 * 3,
-                "Mac snapshot exceeds 16 MiB JSON",
-                "Mac snapshot",
+    let add = |path: &'a str, mode: u32, file: File| {
+        ensure!(files.len() < MAX_FILES, "Mac snapshot exceeds 4096 files");
+        let bytes = read_checked(
+            file,
+            path,
+            key,
+            remaining / 4 * 3,
+            "Mac snapshot exceeds 16 MiB JSON",
+            "Mac snapshot",
+        )?;
+        if let Project::Xcode { rules, .. } = project {
+            ensure!(
+                path != ".justrustignore" || bytes == rules.as_bytes(),
+                ".justrustignore changed during capture, retry"
+            );
+        }
+        let data = BASE64_STANDARD.encode(bytes);
+        remaining -= data.len();
+        files.push(Entry {
+            path,
+            executable: mode & 0o111 != 0,
+            data,
+        });
+        Ok(())
+    };
+    match project {
+        Project::Cargo => visit(root, listing, "Mac snapshot", |_| true, add)?,
+        Project::Xcode { manifest, rules } => {
+            let ignore = JustrustIgnore::parse(rules);
+            visit_files(
+                root,
+                listing,
+                "Xcode snapshot",
+                |path| xcode_source(path) && !ignore.matches(Path::new(path)),
+                add,
             )?;
-            let data = BASE64_STANDARD.encode(bytes);
-            remaining -= data.len();
-            files.push(Entry {
-                path,
-                executable: mode & 0o111 != 0,
-                data,
-            });
-            Ok(())
-        },
-    )?;
+            ensure!(
+                files.iter().any(|entry| entry.path == manifest),
+                "the selected .xcodeproj requires a tracked, regular, non-excluded project.pbxproj"
+            );
+        }
+    }
     check_names(&files)?;
     let paths = files.iter().map(|f| f.path.to_owned()).collect();
     let json = serde_json::to_vec(&Source { schema: 1, files })?;

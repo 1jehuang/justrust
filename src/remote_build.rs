@@ -1866,6 +1866,51 @@ impl HostedRun {
     }
 }
 
+/// A native finishing job never goes through speculative Linux leases. Bind
+/// admission, the certificate-only relay and terminal events to the same account.
+pub(crate) fn mac_finish(
+    scope: &PrepareScope,
+    label: &str,
+    perform: impl FnOnce(Target) -> Result<i32>,
+) -> Result<i32> {
+    use crate::remote_hosted as hosted;
+    let started = Instant::now();
+    let id = crate::record::new_run_id();
+    let c = hosted::creds()?;
+    scope.verify()?;
+    anyhow::ensure!(
+        !crate::support::active() && *scope == PrepareScope::for_host(&c, "linux")?,
+        "macOS finishing requires the original hosted account and cannot use a support grant"
+    );
+    // Do not re-exec the entire command after compiling on Linux, including
+    // on a maintenance/update response. A Mac operation is never replayed.
+    match hosted::admit_run_labeled(&c, &id, Some(label), None, "macos")
+        .map_err(|e| anyhow::anyhow!("Mac admission refused: {e}"))?
+    {
+        hosted::RunAdmission::Charged {
+            maintenance_checked,
+            ..
+        } => {
+            let mut run = HostedRun::new(Some((c, "macos")), &id, started);
+            scope.verify()?;
+            anyhow::ensure!(
+                maintenance_checked || hosted::current_update()?.is_none(),
+                "hosted maintenance, Mac operation not started"
+            );
+            let target = hosted::finish_target(scope.digest())?;
+            scope.verify()?;
+            eprintln!("justrust: admitted native Mac run {id}");
+            run.running();
+            let code = perform(target)?;
+            run.finish("done", Some(code), None);
+            scope.verify()?;
+            Ok(code)
+        }
+        hosted::RunAdmission::Updating(_) => bail!("hosted maintenance, Mac operation not started"),
+        hosted::RunAdmission::UpdateRequired { message, .. } => bail!("{message}"),
+    }
+}
+
 impl Drop for HostedRun {
     fn drop(&mut self) {
         self.finish("abandoned", None, None);
@@ -1889,6 +1934,29 @@ pub(crate) fn run_remote_with_output(
     start: bool,
     output: Option<&crate::remote_artifacts::DarwinOutput>,
 ) -> Result<std::result::Result<Outcome, Infra>> {
+    run_scoped(sub, args, start, output, None)
+}
+
+pub(crate) fn mac_tests(args: &[String], scope: &PrepareScope) -> Result<Vec<Vec<u8>>> {
+    let mut tests = Vec::new();
+    scope.verify()?;
+    let outcome = run_scoped("test", args, true, None, Some((scope, &mut tests)))?
+        .map_err(|e| anyhow::anyhow!("hosted test compilation failed: {}", e.0))?;
+    scope.verify()?;
+    anyhow::ensure!(
+        outcome.code == 0 && !outcome.cancelled && !tests.is_empty(),
+        "hosted test compilation failed or selected no harnesses, refusing Mac execution"
+    );
+    Ok(tests)
+}
+
+fn run_scoped(
+    sub: &str,
+    args: &[String],
+    start: bool,
+    output: Option<&crate::remote_artifacts::DarwinOutput>,
+    mut native_tests: Option<(&PrepareScope, &mut Vec<Vec<u8>>)>,
+) -> Result<std::result::Result<Outcome, Infra>> {
     let prepare = (sub == crate::macos_link::ARG)
         .then(PrepareScope::current)
         .transpose()?;
@@ -1906,7 +1974,10 @@ pub(crate) fn run_remote_with_output(
         let attempt_started = crate::paths::now() as u64;
         let result = run_remote_inner(
             macos_scope.as_deref(),
-            prepare.as_ref(),
+            prepare
+                .as_ref()
+                .or_else(|| native_tests.as_ref().map(|(scope, _)| *scope)),
+            native_tests.as_mut().map(|(_, tests)| &mut **tests),
             output,
             sub,
             args,
@@ -2232,6 +2303,7 @@ fn settle_pending_overlap_admit(
 fn run_remote_inner(
     macos_scope: Option<&str>,
     prepare: Option<&PrepareScope>,
+    native_tests: Option<&mut Vec<Vec<u8>>>,
     output: Option<&crate::remote_artifacts::DarwinOutput>,
     sub: &str,
     args: &[String],
@@ -2738,7 +2810,24 @@ fn run_remote_inner(
                 if compile_only {
                     compile_stdout.finish(&mut so, &mut se, json_output)?;
                     // Exact --no-run predictions are also final answers.
-                    if code == 0 && crate::buildd::return_test_artifacts() {
+                    if code == 0
+                        && let Some(tests) = native_tests
+                    {
+                        let scope = prepare.context("missing test admission")?;
+                        scope.verify()?;
+                        compile_stdout.require_success()?;
+                        let cwd = artifact_cwd();
+                        let producer = test_artifact_run(run_id, &summary, &cwd, &full)?;
+                        let line = crate::remote_artifacts::fetch_mac_tests(
+                            &full, started_at, &producer, &cwd, tests,
+                        )?;
+                        scope.verify()?;
+                        writeln!(
+                            se,
+                            "justrust remote: {line}, {} private Mac harnesses",
+                            tests.len()
+                        )?;
+                    } else if code == 0 && crate::buildd::return_test_artifacts() {
                         crate::remote_macos::verify_scope(macos_scope)?;
                         compile_stdout.require_success()?;
                         diagnostic.stage = "remote_artifacts";
@@ -2782,6 +2871,7 @@ fn run_remote_inner(
                 // A build is only done once its outputs are here. Counted in
                 // the client wall the router compares against local.
                 if code == 0
+                    && sub == crate::macos_link::ARG
                     && let Some(scope) = prepare
                 {
                     diagnostic.stage = "remote_artifacts";

@@ -20,6 +20,7 @@ mod cross_tools;
 mod darwin_cc;
 #[cfg(target_os = "linux")]
 mod darwin_cross;
+mod darwin_native;
 mod darwin_tools;
 mod dashboard;
 mod depcache;
@@ -1140,7 +1141,11 @@ pub fn main() -> anyhow::Result<()> {
     if matches!(
         cli.command,
         Command::MacosLink {
-            cmd: macos_link::Command::Inspect { .. } | macos_link::Command::Finish { .. }
+            cmd: macos_link::Command::Inspect { .. }
+                | macos_link::Command::Finish { .. }
+                | macos_link::Command::Xcode(_)
+                | macos_link::Command::Probe(_)
+                | macos_link::Command::Native(_)
         }
     ) {
         return dispatch(cli.command);

@@ -318,6 +318,17 @@ fn only_the_requested_successful_compile_can_supply_inputs() {
     };
     use super::verify_run as check;
     check(&s, JOB, "/work", &args).unwrap();
+    let mut hybrid = args.to_vec();
+    hybrid.push(super::LINUX_FIRST.into());
+    assert!(check(&s, JOB, "/work", &hybrid).is_err());
+    let first = super::request(hybrid.iter().map(Into::into)).unwrap();
+    let normal = std::mem::replace(
+        &mut s.args,
+        super::compile_args(&first, JOB, "/agent/snapshot/justrust").unwrap(),
+    );
+    check(&s, JOB, "/work", &hybrid).unwrap();
+    assert!(check(&s, JOB, "/work", &args).is_err());
+    s.args = normal;
     assert!(check(&s, "other", "/work", &args).is_err());
     assert!(check(&s, JOB, "/elsewhere", &args).is_err());
     for name in [

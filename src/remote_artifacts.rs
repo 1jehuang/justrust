@@ -1570,7 +1570,7 @@ pub(crate) fn fetch(
     remote_cwd: &str,
     output: Option<&DarwinOutput>,
 ) -> Result<String> {
-    retry_full(|full| fetch_inner(args, start, None, remote_cwd, full, output))
+    retry_full(|full| fetch_inner(args, start, None, remote_cwd, full, output, None))
         .map(|(line, _)| line)
 }
 
@@ -1604,7 +1604,57 @@ pub(crate) fn fetch_tests(
     run_id: &str,
     remote_cwd: &str,
 ) -> Result<(String, Vec<serde_json::Value>)> {
-    retry_full(|full| fetch_inner(args, start, Some(run_id), remote_cwd, full, None))
+    retry_full(|full| fetch_inner(args, start, Some(run_id), remote_cwd, full, None, None))
+}
+
+/// Never execute from the project's mutable target directory. Use an empty
+/// private staging directory, no cached bases and no scan for old harnesses.
+pub(crate) fn fetch_mac_tests(
+    args: &[String],
+    start: f64,
+    run_id: &str,
+    cwd: &str,
+    tests: &mut Vec<Vec<u8>>,
+) -> Result<String> {
+    let staging = tempfile::tempdir()?;
+    let (line, artifacts) = fetch_inner(
+        args,
+        start,
+        Some(run_id),
+        cwd,
+        true,
+        None,
+        Some(staging.path()),
+    )?;
+    let target = build_target(args)
+        .filter(|t| crate::darwin_tools::supported(t))
+        .context("expected macOS test target")?;
+    let mut selected = std::collections::HashSet::new();
+    let mut total = 0;
+    anyhow::ensure!(
+        (1..=256).contains(&artifacts.len()),
+        "expected 1 to 256 selected Mac harnesses"
+    );
+    for artifact in &artifacts {
+        let path = Path::new(
+            artifact["executable"]
+                .as_str()
+                .context("missing test path")?,
+        );
+        anyhow::ensure!(
+            selected.insert(path) && path.starts_with(staging.path()),
+            "duplicate or invalid test selection"
+        );
+        let data = crate::macos_link::read(path)?;
+        total += data.len() as u64;
+        anyhow::ensure!(
+            total <= crate::macos_link::MAX_BYTES,
+            "Mac harnesses exceed 512 MiB"
+        );
+        check_darwin(&data, target)?;
+        tests.push(data);
+    }
+    Ok(line)
 }
 
 /// Selected tests may have no File frame only when we advertised this copy.
@@ -1721,10 +1771,13 @@ fn fetch_inner(
     remote_cwd: &str,
     force_full: bool,
     output: Option<&DarwinOutput>,
+    staging: Option<&Path>,
 ) -> Result<(String, Vec<serde_json::Value>)> {
     let t0 = Instant::now();
     let cwd = std::env::current_dir()?;
-    let dir = if let Some(output) = output {
+    let dir = if let Some(dir) = staging {
+        dir.to_owned()
+    } else if let Some(output) = output {
         output.profile_dir()?
     } else if test_run.is_some() {
         let os: Vec<OsString> = args.iter().map(OsString::from).collect();
@@ -1788,6 +1841,7 @@ fn fetch_inner(
     let mut remote_dir = None;
     let mut selected = None;
     let mut streamed: std::collections::HashSet<String> = Default::default();
+    let mut staged_bytes = 0_u64;
     let requested = Instant::now();
     let (res, st, err) = artifact_command_response(&mut child, |r| -> Result<()> {
         let mut line = String::new();
@@ -1870,6 +1924,16 @@ fn fetch_inner(
                     pack_us,
                     base,
                 } => {
+                    staged_bytes = staged_bytes.saturating_add(size);
+                    if staging.is_some()
+                        && (patch
+                            || base.is_some()
+                            || staged_bytes > crate::macos_link::MAX_BYTES
+                            || streamed.contains(&name)
+                            || streamed.len() >= 256)
+                    {
+                        bail!("unexpected Mac harness frame");
+                    }
                     if let Some(output) = output {
                         DarwinOutput::check_file(&output.profile_dir()?, &name)?;
                         if patch && !req.have.iter().any(|h| h.name == name && h.id.is_some()) {
@@ -1981,7 +2045,9 @@ fn fetch_inner(
         }
     })?;
     let err = String::from_utf8_lossy(&err);
-    if let Ok(p) = records_path() {
+    if staging.is_none()
+        && let Ok(p) = records_path()
+    {
         let _ = std::fs::write(p, serde_json::to_vec(&records)?);
     }
     res.map_err(|e| {

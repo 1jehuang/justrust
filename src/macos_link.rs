@@ -2,7 +2,9 @@
 //! link in place of an executable. Only the selected binary's last rustc
 //! invocation differs from a normal cross compile. No user path is sent to ld.
 mod bundle;
+mod image;
 pub(crate) use bundle::read;
+pub(crate) use image::linked;
 #[cfg(target_os = "linux")]
 mod capture;
 #[cfg(test)]
@@ -37,6 +39,16 @@ pub(crate) fn capturing(args: &[std::ffi::OsString]) -> bool {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Compile once on hosted Linux. Use the selected Mac only for missing SDK imports or requested native actions.
+    Build(crate::darwin_native::Build),
+    /// Compile tests on hosted Linux and execute just the selected harnesses on the Mac.
+    Test(crate::darwin_native::Test),
+    /// Sign, verify, assess or execute a trusted existing macOS binary by SHA-256.
+    Native(crate::darwin_native::Native),
+    /// Run native Apple Silicon Metal, Secure Enclave or Seatbelt checks.
+    Probe(crate::darwin_native::Probe),
+    /// Preview or build a trusted, digest-approved Xcode project, optionally running XCTest.
+    Xcode(crate::darwin_native::Xcode),
     /// Compile one binary on hosted Linux, returning a non-executable link package.
     Prepare(Prepare),
     /// Check the package and show the requested SDK imports without linking.
@@ -53,9 +65,11 @@ pub(crate) enum Command {
 #[derive(Args)]
 pub(crate) struct Prepare {
     #[arg(long, default_value = "aarch64-apple-darwin")]
-    target: String,
+    pub(crate) target: String,
     #[arg(long)]
     bin: String,
+    #[arg(skip)]
+    linux_first: bool,
     #[arg(short, long)]
     package: Option<String>,
     #[arg(short = 'F', long)]
@@ -67,6 +81,12 @@ pub(crate) struct Prepare {
 }
 
 impl Prepare {
+    pub(crate) fn hybrid_args(&self) -> Result<Vec<String>> {
+        let mut args = self.args()?;
+        args.push(LINUX_FIRST.into());
+        Ok(args)
+    }
+
     fn args(&self) -> Result<Vec<String>> {
         bundle::arch(&self.target)?;
         ensure!(
@@ -118,6 +138,10 @@ pub(crate) fn validate(data: &[u8], target: &str, job: &str) -> Result<()> {
 pub(crate) struct PrepareScope(String);
 
 impl PrepareScope {
+    pub(crate) fn digest(&self) -> &str {
+        &self.0
+    }
+
     pub(crate) fn current() -> Result<Self> {
         ensure!(
             crate::remote_backend::load() == Some(crate::remote_backend::Backend::Hosted)
@@ -148,6 +172,11 @@ impl PrepareScope {
 
 pub(crate) fn run(command: Command) -> Result<()> {
     match command {
+        Command::Build(p) => return crate::darwin_native::build(p),
+        Command::Test(p) => return crate::darwin_native::test(p),
+        Command::Native(p) => return crate::darwin_native::native(p),
+        Command::Probe(p) => return crate::darwin_native::probe(p),
+        Command::Xcode(p) => return crate::darwin_native::xcode(p),
         Command::Prepare(p) => {
             let outcome = crate::remote_build::run_remote(ARG, &p.args()?, true)?
                 .map_err(|e| anyhow::anyhow!("hosted macOS link preparation failed: {}", e.0))?;
@@ -181,14 +210,20 @@ pub(crate) fn run(command: Command) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const LINUX_FIRST: &str = "--linux-first";
+
 fn request(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Prepare> {
     use clap::Parser;
     #[derive(Parser)]
     struct Request {
         #[command(flatten)]
         prepare: Prepare,
+        #[arg(long)]
+        linux_first: bool,
     }
-    Ok(Request::try_parse_from(args)?.prepare)
+    let mut r = Request::try_parse_from(args)?;
+    r.prepare.linux_first = r.linux_first;
+    Ok(r.prepare)
 }
 
 pub(crate) fn verify_run(
@@ -237,7 +272,11 @@ fn compile_args(p: &Prepare, id: &str, linker: &str) -> Result<Vec<String>> {
         "--".into(),
         format!("-Clinker={linker}"),
         "-Clinker-flavor=ld64.lld".into(),
-        format!("-Clink-arg=--jr-job={id}"),
+        if p.linux_first {
+            format!("-Clink-arg=--jr-linux-first={id}")
+        } else {
+            format!("-Clink-arg=--jr-job={id}")
+        },
     ]);
     Ok(args)
 }

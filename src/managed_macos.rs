@@ -3,6 +3,7 @@
 
 mod api;
 mod artifact;
+pub(crate) use artifact::{check_destination, publish};
 pub(crate) mod snapshot;
 #[cfg(test)]
 mod tests;
