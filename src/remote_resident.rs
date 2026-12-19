@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 struct Inputs<'a> {
     env: &'a [(String, String)],
@@ -318,17 +318,19 @@ fn warm_unit(
 // walk the source tree: use the bounded set of recent mirror edits, resolving
 // package names only for writes newer than this unit's last successful build.
 fn upstream_rerun(build: &Path, stamp_path: &Path, inputs: &Inputs<'_>) -> bool {
-    if inputs.env.is_empty() && inputs.edits.is_empty() {
+    let edits = inputs.edits;
+    if inputs.env.is_empty() && edits.rust_dirs.is_empty() && edits.files.is_empty() {
         return false;
     }
     let Some(leaf) = fingerprint(stamp_path) else {
         return false;
     };
+    let mut changed = Vec::new();
     if let Some(root) = inputs.workspace
-        && !inputs.edits.is_empty()
+        && !(edits.rust_dirs.is_empty() && edits.files.is_empty())
         && let Ok(built) = stamp_path.metadata().and_then(|m| m.modified())
     {
-        for (when, dir) in inputs.edits.iter().rev() {
+        for (when, dir) in edits.rust_dirs.iter().rev() {
             if *when > built
                 && dir.starts_with(root)
                 && let Some(name) = current_package(dir)
@@ -340,8 +342,13 @@ fn upstream_rerun(build: &Path, stamp_path: &Path, inputs: &Inputs<'_>) -> bool 
                 }
             }
         }
+        for (when, file) in &edits.files {
+            if *when > built && file.starts_with(root) {
+                changed.push(file.as_path());
+            }
+        }
     }
-    if inputs.env.is_empty() {
+    if inputs.env.is_empty() && changed.is_empty() {
         return false;
     }
     // Build scripts can also trigger the cascade (e.g. a new revision in a
@@ -366,7 +373,7 @@ fn upstream_rerun(build: &Path, stamp_path: &Path, inputs: &Inputs<'_>) -> bool 
             let Some(run_hash) = stamp(&run) else {
                 continue;
             };
-            if !script_env_changed(&run, inputs.env) {
+            if !script_changed(&run, &dirs, id, inputs, &changed) {
                 continue;
             }
             // There can be scripts for different feature sets or profiles in
@@ -387,29 +394,96 @@ fn upstream_rerun(build: &Path, stamp_path: &Path, inputs: &Inputs<'_>) -> bool 
     false
 }
 
-fn script_env_changed(run: &Path, env: &[(String, String)]) -> bool {
+fn script_changed(
+    run: &Path,
+    dirs: &[PathBuf],
+    id: u64,
+    inputs: &Inputs<'_>,
+    changed: &[&Path],
+) -> bool {
     #[derive(serde::Deserialize)]
     struct Script {
         local: Vec<Input>,
+        #[serde(default)]
+        deps: Vec<(u64, String, bool, u64)>,
     }
     #[derive(serde::Deserialize)]
     struct Input {
         #[serde(rename = "RerunIfEnvChanged")]
         tracked: Option<Tracked>,
+        #[serde(rename = "RerunIfChanged")]
+        files: Option<Files>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Files {
+        paths: Vec<PathBuf>,
     }
     #[derive(serde::Deserialize)]
     struct Tracked {
         var: String,
         val: Option<String>,
     }
-    read(&run.with_extension("json"), 64 << 10)
+    let Some(script) = read(&run.with_extension("json"), 64 << 10)
         .and_then(|bytes| serde_json::from_slice::<Script>(&bytes).ok())
-        .is_some_and(|s| {
-            s.local.into_iter().filter_map(|i| i.tracked).any(|input| {
-                env.iter()
-                    .any(|(k, v)| k == &input.var && Some(v) != input.val.as_ref())
-            })
+    else {
+        return false;
+    };
+    if script
+        .local
+        .iter()
+        .filter_map(|i| i.tracked.as_ref())
+        .any(|input| {
+            inputs
+                .env
+                .iter()
+                .any(|(k, v)| k == &input.var && Some(v) != input.val.as_ref())
         })
+    {
+        return true;
+    }
+    let Some(root) = inputs.workspace.filter(|_| !changed.is_empty()) else {
+        return false;
+    };
+    // Relative watches are package-relative, not workspace-relative. Resolve
+    // them only from the matching build-script compilation. Never open paths
+    // supplied by dep-info or by a script, or walk a watched directory.
+    let base = std::cell::OnceCell::new();
+    script
+        .local
+        .into_iter()
+        .filter_map(|i| i.files)
+        .flat_map(|f| f.paths)
+        .take(128)
+        .any(|path| {
+            let watched = if path.is_absolute() {
+                path
+            } else if let Some(dir) = base.get_or_init(|| {
+                let (_, _, _, hash) = script
+                    .deps
+                    .iter()
+                    .find(|d| d.0 == id && d.1 == "build_script_build")?;
+                script_dir(root, dirs, *hash)
+            }) {
+                dir.join(path)
+            } else {
+                return false;
+            };
+            let watched = crate::remote_sync::lexical_normalize(&watched);
+            watched.starts_with(root) && changed.iter().any(|p| p.starts_with(&watched))
+        })
+}
+
+fn script_dir(root: &Path, dirs: &[PathBuf], hash: u64) -> Option<PathBuf> {
+    let fp = dirs
+        .iter()
+        .find(|d| stamp(&d.join("build-script-build-script-build")) == Some(hash))?;
+    let bytes = read(&fp.parent()?.join("out/build_script_build.d"), 64 << 10)?;
+    let line = std::str::from_utf8(&bytes).ok()?.lines().next()?;
+    let (files, _) = crate::depcache::parse_dep_info(line);
+    let script = crate::remote_sync::lexical_normalize(&root.join(files.first()?));
+    // Nonstandard script locations don't tell us the manifest directory.
+    (script.starts_with(root) && script.ends_with("build.rs"))
+        .then(|| script.parent().unwrap().to_owned())
 }
 
 // Cargo's DepFingerprint serializes (package id, extern name, public, hash).
@@ -640,7 +714,10 @@ mod tests {
         make_slot(0);
         let stamp = make_unit();
         let built = stamp.metadata().unwrap().modified().unwrap();
-        let mut edits = SourceEdits::from([(built + std::time::Duration::from_secs(60), upstream)]);
+        let mut edits = SourceEdits {
+            rust_dirs: [(built + std::time::Duration::from_secs(60), upstream)].into(),
+            ..Default::default()
+        };
         let eligible = |edits: &SourceEdits| super::eligible(root, &request, &[], edits);
         assert!(!eligible(&edits));
         // Once a private target has incorporated the edit, leave it alone
@@ -648,10 +725,10 @@ mod tests {
         let private = slots.join("0/debug/build/leaf/1111111111111111/fingerprint/test-lib-leaf");
         fs::File::open(&private)
             .unwrap()
-            .set_modified(edits[0].0)
+            .set_modified(edits.rust_dirs[0].0)
             .unwrap();
         assert!(eligible(&edits));
-        edits[0].0 += std::time::Duration::from_secs(60);
+        edits.rust_dirs[0].0 += std::time::Duration::from_secs(60);
         assert!(!eligible(&edits));
         fs::remove_dir_all(root.join("target/debug/build/leaf")).unwrap();
         for n in 1..=3 {
@@ -736,7 +813,7 @@ mod tests {
         );
         let built = leaf.metadata().unwrap().modified().unwrap();
         let request = args("test -p leaf --lib");
-        let mut edits = SourceEdits::new();
+        let mut edits = SourceEdits::default();
         let modified = |dir: &Path, pkg: &str| {
             let parent = dir.join(pkg);
             fs::create_dir_all(parent.join("src")).unwrap();
@@ -753,25 +830,96 @@ mod tests {
             modified(other.path(), "upstream-lib"),
         ] {
             note_edit(&mut edits, &path);
-            edits.back_mut().unwrap().0 = built + std::time::Duration::from_secs(1);
+            edits.rust_dirs.back_mut().unwrap().0 = built + std::time::Duration::from_secs(1);
         }
         assert!(super::eligible(root, &request, &[], &edits));
         let changed = modified(root, "upstream-lib");
         note_edit(&mut edits, &changed.with_extension("md"));
-        assert_eq!(edits.len(), 3);
+        assert_eq!(edits.rust_dirs.len(), 3);
         note_edit(&mut edits, &changed);
         note_edit(&mut edits, &changed.with_file_name("lib.rs"));
-        assert_eq!(edits.len(), 4);
-        edits.back_mut().unwrap().0 = built + std::time::Duration::from_secs(1);
+        assert_eq!(edits.rust_dirs.len(), 4);
+        edits.rust_dirs.back_mut().unwrap().0 = built + std::time::Duration::from_secs(1);
         assert!(!super::eligible(root, &request, &[], &edits));
         let force = [("JUSTRUST_CARGO_RESIDENT".into(), "on".into())];
         assert!(super::eligible(root, &request, &force, &edits));
-        edits.back_mut().unwrap().0 = built;
+        edits.rust_dirs.back_mut().unwrap().0 = built;
         assert!(super::eligible(root, &request, &[], &edits));
         for i in 0..32 {
             note_edit(&mut edits, &root.join(format!("{i}/a.rs")));
         }
-        assert_eq!(edits.len(), 16);
+        assert_eq!(edits.rust_dirs.len(), 16);
+        assert_eq!(edits.files.len(), 16);
+    }
+
+    #[test]
+    fn newer_watched_files_invalidate_only_the_selected_script() {
+        use super::super::{SourceEdits, note_edit};
+        use std::time::Duration;
+
+        let tmp = workspace();
+        let root = tmp.path();
+        let request = args("test --lib -p leaf");
+        let leaf = unit(
+            root,
+            "leaf",
+            "1111111111111111",
+            true,
+            "0100000000000000",
+            r#"[77,"build_info",false,2]"#,
+        );
+        let built = leaf.metadata().unwrap().modified().unwrap();
+        unit(
+            root,
+            "build-info",
+            "2222222222222222",
+            false,
+            "0200000000000000",
+            r#"[77,"build_script_build",false,3]"#,
+        );
+        let pkg = root.join("target/debug/build/build-info");
+        let run = pkg.join("3333333333333333/fingerprint/run-build-script-build-script-build");
+        let compile = pkg.join("4444444444444444");
+        let fp = compile.join("fingerprint/build-script-build-script-build");
+        let depinfo = compile.join("out/build_script_build.d");
+        for p in [&run, &fp, &depinfo] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        fs::write(&run, "0300000000000000").unwrap();
+        fs::write(&fp, "0400000000000000").unwrap();
+        let watches = serde_json::json!({
+            "local": [{"RerunIfChanged": {"paths": ["../../src", "../../docs", "input.txt", root.join("VERSION")]}}],
+            "deps": [[77, "build_script_build", false, 4]]
+        });
+        fs::write(run.with_extension("json"), watches.to_string()).unwrap();
+        fs::write(
+            &depinfo,
+            r"out.d: crates/version\ info/build.rs crates/version\ info/extra.rs",
+        )
+        .unwrap();
+        let warm = |name: &str, age| {
+            let mut edits = SourceEdits::default();
+            note_edit(&mut edits, &root.join(name));
+            edits.files.back_mut().unwrap().0 = built + Duration::from_secs(age);
+            super::eligible(root, &request, &[], &edits)
+        };
+        // No actual input is needed: a delete is an edit, too.
+        assert!(!warm("src/views/view.rs", 1));
+        assert!(!warm("docs/index.md", 1));
+        assert!(!warm("crates/version info/input.txt", 1));
+        assert!(warm("input.txt", 1));
+        assert!(warm("src-other/view.rs", 1));
+        assert!(warm("docs/index.md", 0));
+        fs::write(&fp, "0500000000000000").unwrap();
+        assert!(warm("docs/index.md", 1)); // not the selected compilation
+        assert!(!warm("VERSION", 1)); // absolute watch needs no dep-info
+        fs::write(&fp, "0400000000000000").unwrap();
+        for invalid in ["out.d: unrelated.rs".into(), "x".repeat(65537)] {
+            fs::write(&depinfo, invalid).unwrap();
+            assert!(warm("src/view.rs", 1));
+        }
+        fs::write(&run, "0600000000000000").unwrap();
+        assert!(warm("VERSION", 1)); // not the selected run
     }
 
     #[test]

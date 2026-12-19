@@ -43,19 +43,33 @@ type Out = Arc<Mutex<Box<dyn Write + Send>>>;
 
 // Performance hints only, scoped to this one agent connection. Do not drain
 // them on Run: different packages can build concurrently from the same tree.
-type SourceEdits = std::collections::VecDeque<(std::time::SystemTime, PathBuf)>;
+type RecentPaths = std::collections::VecDeque<(std::time::SystemTime, PathBuf)>;
+
+#[derive(Clone, Default)]
+struct SourceEdits {
+    rust_dirs: RecentPaths,
+    // A build script can watch any file, including non-Rust inputs. Keep
+    // these separate so a stream of data files cannot evict source edits.
+    files: RecentPaths,
+}
 
 fn note_edit(edits: &mut SourceEdits, path: &Path) {
-    if cfg!(target_os = "linux")
-        && path.extension().is_some_and(|ext| ext == "rs")
-        && path.as_os_str().len() <= 4096
+    if !cfg!(target_os = "linux") || path.as_os_str().len() > 4096 {
+        return;
+    }
+    let now = std::time::SystemTime::now();
+    let remember = |recent: &mut RecentPaths, path: &Path| {
+        recent.retain(|(_, prev)| prev != path);
+        if recent.len() == 16 {
+            recent.pop_front();
+        }
+        recent.push_back((now, path.to_owned()));
+    };
+    remember(&mut edits.files, path);
+    if path.extension().is_some_and(|ext| ext == "rs")
         && let Some(dir) = path.parent()
     {
-        edits.retain(|(_, prev)| prev != dir);
-        if edits.len() == 16 {
-            edits.pop_front();
-        }
-        edits.push_back((std::time::SystemTime::now(), dir.to_owned()));
+        remember(&mut edits.rust_dirs, dir);
     }
 }
 
@@ -397,7 +411,7 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
     // Source checkpoints this connection wrote or verified
     // (`remote_checkpoint`): only its own frames may change those roots.
     let mut held: HashMap<PathBuf, crate::remote_checkpoint::Held> = HashMap::new();
-    let mut edits = SourceEdits::new();
+    let mut edits = SourceEdits::default();
     let res = loop {
         let (msg, payload) = match read_frame(&mut input) {
             Ok(Some(f)) => f,
