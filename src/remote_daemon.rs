@@ -183,21 +183,26 @@ impl DaemonScope {
     }
 }
 
-/// A source build run from a cargo target dir gets its own daemon, so it
-/// never replaces the installed client's daemon (each swap drops every
-/// in-flight hosted link). Two such builds alternating cut every agent's
-/// hosted builds on 2026-12-03.
+/// A source build run from a Cargo target dir or explicitly selected with
+/// JUSTRUST_HOSTED_DEV gets its own daemon. Benchmarks often copy a client
+/// outside target/ before the next build. Alternating that copy with the
+/// release must not drain the release daemon and force every root to resync.
 fn dev_namespace() -> Option<&'static str> {
     static NS: OnceLock<Option<String>> = OnceLock::new();
     NS.get_or_init(|| {
-        // An explicit JUSTRUST_HOME is already isolated (tests, benches).
-        if std::env::var_os("JUSTRUST_HOME").is_some() {
-            return None;
-        }
-        let exe = std::env::current_exe().ok()?;
-        dev_build_path(&exe).then(|| format!("dev-{}", short_id(&build_id())))
+        use_dev_daemon(
+            std::env::current_exe().ok().as_deref(),
+            crate::remote_hosted::dev_mode(),
+            std::env::var_os("JUSTRUST_HOME").is_some(),
+        )
+        .then(|| format!("dev-{}", short_id(&build_id())))
     })
     .as_deref()
+}
+
+fn use_dev_daemon(exe: Option<&Path>, hosted_dev: bool, private_home: bool) -> bool {
+    // An explicit JUSTRUST_HOME is already isolated (tests, benches).
+    !private_home && (hosted_dev || exe.is_some_and(dev_build_path))
 }
 
 /// Whether an executable lives in a cargo target dir (`.../target/<profile>/`).
@@ -6427,6 +6432,17 @@ cmp "$base/expected-lib" "$live/src/lib.rs"
 #[cfg(test)]
 mod dev_namespace_tests {
     use super::*;
+
+    #[test]
+    fn copied_dev_clients_leave_the_release_socket_alone() {
+        let copy = Some(Path::new("/benchmarks/candidate"));
+        assert!(use_dev_daemon(copy, true, false));
+        assert!(!use_dev_daemon(copy, false, false));
+        assert!(!use_dev_daemon(copy, true, true));
+        let target = Some(Path::new("/w/target/release/justrust"));
+        assert!(use_dev_daemon(target, false, false));
+        assert!(!use_dev_daemon(target, true, true));
+    }
 
     #[test]
     fn source_builds_get_their_own_daemon() {
