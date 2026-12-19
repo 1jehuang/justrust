@@ -16,10 +16,32 @@ retry without changing your defaults:
 justrust build --remote --host-platform linux --target aarch64-apple-darwin --release
 ```
 
-If only the final link needs the Apple SDK, [set up hosted Linux](#set-up-hosted-linux)
-and use [`justrust macos-link build`](#compile-once-finish-only-what-needs-a-mac)
-with `--mac local` on your own Mac or `--mac ssh:builder@my-mac` over SSH to
-a trusted Mac you control. The hosted finisher is **owner-only**.
+That command builds Cargo's default members. It does **not** replay the
+rejected command. Keep your package, binary and feature selections. For
+example, with a lockfile and a [dedicated output directory](#choose-where-the-release-binary-comes-back):
+
+```sh
+justrust build --remote --host-platform linux --release --locked --target aarch64-apple-darwin \
+  -p my-package --bin myapp --target-dir "$HOME/justrust-output/myapp"
+```
+
+Use `--bin` to select one executable. On a reused target directory, `-p`
+alone can leave other executables from previous builds. Check the exit
+status before running anything. A failed rebuild can leave the last good
+binary in place.
+
+If only the final link needs the Apple SDK, use [JustRust v0.1.125 or newer](#compile-once-finish-only-what-needs-a-mac)
+on a trusted Mac with Command Line Tools. Use a **new** output file:
+
+```sh
+JUSTRUST_HOST_PLATFORM=linux JUSTRUST_REMOTE=force justrust macos-link build \
+  --mac local --target aarch64-apple-darwin -p my-package --bin myapp --locked --out ./myapp
+```
+
+`--mac` chooses only the finisher. The environment prefix selects hosted
+Linux for this invocation even if your saved host is macOS. Substitute
+`--mac ssh:builder@my-mac` for another trusted Mac you control. The
+hosted finisher is **owner-only**.
 
 If a build script needs Xcode, build natively on a Mac with Xcode instead.
 [Managed Mac jobs](managed-macos.md) are a separate, approval-only service.

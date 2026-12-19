@@ -3,13 +3,14 @@
 **No customer action is needed to check the service.** Maintainers can run
 the [hosted validation workflow](../.github/workflows/hosted-linux-validation.yml)
 on `stable` in `mac-client` mode. It uses only pinned sample projects and the
-CI account. On Apple Silicon it simulates a native Mac 403 without credentials,
-then tests the [published Linux retry](macos-linux.md#hosted-mac-access-denied)
-without changing Mac defaults. It also tests concurrent releases and a
-CoreMedia link using the runner's SDK. Returned applications run without
-hosted credentials. This checks the build paths, not your account, machine or
-project. A native host refusal happens before source sync, so there is no
-uploaded build from that request for support to rerun.
+CI account. On Apple Silicon it simulates the native Mac 403 without a login,
+then tests the [Linux retries](macos-linux.md#hosted-mac-access-denied) for
+build, check, clippy and test without changing Mac defaults. It verifies
+concurrent releases, a deliberate compile failure, a corrected rebuild and a
+CoreMedia link using the runner's SDK. The returned apps and test harnesses
+run without hosted credentials. This checks the build paths, not your account,
+machine or project. A native host refusal happens before source sync, so there
+is no uploaded build from that request for support to rerun.
 
 ## Testing your own project
 
@@ -122,5 +123,5 @@ are not enrolled.
   tests without executing them. For `wasm32-unknown-unknown` use build,
   check or clippy. A Linux run never substitutes for native macOS tests.
 - Need a framework for the final link? [Prepare a package and finish the
-  link on a trusted Mac](macos-linux.md#compile-on-linux-link-on-your-mac).
+  link on a trusted Mac](macos-linux.md#manual-handoff-compile-on-linux-link-on-your-mac).
   SDK-dependent build scripts and native execution still require macOS.

@@ -107,7 +107,7 @@ def os_error_hint(text):
     return f' (os error {int(error[1])})' if error else ''
 
 
-def hosted_receipt(root, cli, env, label, result):
+def hosted_receipt(root, cli, env, label, result, *, expected_exit=0):
     ids = set(re.findall(rf'justrust show ({RUN_ID})\b', result.stdout))
     hint = os_error_hint(result.stdout)
     require(len(ids) == 1,
@@ -120,8 +120,9 @@ def hosted_receipt(root, cli, env, label, result):
             and r.get('cwd') == str(root) and r.get('place') == 'hosted'
             and isinstance(r.get('remote'), dict) and r['remote'].get('machine') == 'hosted',
             f'RESULT {label}: {run_id} could not confirm hosted request.')
-    require(result.returncode == 0 and type(r.get('exit')) is int and r['exit'] == 0,
-            f'RESULT {label}: {run_id} hosted build failed{hint}. Inspect justrust log {run_id} privately.')
+    status = 'hosted build failed' if expected_exit == 0 else 'unexpected build exit'
+    require(result.returncode == expected_exit and type(r.get('exit')) is int and r['exit'] == expected_exit,
+            f'RESULT {label}: {run_id} {status}{hint}. Inspect justrust log {run_id} privately.')
     return run_id, r['args']
 
 

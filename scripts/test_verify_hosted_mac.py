@@ -169,7 +169,7 @@ class HostedReleaseTest(unittest.TestCase):
 
     def test_ci_recovery_must_match_the_public_command_and_not_accept_stale_products(self):
         expected = 'justrust build --remote --host-platform linux --target aarch64-apple-darwin --release'
-        self.assertIn(f'`{expected}`', ci.DENIED[:200])
+        self.assertIn(f'`{expected}`', ci.denial('build')[:200])
         self.assertIn(expected, (ci.CI.parent / 'docs/macos-linux.md').read_text().splitlines())
         self.receipt['args'] = ['build', '--target', probe.TARGET, '--release']
         tool, smoke = self.folder / 'release-tool', self.folder / 'darwin-smoke'
@@ -192,6 +192,78 @@ class HostedReleaseTest(unittest.TestCase):
             self.assertEqual(ci.fixture_products(self.root), [tool, smoke])
             with self.assertRaisesRegex(SystemExit, 'previous release'):
                 probe.build(*args, flags=ci.RETRY)
+
+    def test_ci_all_advice_is_intact_and_linux_tests_are_never_executed(self):
+        for verb, extra in [('build', ' --release'), ('check', ''), ('clippy', ''), ('test', ' --no-run')]:
+            command = f'justrust {verb} --remote --host-platform linux --target aarch64-apple-darwin{extra}'
+            self.assertIn(f'`{command}`', ci.denial(verb)[:200])
+        seen = []
+
+        def invoke(root, command, env):
+            self.assertEqual(env['JUSTRUST_HOST_PLATFORM'], 'macos')
+            if command[1] != 'show':
+                seen.append(command)
+                self.assertEqual(command[2:5], ['--remote', '--host-platform', 'linux'])
+                return subprocess.CompletedProcess([], 0, f'justrust show {RUN}')
+            args = [seen[-1][1], *seen[-1][5:]]
+            if args[0] == 'test':
+                args.append('--message-format=json-render-diagnostics')
+            return subprocess.CompletedProcess([], 0, json.dumps(dict(self.receipt, args=args)))
+
+        with patch.object(probe, 'invoke', invoke), patch.object(ci, 'helper') as helper, \
+                patch.object(ci, 'check_mac_defaults'), contextlib.redirect_stdout(io.StringIO()):
+            ci.check_retries(self.root, 'jr', self.root)
+            self.assertEqual([args[1] for args in seen], ['check', 'clippy', 'test'])
+            self.assertEqual(seen[-1][5:], ['--target', probe.TARGET, '--no-run'])
+            helper.return_value.collect.assert_called_once()
+            helper.return_value.execute.assert_not_called()
+            (self.out / probe.TARGET / 'debug').mkdir(parents=True)
+            with self.assertRaisesRegex(SystemExit, 'Previous debug'):
+                ci.check_retries(self.root, 'jr', self.root)
+
+    def test_ci_rebuild_requires_the_expected_failure_then_the_right_changed_product(self):
+        updated = '20261210-123456790-1235'
+        for case in ('ok', 'wrong-input', 'success', 'wrong-error', 'mismatched-exit', 'damage', 'stale', 'wrong-bin'):
+            work = self.root / case
+            out = work / 'target/release products'
+            (work / 'tool/src').mkdir(parents=True)
+            src = work / 'tool/src/main.rs'
+            src.write_text('fn main() {}')
+            tool = out / probe.TARGET / 'release/release-tool'
+            other = tool.with_name('darwin-smoke')
+            for app in (tool, other, work / 'target' / probe.TARGET / 'release/release-tool'):
+                product(app)
+            backup = self.root / f'old-{case}'
+            flags = [*probe.FLAGS, '-p', 'release-tool', '--bin', 'release-tool']
+
+            def invoke(root, command, env):
+                broken = ci.FAIL_MARKER in src.read_text()
+                code = 101 if broken and case != 'success' else 0
+                run = RUN if broken else updated
+                if command[1] == 'show':
+                    args = ['build', *flags, probe.worker_flag(out)]
+                    receipt = dict(self.receipt, id=run, cwd=str(work), args=args,
+                                   exit=0 if case == 'mismatched-exit' else code)
+                    return subprocess.CompletedProcess([], 0, json.dumps(receipt))
+                self.assertNotEqual(case, 'wrong-input')
+                self.assertEqual(command, ['jr', 'build', *ci.LINUX, *flags, '--target-dir', str(out)])
+                if broken and case == 'damage':
+                    other.write_bytes(other.read_bytes() + b'changed')
+                if not broken:
+                    self.assertEqual((src.parent / 'banner.txt').read_text(), 'updated-tool')
+                    if case != 'stale':
+                        path = other if case == 'wrong-bin' else tool
+                        path.write_bytes(path.read_bytes() + b'changed')
+                marker = 'other' if case == 'wrong-error' else ci.FAIL_MARKER
+                return subprocess.CompletedProcess([], code, f'{marker}\njustrust show {run}')
+
+            pins = [ci.APPROVED, DIGEST if case == 'wrong-input' else ci.BROKEN, ci.EDITED]
+            with self.subTest(case=case), patch.object(probe, 'invoke', invoke), \
+                    patch.object(probe, 'preview', side_effect=[([], pin) for pin in pins]), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    (contextlib.nullcontext() if case == 'ok' else self.assertRaises(SystemExit)):
+                ci.rebuild(work, 'jr', out, backup)
+                self.assertNotEqual(backup.read_bytes(), tool.read_bytes())
 
     def test_ci_recovery_preserves_both_mac_defaults(self):
         remote = self.root / 'remote/hosted-platform.json'
@@ -220,15 +292,16 @@ class HostedReleaseTest(unittest.TestCase):
     def test_ci_sdk_requires_the_current_hosted_link_package_and_matching_output(self):
         def invoke(root, command, env):
             self.assertEqual(env['JUSTRUST_HOST_PLATFORM'], 'linux')
+            self.assertEqual(env['JUSTRUST_REMOTE'], 'force')
             if command[1:3] == ['macos-link', 'build']:
-                self.assertEqual(command[3:], ['--mac', 'local', '--target', probe.TARGET, '--bin',
-                                               'darwin-smoke', '--locked', '--out', str(app)])
+                self.assertEqual(command[3:], ['--mac', 'local', '--target', probe.TARGET, '-p', 'darwin-smoke',
+                                               '--bin', 'darwin-smoke', '--locked', '--out', str(app)])
                 product(app)
                 digest = hashlib.sha256(app.read_bytes()).hexdigest() if case != 'hash' else DIGEST
                 text = f'justrust show {RUN}\nsending only the final SDK link package\n{digest}  {app}\n'
             elif command[1] == 'show':
                 job = RUN if case != 'job' else 'other'
-                args = ['rustc', f'--target={probe.TARGET}', '--bin=darwin-smoke', '--locked',
+                args = ['rustc', f'--target={probe.TARGET}', '--bin=darwin-smoke', '--package=darwin-smoke', '--locked',
                         f'-Clink-arg=--jr-linux-first={job}']
                 text = json.dumps(dict(self.receipt, args=args))
             else:

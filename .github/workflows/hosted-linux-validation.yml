@@ -132,12 +132,13 @@ jobs:
           sparse-checkout: |
             ci/darwin-smoke
             ci/check-hosted-mac.py
+            ci/hosted_mac_tests.py
             scripts/production-dogfood.py
             scripts/verify-hosted-mac.py
           sparse-checkout-cone-mode: false
       - name: Verify production Mac client and preview only the reviewed fixture
         run: python3 -I ci/check-hosted-mac.py prepare
-      - name: Submit concurrent releases and verify the owner replay on hosted Linux
+      - name: Check Linux retries, concurrent releases, replay, failed rebuild and SDK handoff
         env:
           JCODE_API_KEY: ${{ secrets.JCODE_API_KEY }}
         run: |
@@ -145,7 +146,7 @@ jobs:
           : "${JCODE_API_KEY:?Hosted credentials required}"
           unset JUSTRUST_TOOLCHAIN JUSTRUST_TOOLCHAIN_REQUIRED JUSTRUST_RELEASE_BUILD
           python3 -I ci/check-hosted-mac.py submit
-      - name: Verify and run the returned executables without hosted credentials
+      - name: Verify and run the returned apps and tests without hosted credentials
         run: python3 -I ci/check-hosted-mac.py run
 
   retirement:
