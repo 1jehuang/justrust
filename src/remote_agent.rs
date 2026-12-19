@@ -25,6 +25,10 @@ use std::sync::{Arc, Mutex};
 #[path = "remote_admission_gc.rs"]
 mod admission_gc;
 
+#[cfg(target_os = "linux")]
+#[path = "remote_resident.rs"]
+mod resident;
+
 use crate::remote_proto::{
     CACHE_VERSION, MIN_VERSION, Msg, RUN_FILES_VERSION, VERSION, read_frame, write_frame,
 };
@@ -1237,14 +1241,11 @@ fn start_run(
     if !env.iter().any(|(k, _)| k == "JUSTRUST_LOCALCACHE_PORTABLE") {
         c.env("JUSTRUST_LOCALCACHE_PORTABLE", "1");
     }
-    // Auto-provision the resident compiler directory on warm Linux hosted `check`
-    // builds using an owned `jr-*` toolchain so incremental body edits hit the
-    // in-memory live-TyCtxt fast path without bypassing shim depcache on cold
-    // builds or non-jr toolchains (e.g., rust-toolchain.toml). Opt out with
-    // JUSTRUST_CARGO_RESIDENT=0/off.
+    // Only bypass the shim's caches, parallel frontend and memory admission
+    // for warm candidates on our own toolchain. The worker owns the sockets.
     if selected_jr_toolchain
         && matches!(args.first().map(String::as_str), Some("check" | "test"))
-        && let Some(dir) = hosted_warm_resident_dir(cwd, env)
+        && let Some(dir) = hosted_warm_resident_dir(cwd, args, env)
     {
         c.env("JUSTRUST_CARGO_RESIDENT_DIR", dir);
         // Disable jr-cargo daemon when using resident rustc so the worker socket
@@ -1492,25 +1493,19 @@ fn own_run_lifetime(command: &mut Command) {
     let _ = command;
 }
 
-/// Auto-provision a private resident-compiler socket directory on warm Linux
-/// hosted `check` builds so incremental edits reuse in-memory `jr-rustc` state.
-fn hosted_warm_resident_dir(cwd: &Path, env: &[(String, String)]) -> Option<PathBuf> {
+fn hosted_warm_resident_dir(
+    cwd: &Path,
+    args: &[String],
+    env: &[(String, String)],
+) -> Option<PathBuf> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (cwd, env);
+        let _ = (cwd, args, env);
         None
     }
     #[cfg(target_os = "linux")]
     {
-        if env.iter().any(|(k, _)| k == "JUSTRUST_CARGO_RESIDENT_DIR") {
-            return None;
-        }
-        if env.iter().any(|(k, v)| {
-            k == "JUSTRUST_CARGO_RESIDENT" && matches!(v.as_str(), "0" | "off" | "false" | "no")
-        }) {
-            return None;
-        }
-        if !workspace_has_warm_target(cwd, env) {
+        if !resident::eligible(cwd, args, env) {
             return None;
         }
         let dir = crate::paths::home().ok()?.join("resident-cargo");
@@ -1522,25 +1517,6 @@ fn hosted_warm_resident_dir(cwd: &Path, env: &[(String, String)]) -> Option<Path
         }
         Some(dir)
     }
-}
-
-#[cfg(target_os = "linux")]
-fn workspace_has_warm_target(cwd: &Path, env: &[(String, String)]) -> bool {
-    if let Some((_, t)) = env.iter().find(|(k, _)| k == "CARGO_TARGET_DIR") {
-        let p = Path::new(t);
-        return p.join("debug").is_dir() || p.join("release").is_dir();
-    }
-    let Some(root) = cwd
-        .ancestors()
-        .find(|d| d.join("Cargo.lock").is_file())
-        .or_else(|| cwd.ancestors().find(|d| d.join("Cargo.toml").is_file()))
-    else {
-        return false;
-    };
-    let target = root.join("target");
-    target.join("debug").is_dir()
-        || target.join("release").is_dir()
-        || target.join("justrust-slots").is_dir()
 }
 
 /// Detect a workspace `.cargo/config.toml` that only sets the stock-cargo

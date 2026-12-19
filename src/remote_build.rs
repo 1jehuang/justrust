@@ -103,6 +103,7 @@ const FORWARDED_ENV: &[&str] = &[
     "JUSTRUST_CARGO_CUTOFF",
     "JUSTRUST_CARGO_SUBTREE_CACHE",
     "JUSTRUST_CARGO_FORK",
+    "JUSTRUST_CARGO_RESIDENT",
     "JUSTRUST_CARGO_DAEMON",
     "JUSTRUST_CARGO_DAEMON_TRACE",
     "JUSTRUST_UNIFY_FEATURES",
@@ -3103,7 +3104,7 @@ fn test_artifact_run(request: &str, summary: &[u8], cwd: &str, args: &[String]) 
 }
 
 /// Force Cargo's machine-readable artifact stream without changing selectors.
-fn compile_only_args(args: &[String]) -> Vec<String> {
+pub(crate) fn compile_only_args(args: &[String]) -> Vec<String> {
     let mut result = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -3967,6 +3968,7 @@ mod tests {
             "JUSTRUST_TEST_JOBS",
             "JUSTRUST_TEST_SPLIT",
             "JUSTRUST_CARGO_SUBTREE_CACHE",
+            "JUSTRUST_CARGO_RESIDENT",
             "JUSTRUST_SLOTS",
             "JUSTRUST_SLOT_REFRESH",
             "JUSTRUST_SLOTS_GC",
@@ -4046,6 +4048,8 @@ mod tests {
             "CARGO_BUILD_TARGET_DIR",
             "CARGO_BUILD_BUILD_DIR",
             "JUSTRUST_RUN_DIR",
+            "JUSTRUST_CARGO_RESIDENT_DIR",
+            "JUSTRUST_CARGO_RESIDENT_TRACE",
             "JUSTRUST_REAL_RUSTC",
             "JUSTRUST_SHADOW_CHILD",
             "JUSTRUST_EARLY_EXIT",
