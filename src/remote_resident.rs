@@ -37,13 +37,19 @@ pub(super) fn eligible(cwd: &Path, args: &[String], env: &[(String, String)]) ->
         return true;
     }
     match args.first().map(String::as_str) {
-        Some("check") => candidate(cwd, &target, &args[1..], true),
-        Some("test") => candidate(cwd, &target, &args[1..], false),
+        Some("check") => candidate(cwd, &target, &args[1..], true, env),
+        Some("test") => candidate(cwd, &target, &args[1..], false, env),
         _ => true,
     }
 }
 
-fn candidate(cwd: &Path, target: &Path, args: &[String], check: bool) -> bool {
+fn candidate(
+    cwd: &Path,
+    target: &Path,
+    args: &[String],
+    check: bool,
+    env: &[(String, String)],
+) -> bool {
     // Cold fan-out bypasses both caches and the parallel frontend for the
     // sake of starting a serial compiler per workspace unit. A prior build
     // of a different package or kind doesn't make that work warm.
@@ -106,7 +112,7 @@ fn candidate(cwd: &Path, target: &Path, args: &[String], check: bool) -> bool {
     } else {
         WarmTarget::LibTest
     };
-    warm_unit(&debug.join("build"), pkg, kind) != Some(false)
+    warm_unit(&debug.join("build"), pkg, kind, env) != Some(false)
         || entries(&target.join("justrust-slots"), 32).is_none_or(|slots| {
             slots
                 .iter()
@@ -154,7 +160,12 @@ enum WarmTarget {
 }
 
 // Keep the previous warm-target policy on ambiguous feature sets or layouts.
-fn warm_unit(build: &Path, package: &str, kind: WarmTarget) -> Option<bool> {
+fn warm_unit(
+    build: &Path,
+    package: &str,
+    kind: WarmTarget,
+    env: &[(String, String)],
+) -> Option<bool> {
     let mut test = None;
     let mut library = None;
     for unit in entries(&build.join(package), 32)? {
@@ -184,7 +195,7 @@ fn warm_unit(build: &Path, package: &str, kind: WarmTarget) -> Option<bool> {
                     if base.with_extension("rmeta").is_file()
                         && !base.with_extension("rlib").try_exists().ok()?
                     {
-                        return Some(true);
+                        return Some(!upstream_rerun(build, &entry.path(), env));
                     }
                 }
                 continue;
@@ -209,6 +220,9 @@ fn warm_unit(build: &Path, package: &str, kind: WarmTarget) -> Option<bool> {
     let Some((test, name)) = test else {
         return Some(false);
     };
+    if upstream_rerun(build, &test, env) {
+        return Some(false);
+    }
     let Some(library) = library else {
         return Some(true);
     };
@@ -245,6 +259,83 @@ fn warm_unit(build: &Path, package: &str, kind: WarmTarget) -> Option<bool> {
         }
     }
     Some(true)
+}
+
+// A direct dependency's build script can invalidate an otherwise warm leaf
+// (e.g. a new revision embedded by the workspace's version crate). The linked
+// libraries cannot park, and changing an extern changes the leaf's session
+// key. Look only at forwarded variables, never the agent's own environment.
+fn upstream_rerun(build: &Path, leaf: &Path, env: &[(String, String)]) -> bool {
+    if env.is_empty() {
+        return false;
+    }
+    let Some(leaf) = fingerprint(leaf) else {
+        return false;
+    };
+    let mut remaining = 128;
+    for (id, dep, _, hash) in leaf.deps.into_iter().take(96) {
+        if remaining == 0 || !simple_name(&dep) {
+            continue;
+        }
+        let pkg = build.join(dep.replace('_', "-"));
+        let Some(units) = entries(&pkg, remaining.min(16)) else {
+            continue;
+        };
+        remaining -= units.len();
+        let dirs: Vec<_> = units
+            .into_iter()
+            .filter(|u| u.file_type().is_ok_and(|k| k.is_dir()))
+            .map(|u| u.path().join("fingerprint"))
+            .collect();
+        for dir in &dirs {
+            let run = dir.join("run-build-script-build-script-build");
+            let Some(run_hash) = stamp(&run) else {
+                continue;
+            };
+            if !script_env_changed(&run, env) {
+                continue;
+            }
+            // There can be scripts for different feature sets or profiles in
+            // this package directory. Follow the selected lib -> run edge.
+            if dirs.iter().any(|dir| {
+                let library = dir.join(format!("lib-{dep}"));
+                stamp(&library) == Some(hash)
+                    && fingerprint(&library).is_some_and(|lib| {
+                        lib.deps
+                            .iter()
+                            .any(|d| d.0 == id && d.1 == "build_script_build" && d.3 == run_hash)
+                    })
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn script_env_changed(run: &Path, env: &[(String, String)]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Script {
+        local: Vec<Input>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Input {
+        #[serde(rename = "RerunIfEnvChanged")]
+        tracked: Option<Tracked>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Tracked {
+        var: String,
+        val: Option<String>,
+    }
+    read(&run.with_extension("json"), 64 << 10)
+        .and_then(|bytes| serde_json::from_slice::<Script>(&bytes).ok())
+        .is_some_and(|s| {
+            s.local.into_iter().filter_map(|i| i.tracked).any(|input| {
+                env.iter()
+                    .any(|(k, v)| k == &input.var && Some(v) != input.val.as_ref())
+            })
+        })
 }
 
 // Cargo's DepFingerprint serializes (package id, extern name, public, hash).
@@ -458,6 +549,59 @@ mod tests {
             "",
         );
         assert!(eligible(root, &request, &[])); // ambiguous linked tests
+    }
+
+    #[test]
+    fn script_env_must_change_on_the_selected_dependency_chain() {
+        let tmp = workspace();
+        let root = tmp.path();
+        let req = args("test -p leaf --lib");
+        let vars = |value: &str| [("BUILD_REVISION".to_owned(), value.to_owned())];
+        unit(
+            root,
+            "leaf",
+            "1111111111111111",
+            true,
+            "0100000000000000",
+            r#"[77,"build_info",false,2]"#,
+        );
+        let lib = unit(
+            root,
+            "build-info",
+            "2222222222222222",
+            false,
+            "0200000000000000",
+            r#"[77,"build_script_build",false,3]"#,
+        );
+        let script = root.join("target/debug/build/build-info/3333333333333333/fingerprint/run-build-script-build-script-build");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        let json = script.with_extension("json");
+        fs::write(&json, r#"{"local":[{"RerunIfChanged":{"paths":["build.rs"]}},{"RerunIfEnvChanged":{"var":"BUILD_REVISION","val":"abc"}}]}"#).unwrap();
+        fs::write(&script, "0400000000000000").unwrap();
+        assert!(eligible(root, &req, &vars("def"))); // different script variant
+        fs::write(&script, "0300000000000000").unwrap();
+        assert!(eligible(root, &req, &vars("abc")));
+        assert!(eligible(root, &req, &[("OTHER".into(), "def".into())]));
+        assert!(!eligible(root, &req, &vars("def")));
+        assert!(eligible(
+            root,
+            &req,
+            &[
+                ("JUSTRUST_CARGO_RESIDENT".into(), "on".into()),
+                ("BUILD_REVISION".into(), "def".into())
+            ]
+        ));
+        fs::write(&lib, "0500000000000000").unwrap();
+        assert!(eligible(root, &req, &vars("def"))); // different library variant
+        fs::write(&lib, "0200000000000000").unwrap();
+        fs::write(
+            &json,
+            r#"{"local":[{"RerunIfEnvChanged":{"var":"BUILD_REVISION","val":null}}]}"#,
+        )
+        .unwrap();
+        assert!(!eligible(root, &req, &vars("")));
+        fs::write(&json, "{").unwrap();
+        assert!(eligible(root, &req, &vars("def")));
     }
 
     #[test]
