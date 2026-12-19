@@ -1,5 +1,18 @@
 # Test a build with JustRust support
 
+**No customer action is needed to check the service.** Maintainers can run
+the [hosted validation workflow](../.github/workflows/hosted-linux-validation.yml)
+on `stable` in `mac-client` mode. It uses only pinned sample projects and the
+CI account. On Apple Silicon it simulates a native Mac 403 without credentials,
+then tests the [published Linux retry](macos-linux.md#hosted-mac-access-denied)
+without changing Mac defaults. It also tests concurrent releases and a
+CoreMedia link using the runner's SDK. Returned applications run without
+hosted credentials. This checks the build paths, not your account, machine or
+project. A native host refusal happens before source sync, so there is no
+uploaded build from that request for support to rerun.
+
+## Testing your own project
+
 Start in a self-contained project root with your own hosted login. Builds use
 your normal quota on your account's Linux worker. An Apple Silicon **target**
 does not enable a native Mac worker. Only you can start a support session

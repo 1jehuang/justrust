@@ -23,16 +23,7 @@ case $1 in
     sed -i 's/CFAbsoluteTimeGetCurrent/CFJustrustMissingSymbol/g' missing-symbol/src/main.rs
     # A real SDK import outside the Linux allowlist. Do not weaken normal
     # framework links or make the main fixture require an SDK.
-    cat > sdk-only/src/main.rs <<'RS'
-#[link(name = "CoreMedia", kind = "framework")]
-extern "C" {
-    fn CMClockGetHostTimeClock() -> *const std::ffi::c_void;
-}
-fn main() {
-    assert!(!unsafe { CMClockGetHostTimeClock() }.is_null());
-    println!("CoreMedia SDK link succeeded");
-}
-RS
+    cp "$fixture/coremedia.rs" sdk-only/src/main.rs
     expect_link_error() (
       cd "$work/$1"
       run="$1-${cpu//_/}"

@@ -207,6 +207,43 @@ class HostedReleaseTest(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, 'original Mac preferences'):
                     ci.check_mac_defaults(self.root)
 
+    def test_ci_sdk_requires_pinned_input_and_an_unused_output(self):
+        app = self.root / 'app'
+        with patch.object(probe, 'preview', return_value=([], DIGEST)), patch.object(probe, 'invoke') as invoke:
+            with self.assertRaisesRegex(SystemExit, 'Unexpected SDK fixture digest'):
+                ci.sdk_build(self.root, 'jr', self.root, app)
+            app.symlink_to('missing')
+            with self.assertRaisesRegex(SystemExit, 'Previous SDK output'):
+                ci.sdk_build(self.root, 'jr', self.root, app)
+            invoke.assert_not_called()
+
+    def test_ci_sdk_requires_the_current_hosted_link_package_and_matching_output(self):
+        def invoke(root, command, env):
+            self.assertEqual(env['JUSTRUST_HOST_PLATFORM'], 'linux')
+            if command[1:3] == ['macos-link', 'build']:
+                self.assertEqual(command[3:], ['--mac', 'local', '--target', probe.TARGET, '--bin',
+                                               'darwin-smoke', '--locked', '--out', str(app)])
+                product(app)
+                digest = hashlib.sha256(app.read_bytes()).hexdigest() if case != 'hash' else DIGEST
+                text = f'justrust show {RUN}\nsending only the final SDK link package\n{digest}  {app}\n'
+            elif command[1] == 'show':
+                job = RUN if case != 'job' else 'other'
+                args = ['rustc', f'--target={probe.TARGET}', '--bin=darwin-smoke', '--locked',
+                        f'-Clink-arg=--jr-linux-first={job}']
+                text = json.dumps(dict(self.receipt, args=args))
+            else:
+                self.assertEqual(command[1:], ['macos-link', 'inspect', self.root / 'runs' / RUN / 'macos.jrlink'])
+                name = 'CoreMedia' if case != 'import' else 'CoreMediaExtra'
+                text = f'{probe.TARGET} macOS 11.0.0 (run {RUN}), not linked\nframework: {name}\n'
+            return subprocess.CompletedProcess([], 0, text)
+
+        with patch.object(probe, 'preview', return_value=([], ci.SDK_APPROVED)), \
+                patch.object(probe, 'invoke', invoke), contextlib.redirect_stdout(io.StringIO()):
+            for case in ('ok', 'job', 'import', 'hash'):
+                app = self.root / case
+                with self.subTest(case=case), (contextlib.nullcontext() if case == 'ok' else self.assertRaises(SystemExit)):
+                    ci.sdk_build(self.root, 'jr', self.root, app)
+
     def test_ci_fixture_requires_exact_products_in_both_directories(self):
         redirected = self.out / 'release products'
         folder = redirected / probe.TARGET / 'release'

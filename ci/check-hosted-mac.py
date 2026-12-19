@@ -18,6 +18,7 @@ from threading import Thread
 CI = Path(__file__).resolve().parent
 # Pin the exact first-party preview, never auto-approve an arbitrary checkout.
 APPROVED = 'de056561833769a52b43024e3a5eb9892e710007c4ed98d854bdb5433d93e834'
+SDK_APPROVED = '53f562f2dab14104288ba9bdafaa088027c77723c97b56c4d7710112278a1459'
 
 
 def helper(name):
@@ -47,13 +48,24 @@ def fixture_workspace(temp, create, name='mac-fixture'):
     return roots[0]
 
 
-def fixture(root):
+def fixture(root, *, sdk_only=False):
     # darwin-smoke's build.rs asserts Linux and its main exercises the frameworks.
+    (root / 'src').mkdir()
+    for name in ('Cargo.toml', 'Cargo.lock', 'build.rs', 'answer.c', 'foundation.m'):
+        shutil.copyfile(CI / 'darwin-smoke' / name, root / name)
+    source = 'coremedia.rs' if sdk_only else 'src/main.rs'
+    shutil.copyfile(CI / 'darwin-smoke' / source, root / 'src/main.rs')
+    if not sdk_only:
+        add_release_tool(root)
+    subprocess.run(['git', 'init', '-q', '--template='], cwd=root, check=True)
+    (root / '.git/info').mkdir(exist_ok=True)
+    (root / '.git/info/exclude').write_text('/target/\n')
+    subprocess.run(['git', 'add', '-f', '--all'], cwd=root, check=True)
+
+
+def add_release_tool(root):
     # A second package makes selecting just the release tool distinguishable.
     (root / 'tool/src').mkdir(parents=True)
-    (root / 'src').mkdir()
-    for name in ('Cargo.toml', 'Cargo.lock', 'build.rs', 'answer.c', 'foundation.m', 'src/main.rs'):
-        shutil.copyfile(CI / 'darwin-smoke' / name, root / name)
     manifest = root / 'Cargo.toml'
     manifest.write_text(manifest.read_text().replace('[features]', '[features]\ndefault = ["headers", "objc"]')
                         + 'members = ["tool"]\ndefault-members = [".", "tool"]\n')
@@ -67,10 +79,6 @@ def fixture(root):
     shlex = '[[package]]\nname = "shlex"'
     lock.write_text(lock.read_text().replace(
         shlex, '[[package]]\nname = "release-tool"\nversion = "0.1.0"\n\n' + shlex))
-    subprocess.run(['git', 'init', '-q', '--template='], cwd=root, check=True)
-    (root / '.git/info').mkdir(exist_ok=True)
-    (root / '.git/info/exclude').write_text('/target/\n')
-    subprocess.run(['git', 'add', '-f', '--all'], cwd=root, check=True)
 
 
 def simulate_denial(work, client, home):
@@ -150,6 +158,8 @@ def prepare():
     probe.stage(root, recovery, paths, digest, cli, os.environ)
     simulate_denial(recovery, cli, home)
     check_mac_defaults(home)
+    fixture(sdk, sdk_only=True)
+    probe.require(probe.preview(sdk, cli, os.environ)[1] == SDK_APPROVED, 'Unexpected SDK fixture digest')
 
 
 def fixture_products(root, redirected=None):
@@ -185,6 +195,29 @@ def check_replay(result):
     print(*lines, sep='\n', flush=True)
 
 
+def sdk_build(work, client, home, out):
+    # This import isn't in the Linux framework stubs. Require actual SDK
+    # finishing on the client Mac, not a full native build or a hosted Mac.
+    env = dict(os.environ, JUSTRUST_HOST_PLATFORM='linux')
+    probe.require(not os.path.lexists(out), 'Previous SDK output exists')
+    probe.require(probe.preview(work, client, env)[1] == SDK_APPROVED, 'Unexpected SDK fixture digest')
+    result = probe.invoke(work, [client, 'macos-link', 'build', '--mac', 'local', '--target', probe.TARGET,
+                                '--bin', 'darwin-smoke', '--locked', '--out', str(out)], env)
+    run, args = probe.hosted_receipt(work, client, env, 'sdk', result)
+    probe.require(args[:4] == ['rustc', f'--target={probe.TARGET}', '--bin=darwin-smoke', '--locked']
+                  and args[-1] == f'-Clink-arg=--jr-linux-first={run}'
+                  and 'sending only the final SDK link package' in result.stdout,
+                  'Expected a Linux-first SDK handoff')
+    package = home / 'runs' / run / 'macos.jrlink'
+    info = probe.invoke(work, [client, 'macos-link', 'inspect', package], env)
+    probe.require(not info.returncode and f'(run {run}), not linked' in info.stdout
+                  and 'framework: CoreMedia' in info.stdout.splitlines(), 'Unexpected SDK package')
+    probe.require(probe.arm64_executable(out) and out.resolve() == out
+                  and f'{hashlib.sha256(out.read_bytes()).hexdigest()}  {out}' in result.stdout.splitlines(),
+                  'SDK output does not match the reported executable')
+    print(f'RESULT sdk: {run} hosted exit 0, CoreMedia linked on client Mac', flush=True)
+
+
 def submit():
     probe.require(os.environ.get('JCODE_API_KEY'), 'CI hosted login required')
     for work in (root, recovery):
@@ -207,6 +240,7 @@ def submit():
         workspace.result()
     fixture_products(root, redirected)
     check_replay(probe.invoke(root, [*verify, '--approve', APPROVED], os.environ))
+    sdk_build(sdk, cli, home, sdk_app)
     check_mac_defaults(home)
 
 
@@ -215,11 +249,16 @@ def execute():
     dest = temp / 'execute'
     dest.mkdir()
     env = {'PATH': '/usr/bin:/bin', 'HOME': str(dest)}
-    for app in fixture_products(recovery) + fixture_products(root, redirected):
+    probe.require(probe.arm64_executable(sdk_app), 'Missing SDK executable')
+    imports = subprocess.check_output(['otool', '-L', sdk_app], env=env, text=True)
+    probe.require('/CoreMedia.framework/' in imports, 'Missing CoreMedia framework')
+    for app in fixture_products(recovery) + fixture_products(root, redirected) + [sdk_app]:
         (dest / 'ran').unlink(missing_ok=True)
         subprocess.run(['codesign', '--verify', '--strict', app], env=env, check=True)
         text = subprocess.check_output([app], cwd=dest, env=env, text=True)
-        if app.name == 'release-tool':
+        if app == sdk_app:
+            probe.require(text.strip() == 'CoreMedia SDK link succeeded', 'Bad CoreMedia result')
+        elif app.name == 'release-tool':
             probe.require(text.strip() == 'release-tool aarch64', 'Bad tool output')
         else:
             probe.require((dest / 'ran').read_text() == 'aarch64', 'Bad framework result')
@@ -235,6 +274,8 @@ if __name__ == '__main__':
     temp = Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
     root = fixture_workspace(temp, step == 'prepare')
     recovery = fixture_workspace(temp, step == 'prepare', 'mac-recovery')
+    sdk = fixture_workspace(temp, step == 'prepare', 'mac-sdk')
+    sdk_app = temp / 'coremedia-app'
     redirected = root / 'target/release products'
     cli = temp / 'mac-client/justrust'
     verify = [sys.executable, '-I', probe.__file__, '--package', 'release-tool']

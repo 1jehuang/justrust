@@ -107,12 +107,7 @@ def os_error_hint(text):
     return f' (os error {int(error[1])})' if error else ''
 
 
-def build(root, cli, env, label, extra, output, *, flags=FLAGS):
-    folder = output / TARGET / 'release'
-    require(not folder.exists() and not folder.is_symlink(), 'Unexpected previous release directory.')
-    expected = ['build', *flags] + ([worker_flag(output)] if label == 'workspace' else extra)
-    print(f'Verifying {label} release on hosted Linux...', flush=True)
-    result = invoke(root, [cli, 'build', '--remote', '--host-platform', 'linux', *flags, *extra], env)
+def hosted_receipt(root, cli, env, label, result):
     ids = set(re.findall(rf'justrust show ({RUN_ID})\b', result.stdout))
     hint = os_error_hint(result.stdout)
     require(len(ids) == 1,
@@ -121,12 +116,23 @@ def build(root, cli, env, label, extra, output, *, flags=FLAGS):
     record = invoke(root, [cli, 'show', run_id, '--json'], env)
     require(not record.returncode, f'RESULT {label}: {run_id} missing receipt.')
     r = json.loads(record.stdout)
-    require(isinstance(r, dict) and r.get('args') == expected and r.get('id') == run_id
+    require(isinstance(r, dict) and isinstance(r.get('args'), list) and r.get('id') == run_id
             and r.get('cwd') == str(root) and r.get('place') == 'hosted'
             and isinstance(r.get('remote'), dict) and r['remote'].get('machine') == 'hosted',
             f'RESULT {label}: {run_id} could not confirm hosted request.')
     require(result.returncode == 0 and type(r.get('exit')) is int and r['exit'] == 0,
             f'RESULT {label}: {run_id} hosted build failed{hint}. Inspect justrust log {run_id} privately.')
+    return run_id, r['args']
+
+
+def build(root, cli, env, label, extra, output, *, flags=FLAGS):
+    folder = output / TARGET / 'release'
+    require(not folder.exists() and not folder.is_symlink(), 'Unexpected previous release directory.')
+    expected = ['build', *flags] + ([worker_flag(output)] if label == 'workspace' else extra)
+    print(f'Verifying {label} release on hosted Linux...', flush=True)
+    result = invoke(root, [cli, 'build', '--remote', '--host-platform', 'linux', *flags, *extra], env)
+    run_id, args = hosted_receipt(root, cli, env, label, result)
+    require(args == expected, f'RESULT {label}: {run_id} could not confirm hosted request.')
     count = (sum(arm64_executable(f) for f in folder.iterdir())
              if folder.is_dir() and folder.resolve() == folder else 0)
     require(count, f'RESULT {label}: {run_id} missing fresh arm64 executable.')
