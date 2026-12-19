@@ -202,74 +202,96 @@ fn candidates(dir: &Path) -> Vec<(String, std::fs::Metadata)> {
     out
 }
 
+#[derive(Debug, PartialEq)]
+enum BuildSelection {
+    Bins(Vec<String>),
+    Examples(Vec<String>),
+    AllExamples,
+}
+
 /// Narrow only unambiguous build requests. Mixed target selectors retain the
-/// historical scan because they can request outputs beyond the named binaries.
-fn exclusive_bins(args: &[String]) -> Option<Vec<String>> {
+/// historical scan because they can request outputs beyond the named targets.
+fn exclusive_build_targets(args: &[String]) -> Option<BuildSelection> {
     if !matches!(args.first().map(String::as_str), Some("build" | "zigbuild")) {
         return None;
     }
-    let mut bins = Vec::new();
-    let mut args_iter = args.iter().skip(1).take_while(|arg| arg.as_str() != "--");
+    let suffix = match build_target(args) {
+        Some("") => return None,
+        Some(WASM) => ".wasm",
+        target if target.map_or(cfg!(windows), |t| t.contains("windows")) => ".exe",
+        _ => "",
+    };
+    let mut selector = None;
+    let mut names = Vec::new();
+    let mut args_iter = args
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .take_while(|&arg| arg != "--");
     while let Some(arg) = args_iter.next() {
-        let flag = arg.split('=').next().unwrap_or(arg);
-        if matches!(
-            flag,
-            "--lib"
-                | "--bins"
-                | "--example"
-                | "--examples"
-                | "--test"
-                | "--tests"
-                | "--bench"
-                | "--benches"
-                | "--all-targets"
-        ) {
+        let mut parts = arg.splitn(2, '=');
+        let flag = parts.next()?;
+        match flag {
+            "--bin" | "--example" | "--examples" => (),
+            "--lib" | "--bins" | "--test" | "--tests" | "--bench" | "--benches"
+            | "--all-targets" => return None,
+            _ => continue,
+        }
+        if selector.replace(flag).is_some_and(|prev| prev != flag) {
             return None;
         }
-        let bin = if arg == "--bin" {
-            Some(args_iter.next()?.as_str())
-        } else {
-            arg.strip_prefix("--bin=")
-        };
-        if let Some(bin) = bin {
-            // Cargo bin names cannot be paths. Decline malformed/ambiguous
-            // requests rather than changing their legacy transfer behavior.
-            if bin.is_empty()
-                || bin.starts_with('-')
-                || Path::new(bin).components().count() != 1
-                || !safe_name(bin)
-                || bin.contains(['*', '?', '[', ']'])
-            {
+        if flag == "--examples" {
+            if parts.next().is_some() {
                 return None;
             }
-            let windows = build_target(args)
-                .map(|target| target.contains("windows"))
-                .unwrap_or(cfg!(windows));
-            bins.push(if build_target(args) == Some(WASM) {
-                format!("{bin}.wasm")
-            } else if windows {
-                format!("{bin}.exe")
-            } else {
-                bin.into()
-            });
+            continue;
         }
+        let name = parts.next().or_else(|| args_iter.next())?;
+        if name.starts_with('-')
+            || !safe_name(name)
+            || name.contains(['/', '\\', '*', '?', '[', ']'])
+        {
+            return None;
+        }
+        let prefix = if flag == "--example" { "examples/" } else { "" };
+        names.push(format!("{prefix}{name}{suffix}"));
     }
-    (!bins.is_empty()).then_some(bins)
+    match selector? {
+        "--bin" => Some(BuildSelection::Bins(names)),
+        // A Wasm cdylib replaces hyphens with underscores, but a stale
+        // executable with the exact target name may also be present.
+        "--example" if suffix == ".wasm" && names.iter().any(|n| n.contains('-')) => {
+            Some(BuildSelection::AllExamples)
+        }
+        "--example" => Some(BuildSelection::Examples(names)),
+        _ => Some(BuildSelection::AllExamples),
+    }
 }
 
 fn build_candidates(dir: &Path, args: &[String]) -> Vec<(String, std::fs::Metadata)> {
-    let bins = exclusive_bins(args);
-    candidates(dir)
-        .into_iter()
-        .filter(|(name, _)| {
-            bins.as_ref().is_none_or(|bins| {
-                bins.contains(name)
-                    // Native binaries may require libraries emitted alongside
-                    // them, including Cargo's Rust dynamic libraries.
-                    || library_name(name)
-            })
-        })
-        .collect()
+    let mut files = candidates(dir);
+    let named = match exclusive_build_targets(args) {
+        None => return files,
+        Some(BuildSelection::Bins(names)) => Some(names),
+        Some(BuildSelection::AllExamples) => None,
+        Some(BuildSelection::Examples(names)) => {
+            // Examples need not be executables. Keep all of examples/ if
+            // even one requested output uses an unexpected filename.
+            let found = names
+                .iter()
+                .all(|n| files.iter().any(|(name, _)| name == n));
+            found.then_some(names)
+        }
+    };
+    // Keep runtime libraries alongside executables and in examples/.
+    files.retain(|(name, _)| {
+        library_name(name)
+            || match &named {
+                Some(names) => names.contains(name),
+                None => name.starts_with("examples/"),
+            }
+    });
+    files
 }
 
 /// What the machine should send: missing here or newer than the client's copy.

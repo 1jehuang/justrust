@@ -528,20 +528,20 @@ fn medium_prediction_checks_size_and_elf_magic() {
 fn exclusive_binary_selection_is_conservative() {
     let args = |values: &[&str]| values.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert_eq!(
-        exclusive_bins(&args(&["build", "--bin", "app", "--bin=tool"])),
-        Some(vec!["app".into(), "tool".into()])
+        exclusive_build_targets(&args(&["build", "--bin", "app", "--bin=tool"])),
+        Some(BuildSelection::Bins(vec!["app".into(), "tool".into()]))
     );
     assert_eq!(
-        exclusive_bins(&args(&[
+        exclusive_build_targets(&args(&[
             "zigbuild",
             "--bin=app",
             "--target=x86_64-pc-windows-gnu"
         ])),
-        Some(vec!["app.exe".into()])
+        Some(BuildSelection::Bins(vec!["app.exe".into()]))
     );
     assert_eq!(
-        exclusive_bins(&args(&["build", "--bin=app", "--", "--lib"])),
-        Some(vec!["app".into()])
+        exclusive_build_targets(&args(&["build", "--bin=app", "--", "--lib"])),
+        Some(BuildSelection::Bins(vec!["app".into()]))
     );
     for selector in [
         "--lib",
@@ -555,7 +555,7 @@ fn exclusive_binary_selection_is_conservative() {
         "--all-targets",
     ] {
         assert!(
-            exclusive_bins(&args(&["build", "--bin=app", selector])).is_none(),
+            exclusive_build_targets(&args(&["build", "--bin=app", selector])).is_none(),
             "{selector}"
         );
     }
@@ -570,8 +570,127 @@ fn exclusive_binary_selection_is_conservative() {
         vec!["build", "--bin=app*"],
         vec!["build", "--bin", "--lib"],
     ] {
-        assert!(exclusive_bins(&args(&values)).is_none(), "{values:?}");
+        assert!(
+            exclusive_build_targets(&args(&values)).is_none(),
+            "{values:?}"
+        );
     }
+}
+
+#[test]
+fn exclusive_example_selection_is_conservative() {
+    let select = |args: &[&str]| {
+        exclusive_build_targets(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        select(&[
+            "zigbuild",
+            "--example",
+            "demo",
+            "--example=tool",
+            "--target=x86_64-pc-windows-gnu",
+            "--",
+            "--bin=app"
+        ]),
+        Some(BuildSelection::Examples(vec![
+            "examples/demo.exe".into(),
+            "examples/tool.exe".into()
+        ]))
+    );
+    for args in [
+        &["test", "--example=demo"][..],
+        &["run", "--examples"],
+        &["build", "--", "--example=demo"],
+        &["build", "--example"],
+        &["build", "--example="],
+        &["build", "--examples=demo"],
+        &["build", "--example", "--lib"],
+        &["build", "--example=../demo"],
+        &["build", "--example=demo/"],
+        &["build", "--example=demo*"],
+        &["build", "--example=demo", "--example=t?ol"],
+        &["build", "--example=[ab]"],
+        &["build", "--example=demo", "--examples"],
+        &["build", "--example=demo", "--bin=app"],
+        &["build", "--tests", "--example=demo"],
+        &["build", "--examples", "--all-targets"],
+        &["build", "--examples", "--target=a", "--target=b"],
+    ] {
+        assert!(select(args).is_none(), "{args:?}");
+    }
+}
+
+#[test]
+fn example_scan_preserves_unexpected_outputs_and_wasm_cdylibs() {
+    let fixture = Fixture::new("example-library", b"stale app");
+    std::fs::create_dir(fixture.remote.join("examples")).unwrap();
+    for name in ["demo.wasm", "my_plugin.wasm", "my-plugin.wasm"] {
+        std::fs::write(fixture.remote.join("examples").join(name), b"module").unwrap();
+    }
+    let names = |example| {
+        let args = ["build", "--target", WASM, "--example", example].map(String::from);
+        build_candidates(&fixture.remote, &args)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names("demo"), ["examples/demo.wasm"]);
+    // A stale executable might match the name even when Cargo actually
+    // built the underscore-normalized cdylib.
+    assert!(names("my-plugin").contains(&"examples/my_plugin.wasm".into()));
+    assert_eq!(names("unexpected").len(), 3);
+}
+
+#[test]
+fn example_requests_only_stream_selected_examples_and_runtime_libraries() {
+    let mut fixture = Fixture::new("example-wire", b"stale top-level app");
+    fixture.req.have.clear();
+    std::fs::create_dir(fixture.remote.join("examples")).unwrap();
+    for name in [
+        "examples/app",
+        "examples/app-0123456789abcdef",
+        "examples/tool",
+        "examples/libplugin.so",
+        "libsupport.so.1",
+    ] {
+        let path = fixture.remote.join(name);
+        std::fs::write(&path, name).unwrap();
+        crate::sys::set_mode(&path, 0o755).unwrap();
+    }
+    let mut run = |args: &[&str]| {
+        fixture.req.args = args.iter().map(|s| s.to_string()).collect();
+        let frames = fixture.frames();
+        let bytes = frames.iter().map(|(_, data)| data.len()).sum::<usize>();
+        let names = frames
+            .into_iter()
+            .filter_map(|(frame, _)| match frame {
+                Frame::File { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (names, bytes)
+    };
+    let (mixed, before) = run(&["build", "--bin=app", "--example=app"]);
+    let (all, all_bytes) = run(&["build", "--examples"]);
+    let (named, named_bytes) = run(&["build", "-p", "pkg", "--example", "app"]);
+    assert_eq!(mixed.len(), 5);
+    assert_eq!(
+        all,
+        [
+            "examples/app",
+            "examples/libplugin.so",
+            "examples/tool",
+            "libsupport.so.1"
+        ]
+    );
+    assert_eq!(
+        named,
+        ["examples/app", "examples/libplugin.so", "libsupport.so.1"]
+    );
+    assert!(named_bytes < all_bytes && all_bytes < before);
+    eprintln!(
+        "example payload: mixed={before} bytes, --examples={all_bytes} bytes, --example app={named_bytes} bytes"
+    );
 }
 
 #[test]
