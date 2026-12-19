@@ -164,6 +164,8 @@ pub(crate) fn cargo_home() -> PathBuf {
 pub struct Norm {
     pub(crate) profile: String,
     pub(crate) target: String,
+    /// The profile is under `<target>/<triple>` rather than `<target>`.
+    pub(crate) split_target: bool,
     pub(crate) cargo: Option<String>,
     pub(crate) workspace: Option<String>,
     /// Resolved paths of a symlinked `registry` or `git` dir in the cargo
@@ -177,8 +179,49 @@ impl Norm {
         Norm::with_cargo_home(profile_dir, &cargo_home())
     }
     pub fn with_cargo_home(profile_dir: &Path, cargo_home: &Path) -> Option<Norm> {
+        Self::with_root(profile_dir, profile_dir.parent()?, cargo_home)
+    }
+
+    /// With an explicit target (even the host triple), Cargo puts target units
+    /// in `<root>/<triple>/<profile>` but host tools in `<root>/<profile>`.
+    /// Using `<root>/<triple>` as the cache's target left the host -L path in
+    /// every rustc key and the loader path in build-script keys. Require both
+    /// the exact triple and evidence of the sibling host profile: a custom
+    /// target directory may itself be named after a triple. Keep the full
+    /// profile for dep-info and use the common root for remaps and leak checks.
+    pub(crate) fn cargo_layout(
+        profile: &Path,
+        triple: Option<&str>,
+        has_host_profile: impl FnOnce(&Path) -> bool,
+    ) -> Option<Self> {
+        let parent = profile.parent()?;
+        if let Some(triple) = triple
+            && parent.file_name()?.to_str()? == triple
+            && !triple.ends_with(".json")
+            && let Some(root) = parent.parent()
+            && root.file_name().is_some()
+            && has_host_profile(&root.join(profile.file_name()?))
+        {
+            return Self::with_root(profile, root, &cargo_home());
+        }
+        Self::new(profile)
+    }
+
+    fn for_rustc(out_dir: &Path, triple: Option<&str>, args: &[String]) -> Option<Self> {
+        let profile = profile_dir(out_dir)?;
+        // Cargo's host_deps(unit) uses the same suffix in both the classic
+        // (`deps`) and per-unit (`build/<pkg>/<hash>/out`) layouts.
+        let suffix = out_dir.strip_prefix(&profile).ok()?;
+        Self::cargo_layout(&profile, triple, |host| {
+            let search = format!("dependency={}", host.join(suffix).display());
+            args.windows(2).any(|a| a[0] == "-L" && a[1] == search)
+                || args.iter().any(|a| a.strip_prefix("-L") == Some(&search))
+        })
+    }
+
+    fn with_root(profile_dir: &Path, target_dir: &Path, cargo_home: &Path) -> Option<Norm> {
         let profile = profile_dir.to_str()?.trim_end_matches('/').to_owned();
-        let target = profile_dir.parent()?.to_str()?.to_owned();
+        let target = target_dir.to_str()?.to_owned();
         if profile.len() < 2 || target.len() < 2 {
             return None;
         }
@@ -201,6 +244,7 @@ impl Norm {
         Some(Norm {
             profile,
             target,
+            split_target: profile_dir.parent()? != target_dir,
             cargo,
             workspace: None,
             aliases,
@@ -208,8 +252,14 @@ impl Norm {
     }
     pub fn norm_without_workspace(&self, s: &str) -> String {
         let mut s = if s.contains(&self.target) {
-            s.replace(&self.profile, PROFILE_TOKEN)
-                .replace(&self.target, TARGET_TOKEN)
+            let s = s.replace(&self.profile, PROFILE_TOKEN);
+            if self.split_target {
+                // Do not turn e.g. /work/target-sdk into a portable path just
+                // because we now recognize /work/target as the shared root.
+                replace_target_root(&s, &self.target)
+            } else {
+                s.replace(&self.target, TARGET_TOKEN)
+            }
         } else {
             s.to_owned()
         };
@@ -247,6 +297,27 @@ impl Norm {
         }
         s
     }
+}
+
+/// The common root occurs in search paths, loader path lists, and compiler
+/// prefix maps (`-ffile-prefix-map=<root>=...`). Keep lookalike names literal.
+fn replace_target_root(s: &str, root: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    let mut start = 0;
+    for (i, _) in s.match_indices(root) {
+        let end = i + root.len();
+        if let Some(&next) = s.as_bytes().get(end)
+            && !matches!(next, b'/' | b'=' | b':')
+            && !(cfg!(windows) && matches!(next, b'\\' | b';'))
+        {
+            continue;
+        }
+        result.push_str(&s[start..i]);
+        result.push_str(TARGET_TOKEN);
+        start = end;
+    }
+    result.push_str(&s[start..]);
+    result
 }
 
 /// Profile dir for a rustc `--out-dir`:
@@ -329,6 +400,7 @@ pub const REMAPPED_CARGO_HOME: &str = "/justrust-cargo-home";
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Shape {
     pub(crate) out_dir: String,
+    target: Option<String>,
     pub(crate) extra: String,
     pub(crate) crate_name: String,
 }
@@ -376,6 +448,10 @@ pub(crate) fn shape_with(args: &[String], allow_incremental: bool) -> Option<Sha
                 s.out_dir = next?.to_owned();
                 i += 1;
             }
+            "--target" => {
+                s.target = Some(next?.to_owned());
+                i += 1;
+            }
             "--crate-name" => {
                 s.crate_name = next?.to_owned();
                 i += 1;
@@ -403,6 +479,8 @@ pub(crate) fn shape_with(args: &[String], allow_incremental: bool) -> Option<Sha
                     }
                 } else if let Some(v) = a.strip_prefix("--out-dir=") {
                     s.out_dir = v.to_owned();
+                } else if let Some(v) = a.strip_prefix("--target=") {
+                    s.target = Some(v.to_owned());
                 } else if a.starts_with("--print") || a.starts_with("-o") && a.len() > 2 {
                     return None;
                 } else if let Some(v) = a.strip_prefix("-C") {
@@ -879,7 +957,7 @@ pub(crate) fn plan_with(
         None => std::env::current_dir().ok()?,
     };
     let out_dir = cwd.join(&s.out_dir);
-    let mut norm = Norm::new(&profile_dir(&out_dir)?)?;
+    let mut norm = Norm::for_rustc(&out_dir, s.target.as_deref(), &args)?;
     if local.as_ref().is_some_and(|l| l.portable) {
         norm.workspace = cwd
             .to_str()
@@ -893,6 +971,11 @@ pub(crate) fn plan_with(
 
     let mut h = H128::new();
     h.field(SCHEME.as_bytes());
+    if norm.split_target {
+        // The remap source and TARGET_TOKEN now cover both trees. Never
+        // reinterpret an old manifest, or invalidate ordinary host builds.
+        h.field(b"cargo-split-target-v1");
+    }
     h.field(rustc_version(real)?.as_bytes());
     h.field(norm.norm(cwd.to_str()?).as_bytes());
     key_args(&args, &norm, &cwd, &mut h)?;
@@ -2783,6 +2866,95 @@ mod tests {
             m.denorm(&a),
             "-L dependency=/b/other/justrust-slots/3/debug/deps"
         );
+    }
+
+    #[test]
+    fn explicit_target_keys_relocate_both_profiles_but_still_bind_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let triple = "x86_64-unknown-linux-gnu";
+        for (suffix, joined) in [
+            ("deps", false),
+            ("build/example/1234567890abcdef/out", true),
+        ] {
+            let plan = |name: &str, target: &str, opt: &str, content: &[u8]| {
+                let root = tmp.path().join(name);
+                let host = root.join("release");
+                let profile = root.join(target).join("release");
+                let out = profile.join(suffix);
+                let search = format!("dependency={}", host.join(suffix).display());
+                std::fs::create_dir_all(&host).unwrap();
+                let tool = host.join("libderive.so");
+                std::fs::write(&tool, content).unwrap();
+                let mut args = s(&[
+                    "--crate-name",
+                    "example",
+                    "src/lib.rs",
+                    "--crate-type=lib",
+                    "--emit=dep-info,metadata,link",
+                    "-Cextra-filename=-abcd",
+                    "--out-dir",
+                    out.to_str().unwrap(),
+                    "--extern",
+                    &format!("derive={}", tool.display()),
+                    opt,
+                ]);
+                if joined {
+                    args.extend([format!("--target={target}"), format!("-L{search}")]);
+                } else {
+                    args.extend(s(&["--target", target, "-L", &search]));
+                }
+                let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+                let env = [(
+                    "OUT_DIR".into(),
+                    profile.join("build/pkg/out").display().to_string(),
+                )];
+                plan_with(Path::new("rustc"), &args, &env, None).unwrap()
+            };
+            let a = plan("a", triple, "-Copt-level=3", b"one");
+            let b = plan("longer-b", triple, "-Copt-level=3", b"one");
+            assert_eq!(a.base, b.base, "{suffix}");
+            assert_eq!(Path::new(&a.norm.target), tmp.path().join("a"));
+            let adjacent = format!("native={}-sdk/lib", a.norm.target);
+            assert_eq!(a.norm.norm(&adjacent), adjacent);
+            assert_eq!(
+                b.norm.denorm(&a.norm.norm(a.out_dir.to_str().unwrap())),
+                b.out_dir.to_str().unwrap()
+            );
+            let host = tmp.path().join("a/release/libderive.so");
+            assert!(!target_refs_are_inputs(
+                host.as_os_str().as_encoded_bytes(),
+                &a.norm.target,
+                &[]
+            ));
+            assert_ne!(
+                a.base,
+                plan("c", "aarch64-unknown-linux-gnu", "-Copt-level=3", b"one").base
+            );
+            assert_ne!(a.base, plan("d", triple, "-Copt-level=2", b"one").base);
+            assert_ne!(a.base, plan("e", triple, "-Copt-level=3", b"two").base);
+        }
+    }
+
+    #[test]
+    fn explicit_target_needs_the_matching_cargo_host_search_dir() {
+        let target = "aarch64-unknown-linux-gnu";
+        let root = std::env::temp_dir().join("out");
+        let out = root.join(target).join("debug").join("deps");
+        let host = format!("dependency={}", root.join("debug").join("deps").display());
+        for (triple, args) in [
+            (None, s(&["-L", &host])),
+            (Some("other"), s(&["-L", &host])),
+            (Some(target), vec![]),
+            (Some(target), s(&["-L", &format!("{host}-other")])),
+            (
+                Some(target),
+                s(&["-L", &host.replace("dependency=", "native=")]),
+            ),
+        ] {
+            let norm = Norm::for_rustc(&out, triple, &args).unwrap();
+            assert!(!norm.split_target);
+            assert_eq!(norm.norm(&host), host);
+        }
     }
 
     #[test]

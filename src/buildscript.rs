@@ -338,7 +338,11 @@ fn add_path_maps(norm: &Norm) {
 fn plan(real: &Path, args: &[OsString]) -> Option<Plan> {
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR")?);
     let profile = depcache::build_script_profile_dir(&out_dir)?;
-    let norm = Norm::new(&profile)?;
+    // The script executable is a host unit even when OUT_DIR is for the
+    // target. TARGET alone is insufficient: Cargo also sets it on host runs.
+    let norm = Norm::cargo_layout(&profile, std::env::var("TARGET").ok().as_deref(), |host| {
+        real.parent().and_then(depcache::profile_dir).as_deref() == Some(host)
+    })?;
     let cwd = std::env::current_dir().ok()?;
     let cargo_home = cargo_home();
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
@@ -381,6 +385,9 @@ fn plan(real: &Path, args: &[OsString]) -> Option<Plan> {
         explain.push(format!("{name} {v}"));
     };
     field("scheme", SCHEME);
+    if norm.split_target {
+        field("layout", "cargo-split-target-v1");
+    }
     // Hermetic scripts: keyed by what they are built from, not the binary.
     // The binary embeds `env!("CARGO_MANIFEST_DIR")` (libsqlite3-sys prints
     // `cargo:include=<that>`) and string-table offsets shift with its

@@ -1,4 +1,4 @@
-//! Exercise bundled native archive invalidation through the real rustc shim.
+//! Exercise native and explicit-target cache behavior through the real shims.
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
@@ -32,6 +32,70 @@ struct Fixture(PathBuf);
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn explicit_target_script_relocates_host_loader_path_and_generated_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cargo = root.join("cargo-home");
+    let src = cargo.join("registry/src/fixture/example-1.0.0");
+    std::fs::create_dir_all(&src).unwrap();
+    let triple = "aarch64-unknown-linux-gnu";
+    for (dir, external, hit) in [
+        ("first", "v1", false),
+        ("second", "v1", true),
+        ("third", "v2", false),
+    ] {
+        let build = root.join(dir);
+        let host = build.join("release");
+        let real = host.join("build/example/0123456789abcdef/out/.jr-real-build_script_build");
+        let out = build
+            .join(triple)
+            .join("release/build/example/abcdef0123456789/out");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(
+            &real,
+            r#"#!/bin/sh
+set -eu
+echo cargo:rerun-if-env-changed=LD_LIBRARY_PATH
+echo "cargo:rustc-link-search=native=$OUT_DIR"
+printf '%s' "$LD_LIBRARY_PATH" > "$OUT_DIR/paths.txt"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let loader = format!("{}:/opt/{external}", host.display());
+        let output = success(
+            command(env!("CARGO_BIN_EXE_justrust"), &src)
+                .arg("__build-script")
+                .arg(&real)
+                .env("CARGO_HOME", &cargo)
+                .env("CARGO_MANIFEST_DIR", &src)
+                .env("CARGO_PKG_NAME", "example")
+                .env("TARGET", triple)
+                .env("OUT_DIR", &out)
+                .env("LD_LIBRARY_PATH", &loader)
+                .env("JUSTRUST_HOME", root.join("home"))
+                .env("JUSTRUST_RUN_DIR", root)
+                .env("JUSTRUST_PREBUILT", "0"),
+        );
+        let log = std::fs::read_to_string(root.join("scripts.jsonl")).unwrap();
+        let row: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(row["hit"], hit, "{dir}: {log}");
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains(&format!("native={}", out.display()))
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("paths.txt")).unwrap(),
+            loader
+        );
     }
 }
 
