@@ -66,6 +66,7 @@ struct Request {
     /// stream (`Frame::File::base`). Older hosts ignore it.
     #[serde(default)]
     anchors: bool,
+    /// Chunked full frames for builds and singleton selected test manifests.
     #[serde(default)]
     stream_full_v1: bool,
     /// Client understands aligned 8 KiB residual blocks with an output digest.
@@ -795,6 +796,11 @@ fn serve_selected_dir(
     Ok(())
 }
 
+fn valid_test_id(id: &str) -> bool {
+    id.strip_prefix("t1-")
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn produce_files(
     dir: &Path,
     req: &Request,
@@ -804,6 +810,10 @@ fn produce_files(
     emit: &mut dyn FnMut(Frame, std::fs::File) -> Result<()>,
 ) -> Result<()> {
     let have: BTreeMap<&str, &Have> = req.have.iter().map(|h| (h.name.as_str(), h)).collect();
+    // A singleton runs inline, so emit observes the encoder result. For multiple
+    // tests emit only hands a completed spool to the writer thread. Keep that
+    // pipeline even if all but one of the selected tests are already cached.
+    let stream_full = req.stream_full_v1 && (scratch.is_none() || files.len() == 1);
     // Files sent earlier in this stream: (name, size, host copy).
     let mut streamed: Vec<(String, u64, PathBuf)> = Vec::new();
     for (index, (name, m)) in files.into_iter().enumerate() {
@@ -835,7 +845,7 @@ fn produce_files(
         // Snapshot first: the build tree may be rewritten under us, and the
         // delta base must be exactly what was sent.
         let stream_scratch =
-            (scratch.is_none() && req.stream_full_v1 && !patch && m.len() >= stream::MIN_SIZE)
+            (scratch.is_none() && stream_full && !patch && m.len() >= stream::MIN_SIZE)
                 .then(|| TestScratch::new(sent_root))
                 .transpose()?;
         let snap = scratch.as_ref().or(stream_scratch.as_ref()).map_or_else(
@@ -874,10 +884,7 @@ fn produce_files(
             let prefix = format!("test-{scope:x}-");
             sent = s.0.join("basis");
             let _ = std::fs::remove_file(&sent);
-            if let Some(id) = offered.filter(|id| {
-                id.strip_prefix("t1-")
-                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            }) {
+            if let Some(id) = offered.filter(|id| valid_test_id(id)) {
                 // Pin the immutable published inode across concurrent eviction.
                 patch = std::fs::hard_link(sent_root.join(format!("{prefix}{id}")), &sent).is_ok();
             }
@@ -907,7 +914,20 @@ fn produce_files(
         } else {
             base.map(|(_, _, from)| from.as_path())
         };
-        if stream_scratch.is_some() && reference.is_none() {
+        // Publish the same snapshot for a completed stream or a spooled frame.
+        // Selected tests never advance a mutable build basis or its .id file.
+        let publish = |snap: PathBuf, sent: PathBuf| -> Result<PathBuf> {
+            if let Some(publication) = publication {
+                // Cache publication is optional. Never overwrite a published inode.
+                let _ = std::fs::hard_link(&snap, publication);
+                Ok(snap)
+            } else {
+                std::fs::rename(&snap, &sent)?;
+                std::fs::write(&sent_id, &rid)?;
+                Ok(sent)
+            }
+        };
+        if stream_full && reference.is_none() && m.len() >= stream::MIN_SIZE {
             let data = std::fs::File::open(&snap)?;
             let result = emit(
                 Frame::File {
@@ -926,9 +946,7 @@ fn produce_files(
             );
             match result {
                 Ok(()) => {
-                    std::fs::rename(&snap, &sent)?;
-                    std::fs::write(&sent_id, &rid)?;
-                    streamed.push((name, m.len(), sent));
+                    streamed.push((name, m.len(), publish(snap, sent)?));
                     continue;
                 }
                 Err(e) if e.is::<stream::BeforeHeader>() => (), // legacy encoder, same snapshot
@@ -1006,15 +1024,7 @@ fn produce_files(
             },
             data,
         )?;
-        if let Some(publication) = publication {
-            // Cache publication is optional. Never overwrite a published inode.
-            let _ = std::fs::hard_link(&snap, publication);
-            streamed.push((name, m.len(), snap));
-            continue;
-        }
-        std::fs::rename(&snap, &sent)?;
-        std::fs::write(&sent_id, &rid)?;
-        streamed.push((name, m.len(), sent));
+        streamed.push((name, m.len(), publish(snap, sent)?));
     }
     Ok(())
 }
@@ -1946,7 +1956,7 @@ fn fetch_inner(
         prediction_v1: !force_full
             && crate::procfs::meminfo().is_some_and(|mem| mem.available_mb >= 1024),
         prediction_v2: !force_full,
-        stream_full_v1: test_run.is_none(),
+        stream_full_v1: true,
         anchors: !force_full,
     };
     let mut child = start_request(&t, "", &req)?;
@@ -2061,7 +2071,11 @@ fn fetch_inner(
                             || base.is_some()
                             || prediction_v1
                             || prediction_v2
-                            || size < stream::MIN_SIZE)
+                            || size < stream::MIN_SIZE
+                            || (test_run.is_some()
+                                && (!valid_test_id(&id)
+                                    || !streamed.is_empty()
+                                    || selected.as_ref().is_none_or(|a| a.len() != 1))))
                     {
                         return Err(anyhow::anyhow!("unexpected streaming artifact")
                             .context(stream::TransferFailure));

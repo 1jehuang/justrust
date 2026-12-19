@@ -1,26 +1,54 @@
 //! Transfer regression tests, separate from platform/format validation fixtures.
 use super::*;
 
-#[test]
-fn artifact_requests_keep_the_run_mirror_across_daemons_and_retries() {
+const CLIENT_CHILD: &str = "JUSTRUST_TEST_ARTIFACT_CLIENT";
+
+// Isolate the client state and transport. Never contact a real host.
+fn run_artifact_client(root: &Path, test: &str, ssh: &str) {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    // Isolate both the old shared state and the transport. The fake SSH
-    // records the actual JSON and simulates a second daemon connecting
-    // between the delta and full transfer. Never contact a real host.
-    const CHILD: &str = "JUSTRUST_TEST_MIRROR_RECEIPT";
-    if std::env::var_os(CHILD).is_none() {
+    let script = |name: &str, body: &str| {
+        let file = root.join(name);
+        fs::write(&file, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    script("cargo", r#"echo '{"target_directory":"target"}'"#);
+    script("ssh", ssh);
+    fs::create_dir(root.join("remote")).unwrap();
+    fs::write(
+        root.join("remote/backend.json"),
+        r#"{"kind":"ssh","host":"fixture.invalid"}"#,
+    )
+    .unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("remote_artifacts::transfer_tests::{test}"),
+            "--nocapture",
+        ])
+        .current_dir(root)
+        .env(CLIENT_CHILD, "1")
+        .env("JUSTRUST_HOME", root)
+        .env("JUSTRUST_REAL_CARGO", root.join("cargo"))
+        .env("JUSTRUST_TOOLCHAIN", "system")
+        .env("PATH", root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn artifact_requests_keep_the_run_mirror_across_daemons_and_retries() {
+    use std::fs;
+
+    // Simulate a second daemon connecting between the delta and full transfer.
+    if std::env::var_os(CLIENT_CHILD).is_none() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let script = |name: &str, body: &str| {
-            let file = root.join(name);
-            fs::write(&file, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
-        };
-        script("cargo", r#"echo '{"target_directory":"target"}'"#);
-        script(
-            "ssh",
+        run_artifact_client(
+            root,
+            "artifact_requests_keep_the_run_mirror_across_daemons_and_retries",
             r#"
 if [ ! -f first ]; then
     /bin/cat > first
@@ -36,22 +64,6 @@ else
     echo '{"t":"End"}'
 fi"#,
         );
-        fs::create_dir(root.join("remote")).unwrap();
-        fs::write(
-            root.join("remote/backend.json"),
-            r#"{"kind":"ssh","host":"fixture.invalid"}"#,
-        )
-        .unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "remote_artifacts::transfer_tests::artifact_requests_keep_the_run_mirror_across_daemons_and_retries", "--nocapture"])
-            .current_dir(root)
-            .env(CHILD, "1")
-            .env("JUSTRUST_HOME", root)
-            .env("JUSTRUST_REAL_CARGO", root.join("cargo"))
-            .env("JUSTRUST_TOOLCHAIN", "system")
-            .env("PATH", root)
-            .output().unwrap();
-        assert!(output.status.success(), "{output:?}");
         let read =
             |name| serde_json::from_slice::<Request>(&fs::read(root.join(name)).unwrap()).unwrap();
         let (first, retry, tests) = (read("first"), read("retry"), read("tests"));
@@ -65,7 +77,7 @@ fi"#,
         assert_eq!(tests.cwd, cwd.to_str().unwrap());
         assert!(!tests.args.iter().any(|arg| arg.starts_with("--target-dir")));
         assert_eq!(tests.test_run.as_deref(), Some("run-2"));
-        assert!(tests.anchors);
+        assert!(tests.anchors && tests.stream_full_v1);
         return;
     }
 
@@ -444,6 +456,7 @@ fn legacy_request_and_frame_do_not_negotiate_prediction() {
         serde_json::from_str(r#"{"cwd":"/p","args":[],"start":0,"have":[],"anchors":true}"#)
             .unwrap();
     assert!(!req.prediction_v1);
+    assert!(!req.stream_full_v1);
     let frame: Frame = serde_json::from_str(
         r#"{"t":"File","name":"x","id":"i","mode":420,"size":1,"patch":true,"len":1}"#,
     )
@@ -874,17 +887,49 @@ impl Fixture {
         Self::decode(&wire)
     }
 
+    fn large_test() -> Self {
+        use object::macho::{CPU_TYPE_ARM64, MH_EXECUTE, PLATFORM_MACOS};
+
+        // A fixed test image, independent of the test runner's architecture or size.
+        let body = darwin_tests::image(CPU_TYPE_ARM64, PLATFORM_MACOS, MH_EXECUTE);
+        let mut f = Self::new("selected-full", &body);
+        f.req.test_run = Some("successful-run".into());
+        f.req.args = ["test", "--target=aarch64-apple-darwin", "--no-run"]
+            .map(String::from)
+            .to_vec();
+        f.req.stream_full_v1 = true;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(f.remote.join("app"))
+            .unwrap()
+            .set_len(stream::MIN_SIZE)
+            .unwrap();
+        f
+    }
+
+    fn selected(&self, name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "reason": "compiler-artifact", "profile": {"test": true},
+            "executable": self.remote.join(name)
+        })
+    }
+
+    fn header(reader: &mut impl BufRead) -> Frame {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
     fn decode(wire: &[u8]) -> Vec<(Frame, Vec<u8>)> {
         let mut reader = BufReader::new(wire);
         let mut frames = Vec::new();
         loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let frame: Frame = serde_json::from_str(&line).unwrap();
+            let frame = Self::header(&mut reader);
             let len = match &frame {
                 Frame::File { len, .. } => *len,
                 _ => 0,
             };
+            assert_ne!(len, stream::TAG, "expected a spooled frame");
             let mut data = vec![0; len as usize];
             reader.read_exact(&mut data).unwrap();
             let end = frame == Frame::End;
@@ -1102,6 +1147,185 @@ fn metadata_only_rebuild_eliminates_legacy_delta_payload() {
     let after: usize = fixture.frames().iter().map(|(_, data)| data.len()).sum();
     assert_eq!(after, 0);
     eprintln!("metadata-only artifact payload: legacy={before} bytes, exact-reuse={after} bytes");
+}
+
+#[test]
+fn selected_singleton_stream_preserves_identity_and_delta_bases() {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    if !available() {
+        return;
+    }
+    let mut f = Fixture::large_test();
+    let body = fs::read(&f.saved).unwrap();
+    let build_id = fs::read(&f.id_path).unwrap();
+    let src = f.remote.join("app");
+    let send = |req: &Request, out: &mut dyn Write, artifacts| {
+        serve_selected_dir(&f.remote, req, &f.sent, out, Some(artifacts))
+    };
+    let manifest = vec![f.selected("app")];
+    // A broken output during the stream cannot publish even a valid snapshot.
+    let mut short = [0; 1024];
+    assert!(send(&f.req, &mut &mut short[..], manifest.clone()).is_err());
+    assert_eq!(fs::read_dir(&f.sent).unwrap().count(), 2);
+
+    let mut wire = Vec::new();
+    send(&f.req, &mut wire, manifest.clone()).unwrap();
+    let mut input = wire.as_slice();
+    assert!(matches!(Fixture::header(&mut input), Frame::Hello { .. }));
+    assert_eq!(
+        Fixture::header(&mut input),
+        Frame::Selected {
+            artifacts: manifest.clone()
+        }
+    );
+    let Frame::File {
+        id,
+        len: stream::TAG,
+        patch: false,
+        base: None,
+        ..
+    } = Fixture::header(&mut input)
+    else {
+        panic!("expected a streamed singleton")
+    };
+    let scope = Sha256::digest(serde_json::to_vec(&(&f.req.cwd, &f.remote, "app")).unwrap());
+    let mut digest = Sha256::new();
+    digest.update(scope);
+    digest.update(0o755u32.to_le_bytes());
+    std::io::copy(&mut fs::File::open(&src).unwrap(), &mut digest).unwrap();
+    assert_eq!(id, format!("t1-{:x}", digest.finalize()));
+    let published = f.sent.join(format!("test-{scope:x}-{id}"));
+    let inode = published.metadata().unwrap().ino();
+    assert!(identical_artifact(&src, &published).unwrap());
+
+    let spooled = |req: &Request, artifacts| {
+        let mut wire = Vec::new();
+        send(req, &mut wire, artifacts).unwrap();
+        Fixture::decode(&wire)
+    };
+    f.req.stream_full_v1 = false;
+    assert!(matches!(&spooled(&f.req, manifest.clone())[2].0,
+        Frame::File { id: legacy, patch: false, len, .. } if *legacy == id && *len != stream::TAG));
+    f.req.stream_full_v1 = true;
+    fs::copy(&f.saved, f.remote.join("other")).unwrap();
+    let multiple = spooled(&f.req, vec![f.selected("app"), f.selected("other")]);
+    assert_eq!(multiple.len(), 5);
+    assert!(matches!(multiple[2].0, Frame::File { len, .. } if len != stream::TAG));
+    assert_eq!(published.metadata().unwrap().ino(), inode);
+    f.req.have[0].id = Some(id);
+    assert_eq!(spooled(&f.req, manifest.clone()).len(), 3, "exact reuse");
+    crate::sys::set_mode(&src, 0o700).unwrap();
+    assert!(matches!(spooled(&f.req, manifest)[2].0,
+        Frame::File { patch: true, len, mode: 0o700, .. } if len != stream::TAG));
+    assert_eq!(fs::read(&f.id_path).unwrap(), build_id);
+    assert_eq!(fs::read(&f.saved).unwrap(), body);
+}
+
+#[test]
+fn selected_stream_client_validation_and_encoder_fallback() {
+    use std::fs;
+    if std::env::var_os(CLIENT_CHILD).is_none() {
+        if !available() {
+            return;
+        }
+        let f = Fixture::large_test();
+        let mut wire = Vec::new();
+        serve_selected_dir(
+            &f.remote,
+            &f.req,
+            &f.sent,
+            &mut wire,
+            Some(vec![f.selected("app")]),
+        )
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("wire"), wire).unwrap();
+        run_artifact_client(
+            root,
+            "selected_stream_client_validation_and_encoder_fallback",
+            "/bin/cat > request\n/bin/cat response",
+        );
+        assert!(identical_artifact(&f.remote.join("app"), &root.join("target/app")).unwrap());
+        return;
+    }
+
+    let wire = fs::read("wire").unwrap();
+    let mut input = wire.as_slice();
+    let hello = Fixture::header(&mut input);
+    let Frame::Selected { artifacts } = Fixture::header(&mut input) else {
+        panic!("missing manifest")
+    };
+    let mut original = input;
+    let mut bad_id = Fixture::header(&mut input);
+    let file = Fixture::header(&mut original);
+    let fetch = |artifacts, file: &Frame, payload: &[u8], target: &str| {
+        let mut response = Vec::new();
+        write_frame(&mut response, &hello, &[]).unwrap();
+        write_frame(&mut response, &Frame::Selected { artifacts }, &[]).unwrap();
+        write_frame(&mut response, file, payload).unwrap();
+        fs::write("response", response).unwrap();
+        fetch_tests(
+            &["test", "--target", target, "--no-run"].map(String::from),
+            0.,
+            "successful-run",
+            "",
+        )
+    };
+    fs::create_dir("target").unwrap();
+    fs::write("target/app", b"old").unwrap();
+    let arm = "aarch64-apple-darwin";
+    if let Frame::File { id, .. } = &mut bad_id {
+        *id = "t1-not-a-digest".into();
+    }
+    let mut trailer = input;
+    std::io::copy(
+        &mut stream::Chunks::new(&mut trailer, stream::MIN_SIZE).unwrap(),
+        &mut std::io::sink(),
+    )
+    .unwrap();
+    let short = &input[..input.len() - trailer.len() - 1];
+    for result in [
+        fetch(artifacts.clone(), &bad_id, input, arm),
+        fetch(
+            [artifacts.clone(), artifacts.clone()].concat(),
+            &file,
+            input,
+            arm,
+        ),
+        fetch(artifacts.clone(), &file, short, arm),
+        fetch(artifacts.clone(), &file, input, "x86_64-apple-darwin"),
+    ] {
+        assert!(result.unwrap_err().is::<stream::TransferFailure>());
+    }
+    assert_eq!(fs::read("target/app").unwrap(), b"old");
+    fetch(artifacts.clone(), &file, input, arm).unwrap();
+
+    // This child's PATH has only our SSH/Cargo scripts. BeforeHeader must
+    // fall back to bundled encoding with the very same selected identity.
+    let req: Request = serde_json::from_slice(&fs::read("request").unwrap()).unwrap();
+    assert!(req.stream_full_v1);
+    let Frame::Hello { dir, .. } = hello else {
+        panic!("missing hello")
+    };
+    let Frame::File { id, .. } = file else {
+        panic!("missing file")
+    };
+    let mut fallback = Vec::new();
+    fs::create_dir("sent").unwrap();
+    serve_selected_dir(
+        Path::new(&dir),
+        &req,
+        Path::new("sent"),
+        &mut fallback,
+        Some(artifacts),
+    )
+    .unwrap();
+    assert!(matches!(&Fixture::decode(&fallback)[2].0,
+        Frame::File { id: legacy, patch: false, .. } if *legacy == id));
 }
 
 #[test]
