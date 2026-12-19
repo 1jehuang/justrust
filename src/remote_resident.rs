@@ -6,7 +6,18 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-pub(super) fn eligible(cwd: &Path, args: &[String], env: &[(String, String)]) -> bool {
+struct Inputs<'a> {
+    env: &'a [(String, String)],
+    edits: &'a super::SourceEdits,
+    workspace: Option<&'a Path>,
+}
+
+pub(super) fn eligible(
+    cwd: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    edits: &super::SourceEdits,
+) -> bool {
     let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
     let mode = get("JUSTRUST_CARGO_RESIDENT");
     if get("JUSTRUST_CARGO_RESIDENT_DIR").is_some()
@@ -36,20 +47,21 @@ pub(super) fn eligible(cwd: &Path, args: &[String], env: &[(String, String)]) ->
     if matches!(mode, Some("1" | "on" | "true" | "yes" | "serial")) {
         return true;
     }
+    let inputs = Inputs {
+        env,
+        edits,
+        workspace: target
+            .parent()
+            .filter(|_| get("CARGO_TARGET_DIR").is_none()),
+    };
     match args.first().map(String::as_str) {
-        Some("check") => candidate(cwd, &target, &args[1..], true, env),
-        Some("test") => candidate(cwd, &target, &args[1..], false, env),
+        Some("check") => candidate(cwd, &target, &args[1..], true, &inputs),
+        Some("test") => candidate(cwd, &target, &args[1..], false, &inputs),
         _ => true,
     }
 }
 
-fn candidate(
-    cwd: &Path,
-    target: &Path,
-    args: &[String],
-    check: bool,
-    env: &[(String, String)],
-) -> bool {
+fn candidate(cwd: &Path, target: &Path, args: &[String], check: bool, inputs: &Inputs<'_>) -> bool {
     // Cold fan-out bypasses both caches and the parallel frontend for the
     // sake of starting a serial compiler per workspace unit. A prior build
     // of a different package or kind doesn't make that work warm.
@@ -112,7 +124,7 @@ fn candidate(
     } else {
         WarmTarget::LibTest
     };
-    warm_unit(&debug.join("build"), pkg, kind, env) != Some(false)
+    warm_unit(&debug.join("build"), pkg, kind, inputs) != Some(false)
         || entries(&target.join("justrust-slots"), 32).is_none_or(|slots| {
             slots
                 .iter()
@@ -160,12 +172,7 @@ enum WarmTarget {
 }
 
 // Keep the previous warm-target policy on ambiguous feature sets or layouts.
-fn warm_unit(
-    build: &Path,
-    package: &str,
-    kind: WarmTarget,
-    env: &[(String, String)],
-) -> Option<bool> {
+fn warm_unit(build: &Path, package: &str, kind: WarmTarget, inputs: &Inputs<'_>) -> Option<bool> {
     let mut test = None;
     let mut library = None;
     for unit in entries(&build.join(package), 32)? {
@@ -195,7 +202,7 @@ fn warm_unit(
                     if base.with_extension("rmeta").is_file()
                         && !base.with_extension("rlib").try_exists().ok()?
                     {
-                        return Some(!upstream_rerun(build, &entry.path(), env));
+                        return Some(!upstream_rerun(build, &entry.path(), inputs));
                     }
                 }
                 continue;
@@ -220,7 +227,7 @@ fn warm_unit(
     let Some((test, name)) = test else {
         return Some(false);
     };
-    if upstream_rerun(build, &test, env) {
+    if upstream_rerun(build, &test, inputs) {
         return Some(false);
     }
     let Some(library) = library else {
@@ -261,17 +268,39 @@ fn warm_unit(
     Some(true)
 }
 
-// A direct dependency's build script can invalidate an otherwise warm leaf
-// (e.g. a new revision embedded by the workspace's version crate). The linked
-// libraries cannot park, and changing an extern changes the leaf's session
-// key. Look only at forwarded variables, never the agent's own environment.
-fn upstream_rerun(build: &Path, leaf: &Path, env: &[(String, String)]) -> bool {
-    if env.is_empty() {
+// Direct dependency edits invalidate an otherwise warm leaf. Linked libraries
+// cannot park, and changing an extern changes the leaf's session key. Never
+// walk the source tree: use the bounded set of recent mirror edits, resolving
+// package names only for writes newer than this unit's last successful build.
+fn upstream_rerun(build: &Path, stamp_path: &Path, inputs: &Inputs<'_>) -> bool {
+    if inputs.env.is_empty() && inputs.edits.is_empty() {
         return false;
     }
-    let Some(leaf) = fingerprint(leaf) else {
+    let Some(leaf) = fingerprint(stamp_path) else {
         return false;
     };
+    if let Some(root) = inputs.workspace
+        && !inputs.edits.is_empty()
+        && let Ok(built) = stamp_path.metadata().and_then(|m| m.modified())
+    {
+        for (when, dir) in inputs.edits.iter().rev() {
+            if *when > built
+                && dir.starts_with(root)
+                && let Some(name) = current_package(dir)
+                && simple_name(&name)
+            {
+                let krate = name.replace('-', "_");
+                if leaf.deps.iter().any(|dep| dep.1 == krate) {
+                    return true;
+                }
+            }
+        }
+    }
+    if inputs.env.is_empty() {
+        return false;
+    }
+    // Build scripts can also trigger the cascade (e.g. a new revision in a
+    // version crate). Only inspect forwarded variables, not the agent's env.
     let mut remaining = 128;
     for (id, dep, _, hash) in leaf.deps.into_iter().take(96) {
         if remaining == 0 || !simple_name(&dep) {
@@ -292,7 +321,7 @@ fn upstream_rerun(build: &Path, leaf: &Path, env: &[(String, String)]) -> bool {
             let Some(run_hash) = stamp(&run) else {
                 continue;
             };
-            if !script_env_changed(&run, env) {
+            if !script_env_changed(&run, inputs.env) {
                 continue;
             }
             // There can be scripts for different feature sets or profiles in
@@ -377,6 +406,10 @@ fn fingerprint(path: &Path) -> Option<Fingerprint> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn eligible(cwd: &Path, args: &[String], env: &[(String, String)]) -> bool {
+        super::eligible(cwd, args, env, &Default::default())
+    }
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()
@@ -549,6 +582,60 @@ mod tests {
             "",
         );
         assert!(eligible(root, &request, &[])); // ambiguous linked tests
+    }
+
+    #[test]
+    fn edits_only_demote_newer_direct_dependencies_of_this_workspace() {
+        use super::super::{SourceEdits, note_edit};
+        let tmp = workspace();
+        let root = tmp.path();
+        let other = workspace();
+        let leaf = unit(
+            root,
+            "leaf",
+            "1111111111111111",
+            true,
+            "0100000000000000",
+            r#"[87,"upstream_lib",false,1]"#,
+        );
+        let built = leaf.metadata().unwrap().modified().unwrap();
+        let request = args("test -p leaf --lib");
+        let mut edits = SourceEdits::new();
+        let modified = |dir: &Path, pkg: &str| {
+            let parent = dir.join(pkg);
+            fs::create_dir_all(parent.join("src")).unwrap();
+            fs::write(
+                parent.join("Cargo.toml"),
+                format!("[package]\nname='{pkg}'\n"),
+            )
+            .unwrap();
+            parent.join("src/mod.rs")
+        };
+        for path in [
+            modified(root, "leaf"),
+            modified(root, "unrelated"),
+            modified(other.path(), "upstream-lib"),
+        ] {
+            note_edit(&mut edits, &path);
+            edits.back_mut().unwrap().0 = built + std::time::Duration::from_secs(1);
+        }
+        assert!(super::eligible(root, &request, &[], &edits));
+        let changed = modified(root, "upstream-lib");
+        note_edit(&mut edits, &changed.with_extension("md"));
+        assert_eq!(edits.len(), 3);
+        note_edit(&mut edits, &changed);
+        note_edit(&mut edits, &changed.with_file_name("lib.rs"));
+        assert_eq!(edits.len(), 4);
+        edits.back_mut().unwrap().0 = built + std::time::Duration::from_secs(1);
+        assert!(!super::eligible(root, &request, &[], &edits));
+        let force = [("JUSTRUST_CARGO_RESIDENT".into(), "on".into())];
+        assert!(super::eligible(root, &request, &force, &edits));
+        edits.back_mut().unwrap().0 = built;
+        assert!(super::eligible(root, &request, &[], &edits));
+        for i in 0..32 {
+            note_edit(&mut edits, &root.join(format!("{i}/a.rs")));
+        }
+        assert_eq!(edits.len(), 16);
     }
 
     #[test]

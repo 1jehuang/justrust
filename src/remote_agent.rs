@@ -41,6 +41,24 @@ struct RunStatus {
 
 type Out = Arc<Mutex<Box<dyn Write + Send>>>;
 
+// Performance hints only, scoped to this one agent connection. Do not drain
+// them on Run: different packages can build concurrently from the same tree.
+type SourceEdits = std::collections::VecDeque<(std::time::SystemTime, PathBuf)>;
+
+fn note_edit(edits: &mut SourceEdits, path: &Path) {
+    if cfg!(target_os = "linux")
+        && path.extension().is_some_and(|ext| ext == "rs")
+        && path.as_os_str().len() <= 4096
+        && let Some(dir) = path.parent()
+    {
+        edits.retain(|(_, prev)| prev != dir);
+        if edits.len() == 16 {
+            edits.pop_front();
+        }
+        edits.push_back((std::time::SystemTime::now(), dir.to_owned()));
+    }
+}
+
 /// Process groups of runs in flight, for the signal handler: a killed
 /// agent (`pkill`, a dropped session's SIGHUP) takes its builds with it
 /// instead of leaving them to hold the cargo lock against the next agent.
@@ -354,6 +372,7 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
     // Source checkpoints this connection wrote or verified
     // (`remote_checkpoint`): only its own frames may change those roots.
     let mut held: HashMap<PathBuf, crate::remote_checkpoint::Held> = HashMap::new();
+    let mut edits = SourceEdits::new();
     let res = loop {
         let (msg, payload) = match read_frame(&mut input) {
             Ok(Some(f)) => f,
@@ -366,7 +385,9 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
         let sync_run = matches!(&msg, Msg::RunSync { .. });
         // Saved mirror state of the root no longer describes the tree.
         if let Msg::Write { path, .. } | Msg::Delete { path } = &msg {
-            crate::remote_checkpoint::invalidate_above(&at(path), &held);
+            let path = at(path);
+            crate::remote_checkpoint::invalidate_above(&path, &held);
+            note_edit(&mut edits, &path);
         }
         match msg {
             Msg::Write { path, mode } => match write_atomic(&at(&path), &payload, mode) {
@@ -536,6 +557,7 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
                 let pids = pids.clone();
                 let cwd = at(&cwd);
                 let executable = executable.clone();
+                let edits = edits.clone();
                 // Register before spawning the worker: an immediate Cancel
                 // must survive the window before its process has a PID.
                 pids.lock().unwrap().insert(id, RunStatus::default());
@@ -592,8 +614,17 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
                         }
                     };
                     let prepared = received.elapsed();
-                    let result =
-                        start_run(&executable, id, &cwd, &args, &env, &run_id, &out, &pids);
+                    let result = start_run(
+                        &executable,
+                        id,
+                        &cwd,
+                        &args,
+                        &env,
+                        &run_id,
+                        &out,
+                        &pids,
+                        &edits,
+                    );
                     let executed = received.elapsed();
                     let publication = publishing.read().unwrap_or_else(|p| p.into_inner());
                     // Keep the build lock and durable uncertainty marker live through
@@ -1107,6 +1138,7 @@ fn start_run(
     run_id: &str,
     out: &Out,
     pids: &Arc<Mutex<HashMap<u64, RunStatus>>>,
+    edits: &SourceEdits,
 ) -> Result<i32> {
     #[cfg(target_os = "linux")]
     let canonical_mount = bwrap_canonical_mount(cwd, env);
@@ -1245,7 +1277,7 @@ fn start_run(
     // for warm candidates on our own toolchain. The worker owns the sockets.
     if selected_jr_toolchain
         && matches!(args.first().map(String::as_str), Some("check" | "test"))
-        && let Some(dir) = hosted_warm_resident_dir(cwd, args, env)
+        && let Some(dir) = hosted_warm_resident_dir(cwd, args, env, edits)
     {
         c.env("JUSTRUST_CARGO_RESIDENT_DIR", dir);
         // Disable jr-cargo daemon when using resident rustc so the worker socket
@@ -1497,15 +1529,16 @@ fn hosted_warm_resident_dir(
     cwd: &Path,
     args: &[String],
     env: &[(String, String)],
+    edits: &SourceEdits,
 ) -> Option<PathBuf> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (cwd, args, env);
+        let _ = (cwd, args, env, edits);
         None
     }
     #[cfg(target_os = "linux")]
     {
-        if !resident::eligible(cwd, args, env) {
+        if !resident::eligible(cwd, args, env, edits) {
             return None;
         }
         let dir = crate::paths::home().ok()?.join("resident-cargo");
