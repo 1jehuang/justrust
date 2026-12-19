@@ -33,18 +33,20 @@ pub(super) fn eligible(cwd: &Path, args: &[String], env: &[(String, String)]) ->
     {
         return false;
     }
-    if args.first().is_none_or(|s| s != "test")
-        || matches!(mode, Some("1" | "on" | "true" | "yes" | "serial"))
-    {
+    if matches!(mode, Some("1" | "on" | "true" | "yes" | "serial")) {
         return true;
     }
-    test_candidate(&target, &args[1..])
+    match args.first().map(String::as_str) {
+        Some("check") => candidate(cwd, &target, &args[1..], true),
+        Some("test") => candidate(cwd, &target, &args[1..], false),
+        _ => true,
+    }
 }
 
-fn test_candidate(target: &Path, args: &[String]) -> bool {
-    // A prior check or an unrelated package's test is not a warm test build.
-    // Do not start one resident process per linked workspace library: none
-    // of those can park, and taking the native route bypasses the depcache.
+fn candidate(cwd: &Path, target: &Path, args: &[String], check: bool) -> bool {
+    // Cold fan-out bypasses both caches and the parallel frontend for the
+    // sake of starting a serial compiler per workspace unit. A prior build
+    // of a different package or kind doesn't make that work warm.
     let mut package = None;
     let mut lib = false;
     let mut standard = true;
@@ -52,6 +54,10 @@ fn test_candidate(target: &Path, args: &[String]) -> bool {
     while let Some(arg) = iter.next() {
         let name = match arg {
             "--workspace" | "--all" | "--all-targets" | "--tests" => return false,
+            // jr-cargo refuses resident rustc for explicit targets. Don't
+            // give up the shim's caches when the target can't park anyway.
+            "--target" => return false,
+            a if a.starts_with("--target=") => return false,
             "--lib" => {
                 lib = true;
                 continue;
@@ -81,7 +87,11 @@ fn test_candidate(target: &Path, args: &[String]) -> bool {
         }
         package = name;
     }
-    let Some(pkg) = package.filter(|p| standard && lib && simple_name(p)) else {
+    if !(standard && (lib || check)) {
+        return true;
+    }
+    let inferred = package.is_none().then(|| current_package(cwd)).flatten();
+    let Some(pkg) = package.or(inferred.as_deref()).filter(|p| simple_name(p)) else {
         return true;
     };
     let debug = target.join("debug");
@@ -91,12 +101,32 @@ fn test_candidate(target: &Path, args: &[String]) -> bool {
     // The recorder picks a slot *after* this decision. Do not demote an
     // existing private edit loop just because the shared target is cold.
     // An empty slots directory is normal on non-reflink hosts.
-    warm_lib(&debug.join("build"), pkg) != Some(false)
+    let kind = if check {
+        WarmTarget::Check { lib_only: lib }
+    } else {
+        WarmTarget::LibTest
+    };
+    warm_unit(&debug.join("build"), pkg, kind) != Some(false)
         || entries(&target.join("justrust-slots"), 32).is_none_or(|slots| {
             slots
                 .iter()
                 .any(|s| s.path().join("debug/build").join(pkg).is_dir())
         })
+}
+
+// Only a hint for plain requests without -p. Never invoke Cargo to resolve a
+// virtual workspace, or look past the nearest manifest to guess its package.
+fn current_package(cwd: &Path) -> Option<String> {
+    let manifest = cwd
+        .ancestors()
+        .map(|dir| dir.join("Cargo.toml"))
+        .find(|p| p.is_file())?;
+    let bytes = read(&manifest, 64 << 10)?;
+    let table = std::str::from_utf8(&bytes)
+        .ok()?
+        .parse::<toml::Table>()
+        .ok()?;
+    Some(table.get("package")?.get("name")?.as_str()?.to_owned())
 }
 
 fn simple_name(name: &str) -> bool {
@@ -118,8 +148,13 @@ fn entries(dir: &Path, limit: usize) -> Option<Vec<fs::DirEntry>> {
     (entries.len() <= limit).then_some(entries)
 }
 
+enum WarmTarget {
+    Check { lib_only: bool },
+    LibTest,
+}
+
 // Keep the previous warm-target policy on ambiguous feature sets or layouts.
-fn warm_lib(build: &Path, package: &str) -> Option<bool> {
+fn warm_unit(build: &Path, package: &str, kind: WarmTarget) -> Option<bool> {
     let mut test = None;
     let mut library = None;
     for unit in entries(&build.join(package), 32)? {
@@ -134,6 +169,26 @@ fn warm_lib(build: &Path, package: &str) -> Option<bool> {
         for entry in entries(&fp, 16)? {
             let filename = entry.file_name();
             let file = filename.to_str()?;
+            if let WarmTarget::Check { lib_only } = kind {
+                // A linked library has the same lib-<name> stamp AND an
+                // .rmeta. Only the check unit leaves metadata without an
+                // .rlib. Checked binaries also emit a (zero-byte) .rmeta.
+                let name = match file.strip_prefix("lib-") {
+                    Some(name) => Some(name),
+                    None if !lib_only => file.strip_prefix("bin-"),
+                    None => None,
+                };
+                if let Some(name) = name.filter(|s| simple_name(s)) {
+                    let name = name.replace('-', "_");
+                    let base = unit.join(format!("out/lib{name}-{hash}"));
+                    if base.with_extension("rmeta").is_file()
+                        && !base.with_extension("rlib").try_exists().ok()?
+                    {
+                        return Some(true);
+                    }
+                }
+                continue;
+            }
             if let Some(name) = file.strip_prefix("test-lib-").filter(|s| simple_name(s))
                 && unit.join(format!("out/{name}-{hash}")).is_file()
             {
@@ -417,11 +472,91 @@ mod tests {
     }
 
     #[test]
+    fn a_test_or_rlib_does_not_prime_a_check() {
+        let tmp = workspace();
+        let root = tmp.path();
+        let requests = [
+            "check -p my-lib",
+            "check --package=my-lib --lib --locked",
+            "check -q -pmy-lib --offline",
+        ];
+        for pkg in ["other", "my-lib"] {
+            unit(root, pkg, "1111111111111111", true, "0100000000000000", "");
+            unit(root, pkg, "2222222222222222", false, "0200000000000000", "");
+            let out = root.join(format!("target/debug/build/{pkg}/2222222222222222/out"));
+            let name = format!("lib{}-2222222222222222", pkg.replace('-', "_"));
+            fs::write(out.join(format!("{name}.rmeta")), "metadata").unwrap();
+            if pkg == "other" {
+                fs::remove_file(out.join(format!("{name}.rlib"))).unwrap();
+            }
+        }
+        assert!(eligible(root, &args("check -p other"), &[]));
+        assert!(eligible(root, &args("test -p my-lib --lib"), &[]));
+        for request in requests {
+            assert!(!eligible(root, &args(request), &[]), "{request}");
+        }
+        // Cargo package name and library name need not agree.
+        let dir = root.join("target/debug/build/my-lib/3333333333333333");
+        fs::create_dir_all(dir.join("fingerprint")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join("fingerprint/lib-custom"), "0300000000000000").unwrap();
+        fs::write(dir.join("out/libcustom-3333333333333333.rmeta"), "m").unwrap();
+        for request in requests {
+            assert!(eligible(root, &args(request), &[]), "{request}");
+        }
+    }
+
+    #[test]
+    fn implicit_package_uses_nearest_manifest_and_check_kind() {
+        let tmp = workspace();
+        let root = tmp.path();
+        let cwd = root.join("crates/tool/src");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let manifest = cwd.parent().unwrap().join("Cargo.toml");
+        fs::write(&manifest, "[package]\nname = 'tool'\n").unwrap();
+        assert!(eligible(root, &args("check"), &[])); // virtual root
+        assert!(!eligible(&cwd, &args("check -q"), &[]));
+        assert!(!eligible(&cwd, &args("test --lib"), &[]));
+        let dir = root.join("target/debug/build/tool/1111111111111111");
+        fs::create_dir_all(dir.join("fingerprint")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join("fingerprint/bin-my-tool"), "0100000000000000").unwrap();
+        fs::write(dir.join("out/libmy_tool-1111111111111111.rmeta"), "").unwrap();
+        assert!(eligible(&cwd, &args("check -q"), &[]));
+        assert!(!eligible(&cwd, &args("check --lib"), &[]));
+        assert!(!eligible(&cwd, &args("test --lib"), &[]));
+        unit(
+            root,
+            "tool",
+            "2222222222222222",
+            true,
+            "0200000000000000",
+            "",
+        );
+        assert!(eligible(&cwd, &args("test --lib -- --target=x"), &[]));
+        fs::write(&manifest, "[package]\nname = 'other'\n").unwrap();
+        assert!(!eligible(&cwd, &args("check"), &[]));
+        fs::write(
+            &manifest,
+            "[package]\nname = 'other'\n".to_owned() + &" ".repeat(64 << 10),
+        )
+        .unwrap();
+        assert!(eligible(&cwd, &args("check"), &[]));
+    }
+
+    #[test]
     fn warm_checks_overrides_and_nonstandard_requests() {
         let tmp = workspace();
         let root = tmp.path();
         let mode = |s: &str| [("JUSTRUST_CARGO_RESIDENT".to_owned(), s.to_owned())];
         for line in [
+            "check --workspace --tests",
+            "check --all-targets",
+            "check -p a -p b",
+            "check --lib --package a",
+            "check --target=x86_64-unknown-linux-gnu",
+            "test -p a --target aarch64-unknown-linux-gnu",
             "test --workspace --lib",
             "test --all-features --workspace --lib",
             "test --all-targets",
@@ -436,7 +571,9 @@ mod tests {
             assert!(eligible(root, &request, &mode("serial")));
         }
         for line in [
-            "check --workspace --tests",
+            "check --manifest-path elsewhere/Cargo.toml",
+            "check --lib --release -p a",
+            "check --target-dir other -p a",
             "test -p a --test suite",
             "test -p a --lib --target-dir elsewhere",
             "test --lib",
