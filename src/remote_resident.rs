@@ -67,6 +67,7 @@ fn candidate(cwd: &Path, target: &Path, args: &[String], check: bool, inputs: &I
     // of a different package or kind doesn't make that work warm.
     let mut package = None;
     let mut lib = false;
+    let mut named_test = None;
     let mut standard = true;
     let mut iter = args.iter().map(String::as_str).take_while(|a| *a != "--");
     while let Some(arg) = iter.next() {
@@ -78,6 +79,23 @@ fn candidate(cwd: &Path, target: &Path, args: &[String], check: bool, inputs: &I
             a if a.starts_with("--target=") => return false,
             "--lib" => {
                 lib = true;
+                continue;
+            }
+            a if !check && matches!(a.split('=').next(), Some("--test" | "--bin")) => {
+                let (flag, name) = match a.split_once('=') {
+                    Some(parts) => parts,
+                    None => (a, iter.next().unwrap_or_default()),
+                };
+                let prefix = match flag {
+                    "--test" => "test-integration-test-",
+                    _ => "test-bin-",
+                };
+                if named_test.replace((prefix, name)).is_some()
+                    || name.starts_with('-')
+                    || !simple_name(name)
+                {
+                    standard = false;
+                }
                 continue;
             }
             "-p" | "--package" => iter.next(),
@@ -105,9 +123,13 @@ fn candidate(cwd: &Path, target: &Path, args: &[String], check: bool, inputs: &I
         }
         package = name;
     }
-    if !(standard && (lib || check)) {
-        return true;
-    }
+    let kind = match (check, lib, named_test) {
+        _ if !standard => return true,
+        (true, lib_only, None) => WarmTarget::Check { lib_only },
+        (false, true, None) => WarmTarget::LibTest,
+        (false, false, Some((prefix, name))) => WarmTarget::NamedTest { prefix, name },
+        _ => return true,
+    };
     let inferred = package.is_none().then(|| current_package(cwd)).flatten();
     let Some(pkg) = package.or(inferred.as_deref()).filter(|p| simple_name(p)) else {
         return true;
@@ -120,11 +142,6 @@ fn candidate(cwd: &Path, target: &Path, args: &[String], check: bool, inputs: &I
     // if any possible target is warm or ambiguous, but a private directory
     // alone doesn't make an invalidated dependency chain warm. Bound the
     // extra fingerprint work to the default four slots.
-    let kind = if check {
-        WarmTarget::Check { lib_only: lib }
-    } else {
-        WarmTarget::LibTest
-    };
     warm_unit(&debug.join("build"), pkg, kind, inputs) != Some(false)
         || entries(&target.join("justrust-slots"), 32).is_none_or(|slots| {
             slots
@@ -175,13 +192,19 @@ fn entries(dir: &Path, limit: usize) -> Option<Vec<fs::DirEntry>> {
 }
 
 #[derive(Clone, Copy)]
-enum WarmTarget {
+enum WarmTarget<'a> {
     Check { lib_only: bool },
     LibTest,
+    NamedTest { prefix: &'static str, name: &'a str },
 }
 
 // Keep the previous warm-target policy on ambiguous feature sets or layouts.
-fn warm_unit(build: &Path, package: &str, kind: WarmTarget, inputs: &Inputs<'_>) -> Option<bool> {
+fn warm_unit(
+    build: &Path,
+    package: &str,
+    kind: WarmTarget<'_>,
+    inputs: &Inputs<'_>,
+) -> Option<bool> {
     let mut test = None;
     let mut library = None;
     for unit in entries(&build.join(package), 32)? {
@@ -191,6 +214,19 @@ fn warm_unit(build: &Path, package: &str, kind: WarmTarget, inputs: &Inputs<'_>)
         let unit = unit.path();
         let hash = unit.file_name()?.to_str()?;
         let fp = unit.join("fingerprint");
+        if let WarmTarget::NamedTest { prefix, name } = kind {
+            // Cargo stamps the target's literal name, but rustc links the
+            // crate name. A check leaves a stamp without a test executable.
+            // Unlike a lib test, the package's own rlib is an expected input.
+            if fp.join(format!("{prefix}{name}")).is_file()
+                && unit
+                    .join(format!("out/{}-{hash}", name.replace('-', "_")))
+                    .is_file()
+            {
+                return Some(true);
+            }
+            continue;
+        }
         // [lib].name need not match the package. A check also leaves a
         // test-lib fingerprint, but no corresponding linked executable.
         for entry in entries(&fp, 16)? {
@@ -507,6 +543,46 @@ mod tests {
         )
         .unwrap();
         assert!(!eligible(&cwd, &args(requests[0]), &[]));
+    }
+
+    #[test]
+    fn a_named_test_needs_its_own_linked_unit() {
+        let tmp = workspace();
+        let root = tmp.path();
+        fs::write(root.join("Cargo.toml"), "[package]\nname='pkg'\n").unwrap();
+        let stamp = unit(
+            root,
+            "pkg",
+            "1111111111111111",
+            true,
+            "0100000000000000",
+            "",
+        );
+        let fp = stamp.parent().unwrap();
+        let requests = [
+            args("test --test api-test -p pkg -- --bin other"),
+            args("test --package=pkg --test=api-test --locked"),
+            crate::remote_build::compile_only_args(&args("test --test api-test --no-run")),
+        ];
+        let binary = args("test -ppkg --bin=api-test");
+        let test = fp.join("test-integration-test-api-test");
+        fs::write(&test, "0200000000000000").unwrap();
+        for request in &requests {
+            assert!(!eligible(root, request, &[])); // stamp alone, no executable
+        }
+        fs::write(fp.join("../out/api_test-1111111111111111"), "linked").unwrap();
+        for request in &requests {
+            assert!(eligible(root, request, &[]));
+        }
+        assert!(!eligible(root, &args("test --test other"), &[]));
+        assert!(!eligible(root, &binary, &[]));
+        fs::rename(test, fp.join("test-bin-api-test")).unwrap();
+        assert!(eligible(root, &binary, &[]));
+        let slot = root.join("target/justrust-slots/1/debug");
+        fs::create_dir_all(&slot).unwrap();
+        fs::rename(root.join("target/debug/build"), slot.join("build")).unwrap();
+        assert!(eligible(root, &args("test --bin api-test"), &[]));
+        assert!(!eligible(root, &requests[0], &[]));
     }
 
     #[test]
@@ -855,6 +931,8 @@ mod tests {
             "test -p a --features feature -p b --lib",
             "test --tests",
             "test -p a --lib",
+            "test -p a --test suite",
+            "test -p a --bin suite",
         ] {
             let request = args(line);
             assert!(!eligible(root, &request, &[]), "{line}");
@@ -865,7 +943,13 @@ mod tests {
             "check --manifest-path elsewhere/Cargo.toml",
             "check --lib --release -p a",
             "check --target-dir other -p a",
-            "test -p a --test suite",
+            "test -p a --test suite --lib",
+            "test -p a --test suite --test=other",
+            "test -p a --test suite --release",
+            "test -p a --test ../suite",
+            "test -p a --test=prefix*",
+            "test -p a --test",
+            "test -p a --bin=",
             "test -p a --lib --target-dir elsewhere",
             "test --lib",
             "test --lib -p ../bad",
