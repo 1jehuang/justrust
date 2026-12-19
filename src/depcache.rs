@@ -1717,9 +1717,11 @@ pub fn file_hash(path: &Path, memo: bool) -> Option<String> {
     Some(hash)
 }
 
+const FILE_HASH_CHUNK: usize = 1 << 20;
+
 pub(crate) fn hash_file_content(path: &Path) -> Option<String> {
     let f = std::fs::File::open(path).ok()?;
-    hash_open_file(f, &mut vec![0; 1 << 20])
+    hash_open_file(f, &mut vec![0; FILE_HASH_CHUNK])
 }
 
 fn hash_open_file(mut f: std::fs::File, buf: &mut [u8]) -> Option<String> {
@@ -1734,8 +1736,23 @@ fn hash_open_file(mut f: std::fs::File, buf: &mut [u8]) -> Option<String> {
         total += n as u64;
         h.raw(&buf[..n]);
     }
+    Some(finish_file_hash(h, total))
+}
+
+/// Same full-content hash as `hash_open_file` when the caller already holds
+/// the file's bytes. Keep the two hash streams working on one chunk at a time.
+#[cfg(any(unix, test))]
+pub(crate) fn hash_file_bytes(bytes: &[u8]) -> String {
+    let mut h = H128::new();
+    for chunk in bytes.chunks(FILE_HASH_CHUNK) {
+        h.raw(chunk);
+    }
+    finish_file_hash(h, bytes.len() as u64)
+}
+
+fn finish_file_hash(mut h: H128, total: u64) -> String {
     h.field(&total.to_le_bytes());
-    Some(h.hex())
+    h.hex()
 }
 
 /// One known input set for a base key.
@@ -2387,13 +2404,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jr-strict-hash-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("input");
-        for n in [0, 17, 16384, 16385, (1 << 20) + 3] {
+        for n in [
+            0,
+            1,
+            7,
+            8,
+            17,
+            16383,
+            16384,
+            16385,
+            FILE_HASH_CHUNK - 1,
+            FILE_HASH_CHUNK,
+            FILE_HASH_CHUNK + 1,
+            2 * FILE_HASH_CHUNK + 3,
+        ] {
             let bytes: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
             std::fs::write(&path, &bytes).unwrap();
             let mut expected = H128::new();
             expected.raw(&bytes);
             expected.field(&(bytes.len() as u64).to_le_bytes());
             assert_eq!(file_hash(&path, false), Some(expected.hex()));
+            assert_eq!(hash_file_bytes(&bytes), expected.hex());
         }
         std::fs::remove_file(&path).unwrap();
         assert_eq!(file_hash(&path, false), None);

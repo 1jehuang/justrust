@@ -626,45 +626,47 @@ fn finish_why(dir: &Path) -> Result<bool, &'static str> {
     for name in &staged.files {
         let p = dir.join(name);
         let text = name.ends_with(".d");
-        let content = staged
-            .content
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, h)| h.as_str());
-        if !text {
+        let hash = if text {
+            depcache::file_hash(&p, false).ok_or("output_hash_failed")?
+        } else {
+            let content = staged
+                .content
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, h)| h.as_str());
             unlink_copy(&p, content)?;
-        }
-        if !text {
-            let bytes = std::fs::read(&p).map_err(|_| "output_unreadable")?;
-            let target_ref =
-                !depcache::target_refs_are_inputs(&bytes, &staged.target, &staged.target_inputs);
-            let workspace_ref = staged
-                .workspace
-                .as_deref()
-                .is_some_and(|ws| memchr::memmem::find(&bytes, ws.as_bytes()).is_some());
-            if target_ref || workspace_ref {
-                // Do not weaken the portable guard. Runtime paths such as
-                // CARGO_BIN_EXE or unremapped workspace paths remain valid only
-                // in their original checkout/target.
-                if staged.target_bound.is_none() {
-                    return Err(if target_ref {
-                        "output_names_target_dir"
-                    } else {
-                        "output_names_workspace"
-                    });
+            hash_private_output(&p, |bytes| {
+                let target_ref =
+                    !depcache::target_refs_are_inputs(bytes, &staged.target, &staged.target_inputs);
+                let workspace_ref = staged
+                    .workspace
+                    .as_deref()
+                    .is_some_and(|ws| memchr::memmem::find(bytes, ws.as_bytes()).is_some());
+                if target_ref || workspace_ref {
+                    // Do not weaken the portable guard. Runtime paths such as
+                    // CARGO_BIN_EXE or unremapped workspace paths remain valid only
+                    // in their original checkout/target.
+                    if staged.target_bound.is_none() {
+                        return Err(if target_ref {
+                            "output_names_target_dir"
+                        } else {
+                            "output_names_workspace"
+                        });
+                    }
+                    target_bound = true;
                 }
-                target_bound = true;
-            }
-            if !name.ends_with(".rlib") && !name.ends_with(".rmeta") {
-                let need = depcache::needed_glibc(&p).ok_or("glibc_unreadable")?;
-                if need > (0, 0) {
-                    outs.glibc = Some(outs.glibc.map_or(need, |g| g.max(need)));
+                if !name.ends_with(".rlib") && !name.ends_with(".rmeta") {
+                    let need = depcache::needed_glibc(&p).ok_or("glibc_unreadable")?;
+                    if need > (0, 0) {
+                        outs.glibc = Some(outs.glibc.map_or(need, |g| g.max(need)));
+                    }
                 }
-            }
-        }
+                Ok(())
+            })?
+        };
         outs.files.push(OutFile {
             name: name.clone(),
-            hash: depcache::file_hash(&p, false).ok_or("output_hash_failed")?,
+            hash,
             text,
         });
     }
@@ -694,6 +696,48 @@ fn finish_why(dir: &Path) -> Result<bool, &'static str> {
     let line = serde_json::to_string(&staged.entry).map_err(|_| "entry_encode_failed")?;
     append_once(&staged.manifest, &line).ok_or("manifest_append_failed")?;
     Ok(target_bound)
+}
+
+/// `unlink_copy` has already detached this output from Cargo's inode. Hash
+/// the bytes we inspected instead of reading the private copy a second time.
+/// Pin its inode through the final path check and refuse a rewrite or swap.
+fn hash_private_output(
+    path: &Path,
+    inspect: impl FnOnce(&[u8]) -> Result<(), &'static str>,
+) -> Result<String, &'static str> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        const IO: &str = "output_unreadable";
+        let mut file = std::fs::File::open(path).map_err(|_| IO)?;
+        let before = file.metadata().map_err(|_| IO)?;
+        if !before.is_file() || before.nlink() != 1 {
+            return Err("output_content_changed");
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|_| IO)?;
+        inspect(&bytes)?;
+        let hash = depcache::hash_file_bytes(&bytes);
+        let after = std::fs::symlink_metadata(path).map_err(|_| "output_hash_failed")?;
+        if after.nlink() != 1
+            || crate::sys::file_id(&before) != crate::sys::file_id(&after)
+            || before.len() != bytes.len() as u64
+            || after.len() != before.len()
+            || crate::sys::mtime(&before) != crate::sys::mtime(&after)
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+        {
+            return Err("output_content_changed");
+        }
+        Ok(hash)
+    }
+    #[cfg(not(unix))]
+    {
+        // No stable device/inode identity in std here. Keep the strict reread.
+        inspect(&std::fs::read(path).map_err(|_| "output_unreadable")?)?;
+        depcache::file_hash(path, false).ok_or("output_hash_failed")
+    }
 }
 
 fn stamp(m: &std::fs::Metadata) -> String {
@@ -776,6 +820,57 @@ fn maybe_gc(root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_output_hash_is_bound_to_inspected_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("artifact");
+        std::fs::write(&p, b"initial").unwrap();
+        let hash = hash_private_output(&p, |bytes| {
+            assert_eq!(bytes, b"initial");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(Some(hash), depcache::file_hash(&p, false));
+        assert_eq!(
+            hash_private_output(&p, |_| Err("output_names_workspace")),
+            Err("output_names_workspace")
+        );
+
+        // Rewrite the same inode and length. Force a distinct mtime even on
+        // coarse filesystems rather than depending on a sleep.
+        assert_eq!(
+            hash_private_output(&p, |_| {
+                std::fs::write(&p, b"changed").unwrap();
+                std::fs::File::open(&p)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH)
+                    .unwrap();
+                Ok(())
+            }),
+            Err("output_content_changed")
+        );
+        // Atomically replace the file with another of the same length and mtime.
+        let other = dir.path().join("replacement");
+        std::fs::write(&other, b"swapped").unwrap();
+        std::fs::File::open(&other)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(
+            hash_private_output(&p, |_| {
+                std::fs::rename(&other, &p).unwrap();
+                Ok(())
+            }),
+            Err("output_content_changed")
+        );
+        std::fs::hard_link(&p, &other).unwrap();
+        assert_eq!(
+            hash_private_output(&p, |_| Ok(())),
+            Err("output_content_changed")
+        );
+    }
 
     #[test]
     fn finisher_admission_drops_contention_and_releases_on_exit() {
