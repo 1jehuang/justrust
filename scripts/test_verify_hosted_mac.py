@@ -161,6 +161,52 @@ class HostedReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'Unexpected fixture workspace'):
             ci.fixture_workspace(self.root, False)
 
+    def test_ci_denial_cannot_run_with_a_hosted_login(self):
+        with patch.dict(ci.os.environ, JCODE_API_KEY='never-send'), patch.object(ci, 'HTTPServer') as server, \
+                self.assertRaisesRegex(SystemExit, 'Unexpected hosted credentials'):
+            ci.simulate_denial(self.root, 'jr', self.root / 'home')
+        server.assert_not_called()
+
+    def test_ci_recovery_must_match_the_public_command_and_not_accept_stale_products(self):
+        expected = 'justrust build --remote --host-platform linux --target aarch64-apple-darwin --release'
+        self.assertIn(f'`{expected}`', ci.DENIED[:200])
+        self.assertIn(expected, (ci.CI.parent / 'docs/macos-linux.md').read_text().splitlines())
+        self.receipt['args'] = ['build', '--target', probe.TARGET, '--release']
+        tool, smoke = self.folder / 'release-tool', self.folder / 'darwin-smoke'
+
+        def invoke(root, command, env):
+            if command[1] == 'build':
+                self.assertEqual(command, expected.split())
+                self.assertEqual(env['JUSTRUST_HOST_PLATFORM'], 'macos')
+                product(tool)
+                return subprocess.CompletedProcess([], 0, f'justrust show {RUN}')
+            self.assertEqual(command[1:], ['show', RUN, '--json'])
+            return subprocess.CompletedProcess([], 0, json.dumps(self.receipt))
+
+        with patch.object(probe, 'invoke', invoke), contextlib.redirect_stdout(io.StringIO()):
+            args = self.root, 'justrust', {'JUSTRUST_HOST_PLATFORM': 'macos'}, 'recovery', [], self.out
+            probe.build(*args, flags=ci.RETRY)
+            with self.assertRaisesRegex(SystemExit, 'Expected exactly 2'):
+                ci.fixture_products(self.root)
+            product(smoke)
+            self.assertEqual(ci.fixture_products(self.root), [tool, smoke])
+            with self.assertRaisesRegex(SystemExit, 'previous release'):
+                probe.build(*args, flags=ci.RETRY)
+
+    def test_ci_recovery_preserves_both_mac_defaults(self):
+        remote = self.root / 'remote/hosted-platform.json'
+        setup = self.root / 'platform/config.json'
+        remote.parent.mkdir()
+        setup.parent.mkdir()
+        for backend, preference in [('macos', 'macos'), ('linux', 'macos'), ('macos', 'linux')]:
+            remote.write_text(json.dumps(backend))
+            setup.write_text(json.dumps({'values': {'host-platform': preference}}))
+            if backend == preference == 'macos':
+                ci.check_mac_defaults(self.root)
+            else:
+                with self.assertRaisesRegex(SystemExit, 'original Mac preferences'):
+                    ci.check_mac_defaults(self.root)
+
     def test_ci_fixture_requires_exact_products_in_both_directories(self):
         redirected = self.out / 'release products'
         folder = redirected / probe.TARGET / 'release'

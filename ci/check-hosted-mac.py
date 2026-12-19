@@ -2,6 +2,7 @@
 """Manual stable CI: production Mac client -> hosted Linux -> same Apple Silicon Mac."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
 import os
@@ -12,6 +13,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+from threading import Thread
 
 CI = Path(__file__).resolve().parent
 # Pin the exact first-party preview, never auto-approve an arbitrary checkout.
@@ -26,12 +28,16 @@ def helper(name):
 
 
 probe = helper('verify-hosted-mac')
+RETRY = ['--target', probe.TARGET, '--release']
+ADVICE = 'justrust build --remote --host-platform linux ' + ' '.join(RETRY)
+DENIED = ('Native macOS hosted builds are not enabled for this account. '
+          f'To cross-compile for Apple Silicon (v0.1.121+): `{ADVICE}`.')
 
 
-def fixture_workspace(temp, create):
+def fixture_workspace(temp, create, name='mac-fixture'):
     # The hosted mirror uses the checkout basename. Keep this run's random
     # checkout as the only child of a private runner-local directory.
-    parent = temp / 'mac-fixture'
+    parent = temp / name
     if create:
         parent.mkdir(mode=0o700)
         (parent / f'mac-{secrets.token_hex(12)}').mkdir()
@@ -67,6 +73,64 @@ def fixture(root):
     subprocess.run(['git', 'add', '-f', '--all'], cwd=root, check=True)
 
 
+def simulate_denial(work, client, home):
+    # The CI login may itself have native access. Reproduce the public 403
+    # contract offline, before the step with the production login even starts.
+    probe.require('JCODE_API_KEY' not in os.environ, 'Unexpected hosted credentials')
+    seen = []
+
+    class Admission(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            seen.append(self.path)
+            if self.path not in ('/v1/me', '/v1/build/host'):
+                return self.send_error(404)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"builds":{"can_build":true,"included":10},"state":"absent"}')
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            seen.append((self.path, body.get('platform'), body.get('cmd')))
+            self.send_response(403)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps({'error': {'code': 'macos_not_enabled', 'message': DENIED}}).encode())
+
+    with HTTPServer(('127.0.0.1', 0), Admission) as server:
+        base = f'http://127.0.0.1:{server.server_port}/v1'
+        env = dict(os.environ, JCODE_HOME=str(home / 'fixture'), JCODE_API_KEY='offline-fixture', JCODE_API_BASE=base,
+                   JUSTRUST_BUILD_BASE=base, JUSTRUST_HOME=str(home), JUSTRUST_NO_UPDATE='1',
+                   JUSTRUST_NO_TELEMETRY='1', NO_PROXY='127.0.0.1', no_proxy='127.0.0.1')
+        env.pop('JUSTRUST_HOST_PLATFORM', None)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for args in (['remote', 'use', 'hosted', '--platform', 'macos'],
+                         ['setup', 'set', 'host-platform', 'macos']):
+                probe.require(not probe.invoke(work, [client, *args], env).returncode, 'Cannot set Mac defaults')
+            probe.require(all(path in ('/v1/me', '/v1/build/host') for path in seen), 'Unexpected setup call')
+            seen.clear()
+            result = probe.invoke(work, [client, 'build', '--remote', *RETRY], env)
+        finally:
+            server.shutdown()
+            thread.join()
+    probe.require(seen == [('/v1/build/runs', 'macos', 'build ' + ' '.join(RETRY))]
+                  and result.returncode != 0 and '403 (macos_not_enabled)' in result.stdout
+                  and f'`{ADVICE}`' in result.stdout and not (work / 'target').exists(),
+                  'Expected one native Mac refusal, intact advice and no fallback')
+    print('Simulated native Mac 403: one admission, no build. Testing:', ADVICE, flush=True)
+
+
+def check_mac_defaults(home):
+    probe.require(json.loads((home / 'remote/hosted-platform.json').read_text()) == 'macos'
+                  and json.loads((home / 'platform/config.json').read_text())['values']['host-platform'] == 'macos',
+                  'Expected the original Mac preferences to remain set')
+
+
 def prepare():
     production = helper('production-dogfood')
     selection = json.loads(production.fetch(f'{production.ENDPOINT}?target={probe.TARGET}', 65536))
@@ -80,12 +144,20 @@ def prepare():
     print('arm64 Mac client:', info['tag'], hashlib.sha256(binary).hexdigest(), flush=True)
     fixture(root)
     subprocess.run(verify, cwd=root, check=True)
-    probe.require(probe.preview(root, cli, os.environ)[1] == APPROVED, 'Unexpected fixture digest')
+    paths, digest = probe.preview(root, cli, os.environ)
+    probe.require(digest == APPROVED, 'Unexpected fixture digest')
+    # Don't warm the concurrent-release checkout or reuse products from it.
+    probe.stage(root, recovery, paths, digest, cli, os.environ)
+    simulate_denial(recovery, cli, home)
+    check_mac_defaults(home)
 
 
-def fixture_products(root, redirected):
+def fixture_products(root, redirected=None):
     products = []
-    for out, names in ((root / 'target', ('release-tool',)), (redirected, ('release-tool', 'darwin-smoke'))):
+    both = ('release-tool', 'darwin-smoke')
+    outputs = [(root / 'target', both)] if redirected is None else [
+        (root / 'target', ('release-tool',)), (redirected, both)]
+    for out, names in outputs:
         folder = out / probe.TARGET / 'release'
         apps = [folder / name for name in names]
         probe.require(folder.is_dir() and folder.resolve() == folder and set(folder.iterdir()) == set(apps)
@@ -115,9 +187,15 @@ def check_replay(result):
 
 def submit():
     probe.require(os.environ.get('JCODE_API_KEY'), 'CI hosted login required')
-    probe.require(probe.preview(root, cli, os.environ)[1] == APPROVED, 'Unexpected fixture digest')
-    subprocess.run([cli, 'remote', 'use', 'hosted', '--platform', 'linux'], cwd=root, check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for work in (root, recovery):
+        probe.require(probe.preview(work, cli, os.environ)[1] == APPROVED, 'Unexpected fixture digest')
+    check_mac_defaults(home)
+    # Same client, project and preferences as the denial. Never run a command
+    # parsed from an error. Use the reviewed arguments against production.
+    probe.build(recovery, cli, dict(os.environ, JUSTRUST_HOST_PLATFORM='macos'),
+                'recovery', [], recovery / 'target', flags=RETRY)
+    fixture_products(recovery)
+    check_mac_defaults(home)
     # Both requests share the same checkout and client. The verifier checks the
     # individual run IDs, cwd, arguments, hosted exit status and fresh Mach-O files.
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -129,6 +207,7 @@ def submit():
         workspace.result()
     fixture_products(root, redirected)
     check_replay(probe.invoke(root, [*verify, '--approve', APPROVED], os.environ))
+    check_mac_defaults(home)
 
 
 def execute():
@@ -136,14 +215,15 @@ def execute():
     dest = temp / 'execute'
     dest.mkdir()
     env = {'PATH': '/usr/bin:/bin', 'HOME': str(dest)}
-    for app in fixture_products(root, redirected):
+    for app in fixture_products(recovery) + fixture_products(root, redirected):
+        (dest / 'ran').unlink(missing_ok=True)
         subprocess.run(['codesign', '--verify', '--strict', app], env=env, check=True)
         text = subprocess.check_output([app], cwd=dest, env=env, text=True)
         if app.name == 'release-tool':
             probe.require(text.strip() == 'release-tool aarch64', 'Bad tool output')
         else:
             probe.require((dest / 'ran').read_text() == 'aarch64', 'Bad framework result')
-        print('Ran', app.relative_to(root), hashlib.sha256(app.read_bytes()).hexdigest())
+        print('Ran', app.relative_to(temp), hashlib.sha256(app.read_bytes()).hexdigest())
 
 
 if __name__ == '__main__':
@@ -154,9 +234,11 @@ if __name__ == '__main__':
         probe.require('JCODE_API_KEY' not in os.environ, 'Unexpected hosted credentials')
     temp = Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
     root = fixture_workspace(temp, step == 'prepare')
+    recovery = fixture_workspace(temp, step == 'prepare', 'mac-recovery')
     redirected = root / 'target/release products'
     cli = temp / 'mac-client/justrust'
     verify = [sys.executable, '-I', probe.__file__, '--package', 'release-tool']
     os.environ['PATH'] = str(cli.parent) + os.pathsep + os.environ['PATH']
-    os.environ['JUSTRUST_HOME'] = str(temp / 'jr')
+    home = temp / 'jr'
+    os.environ['JUSTRUST_HOME'] = str(home)
     {'prepare': prepare, 'submit': submit, 'run': execute}[step]()

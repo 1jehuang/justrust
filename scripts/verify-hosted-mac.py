@@ -107,12 +107,12 @@ def os_error_hint(text):
     return f' (os error {int(error[1])})' if error else ''
 
 
-def build(root, cli, env, label, extra, output):
+def build(root, cli, env, label, extra, output, *, flags=FLAGS):
     folder = output / TARGET / 'release'
     require(not folder.exists() and not folder.is_symlink(), 'Unexpected previous release directory.')
-    expected = ['build', *FLAGS] + (extra if label == 'package' else [worker_flag(output)])
+    expected = ['build', *flags] + ([worker_flag(output)] if label == 'workspace' else extra)
     print(f'Verifying {label} release on hosted Linux...', flush=True)
-    result = invoke(root, [cli, 'build', '--remote', '--host-platform', 'linux', *FLAGS, *extra], env)
+    result = invoke(root, [cli, 'build', '--remote', '--host-platform', 'linux', *flags, *extra], env)
     ids = set(re.findall(rf'justrust show ({RUN_ID})\b', result.stdout))
     hint = os_error_hint(result.stdout)
     require(len(ids) == 1,
