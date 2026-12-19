@@ -2072,6 +2072,22 @@ fn debug_side_file(name: &str) -> bool {
     cfg!(windows) && (name.ends_with(".pdb") || name.ends_with(".exp"))
 }
 
+/// Suffixes starting at every occurrence of a nonempty path in an artifact.
+/// Search for the whole path, not every slash in a potentially huge binary.
+/// `find_iter` would skip overlaps: in `/x/x/x` the first `/x/x` might be
+/// exempt while the second is not.
+fn path_refs<'a>(mut bytes: &'a [u8], path: &[u8]) -> impl Iterator<Item = &'a [u8]> {
+    let finder = memchr::memmem::Finder::new(path);
+    std::iter::from_fn(move || {
+        if path.is_empty() {
+            return None;
+        }
+        let found = &bytes[finder.find(bytes)?..];
+        bytes = &found[1..];
+        Some(found)
+    })
+}
+
 /// True when every occurrence of the target dir in a compiled output is the
 /// start of one of the unit's own input files (an `OUT_DIR` file pulled in
 /// with `include!`). Those name a file whose content is part of the key, so
@@ -2080,27 +2096,14 @@ fn debug_side_file(name: &str) -> bool {
 /// as a runtime string, a proc macro embedding a target path) would make the
 /// restored artifact read another build's files, so the unit is not cached.
 pub(crate) fn target_refs_are_inputs(bytes: &[u8], target: &str, inputs: &[String]) -> bool {
-    let t = target.as_bytes();
-    let Some(&first) = t.first() else {
-        return true;
-    };
-    let mut i = 0;
-    while let Some(off) = bytes[i..].iter().position(|&b| b == first) {
-        let at = i + off;
-        let rest = &bytes[at..];
-        if rest.starts_with(t)
-            && !inputs.iter().any(|p| {
-                rest.starts_with(p.as_bytes())
-                    && !rest
-                        .get(p.len())
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || b"/._-+".contains(c))
-            })
-        {
-            return false;
-        }
-        i = at + 1;
-    }
-    true
+    path_refs(bytes, target.as_bytes()).all(|rest| {
+        inputs.iter().any(|p| {
+            rest.starts_with(p.as_bytes())
+                && !rest
+                    .get(p.len())
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || b"/._-+".contains(c))
+        })
+    })
 }
 
 /// True when `bytes` contain the path `dir` other than as the start of
@@ -2111,21 +2114,12 @@ pub(crate) fn names_path_outside(bytes: &[u8], dir: &str, within: &str) -> bool 
     if d.len() < 2 {
         return false;
     }
-    let mut i = 0;
-    while let Some(off) = bytes[i..].iter().position(|&b| b == d[0]) {
-        let at = i + off;
-        let rest = &bytes[at..];
-        if rest.starts_with(d)
-            && !rest.starts_with(within.as_bytes())
+    path_refs(bytes, d).any(|rest| {
+        !rest.starts_with(within.as_bytes())
             && !rest
                 .get(d.len())
                 .is_some_and(|c| c.is_ascii_alphanumeric() || b"._-+".contains(c))
-        {
-            return true;
-        }
-        i = at + 1;
-    }
-    false
+    })
 }
 
 /// Set a file's mtime to now: the LRU clock for eviction (`depcache_gc`).
@@ -3486,6 +3480,38 @@ mod tests {
         let longer = b"/t/debug/build/x-1/out/gen.rs.bak";
         assert!(!target_refs_are_inputs(longer, "/t", &inputs));
         assert!(!target_refs_are_inputs(b"/t/debug/deps", "/t", &[]));
+    }
+
+    #[test]
+    fn path_refs_match_every_byte_offset_including_overlaps() {
+        let bytes = b"\xff/x/x/x\0////aaaab\xff/x/x";
+        for start in 0..=bytes.len() {
+            for end in start..=bytes.len() {
+                let needle = &bytes[start..end];
+                let expected = (0..bytes.len())
+                    .map(|i| &bytes[i..])
+                    .filter(|rest| !needle.is_empty() && rest.starts_with(needle));
+                assert!(path_refs(bytes, needle).eq(expected), "{needle:?}");
+            }
+        }
+        let allowed = ["/x/x/x".to_owned()];
+        assert!(!target_refs_are_inputs(b"/x/x/x", "/x/x", &allowed));
+        assert!(names_path_outside(b"/x/x/x", "/x/x/", "/x/x/x"));
+        assert!(target_refs_are_inputs(bytes, "", &[]));
+    }
+
+    #[test]
+    fn path_guards_keep_distinct_file_and_directory_boundaries() {
+        let inputs = ["/t/a".to_owned()];
+        for c in 0..=u8::MAX {
+            let bytes = [b'/', b't', b'/', b'a', c];
+            let longer_name = c.is_ascii_alphanumeric() || b"._-+".contains(&c);
+            assert_eq!(
+                target_refs_are_inputs(&bytes, "/t", &inputs),
+                !longer_name && c != b'/'
+            );
+            assert_eq!(names_path_outside(&bytes, "/t/a", "/other"), !longer_name);
+        }
     }
 
     /// A dependency output carrying an unkeyed workspace path it did not
