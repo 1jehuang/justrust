@@ -35,7 +35,9 @@ struct Config {
 
 fn env_name(key: &str) -> Result<Option<&'static str>> {
     Ok(match key {
-        "host-platform" => Some("JUSTRUST_HOST_PLATFORM"),
+        "host-platform" => bail!(
+            "host-platform has been removed. JustRust chooses the hosted worker automatically. Pass --target to the build command"
+        ),
         "macos-finish" => Some("JUSTRUST_MACOS_FINISH"),
         "microsoft-sdk-license" => Some("JUSTRUST_ACCEPT_MICROSOFT_SDK_LICENSE"),
         "install-llvm-tools" => Some("JUSTRUST_INSTALL_LLVM_TOOLS"),
@@ -51,10 +53,6 @@ fn validate(key: &str, value: &str) -> Result<()> {
         "macos-finish" => {
             crate::darwin_native::Destination::parse(value)?;
         }
-        "host-platform" => ensure!(
-            matches!(value, "linux" | "windows" | "macos"),
-            "host-platform must be linux, windows or macos"
-        ),
         "microsoft-sdk-license" | "install-llvm-tools" => {
             ensure!(matches!(value, "0" | "1"), "{key} must be 0 or 1")
         }
@@ -79,14 +77,13 @@ fn config_path(home: &Path) -> PathBuf {
     home.join("platform").join("config.json")
 }
 
-fn load(home: &Path) -> Result<Config> {
-    let path = config_path(home);
-    match fs::symlink_metadata(home.join("platform")) {
+fn read_defaults<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match fs::symlink_metadata(path.parent().unwrap()) {
         Ok(meta) => ensure!(
             meta.is_dir() && !meta.file_type().is_symlink(),
             "platform directory must not be a symlink"
         ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
         Err(e) => return Err(e.into()),
     }
     let mut options = OpenOptions::new();
@@ -96,9 +93,9 @@ fn load(home: &Path) -> Result<Config> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = match options.open(&path) {
+    let file = match options.open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
         Err(e) => return Err(e).context("opening platform configuration"),
     };
     ensure!(
@@ -109,11 +106,37 @@ fn load(home: &Path) -> Result<Config> {
         file.metadata()?.len() <= 16384,
         "platform configuration is too large"
     );
-    let config: Config = serde_json::from_reader(file).context("invalid platform configuration")?;
+    serde_json::from_reader(file).context("invalid platform configuration")
+}
+
+fn load(home: &Path) -> Result<Config> {
+    let mut config: Config = read_defaults(&config_path(home))?;
+    // Older clients persisted a worker preference alongside SDK and signing
+    // defaults. Ignore only that retired key, without rewriting on reads.
+    config.values.remove("host-platform");
     for (key, value) in &config.values {
         validate(key, value)?;
     }
     Ok(config)
+}
+
+/// Diagnostic only. Never turn an old setting into a target, a worker
+/// selection or an error, and never mutate it on behalf of an older client.
+pub(crate) fn ignored_native_preference() -> bool {
+    let native = |s: &str| matches!(s, "macos" | "windows");
+    if std::env::var("JUSTRUST_HOST_PLATFORM").is_ok_and(|s| native(&s)) {
+        return true;
+    }
+    let Ok(home) = crate::paths::home() else {
+        return false;
+    };
+    read_defaults::<Config>(&config_path(&home)).is_ok_and(|config| {
+        config
+            .values
+            .get("host-platform")
+            .is_some_and(|s| native(s))
+    }) || read_defaults::<String>(&home.join("remote/hosted-platform.json"))
+        .is_ok_and(|s| native(&s))
 }
 
 #[cfg(unix)]
@@ -179,7 +202,9 @@ fn save(home: &Path, command: Command) -> Result<()> {
             config.values.insert(key, value);
         }
         Command::Unset { key } => {
-            env_name(&key)?;
+            if key != "host-platform" {
+                env_name(&key)?;
+            }
             config.values.remove(&key);
         }
         Command::Show => unreachable!(),

@@ -4,8 +4,8 @@
 the [hosted validation workflow](../.github/workflows/hosted-linux-validation.yml)
 on `stable` in `mac-client` mode. It uses only pinned sample projects and the
 CI account. On Apple Silicon it simulates the native Mac 403 without a login,
-then tests the [Linux retries](macos-linux.md#hosted-mac-access-denied) for
-build, check, clippy and test without changing Mac defaults. It verifies
+then checks [target-only builds](macos-linux.md#hosted-mac-access-denied),
+check, clippy and test compilation despite legacy Mac settings. It verifies
 concurrent releases, a deliberate compile failure, a corrected rebuild and a
 CoreMedia link using the runner's SDK. The returned apps and test harnesses
 run without hosted credentials. This checks the build paths, not your account,
@@ -22,7 +22,7 @@ opening a session.
 
 ## Verify two Apple Silicon releases without a support session
 
-With JustRust v0.1.125 or newer, save the standalone
+With JustRust v0.1.127 or newer, save the standalone
 [release verifier](../scripts/verify-hosted-mac.py) outside the checkout.
 From the root of a trusted, self-contained Git workspace, replace `my-tool`
 with a package that produces a binary:
@@ -115,8 +115,8 @@ are not enrolled.
   environment, logs or source. The bounded reports are available until the
   original expiry even after stopping. This does not change ordinary hosted
   processing, retention or account-private records.
-- If necessary, run `justrust login` and select `justrust remote use hosted
-  --platform linux`. Omit manifest, config and output directory overrides.
+- If necessary, run `justrust update` for v0.1.127 or newer, `justrust login` and
+  `justrust remote use hosted`. Omit manifest, config and output directory overrides.
   Unset `CARGO_BUILD_TARGET`, `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR`.
 - Use `x86_64-unknown-linux-gnu` to run tests on Linux. For
   `aarch64-apple-darwin` and `x86_64-apple-darwin`, `test --no-run` compiles

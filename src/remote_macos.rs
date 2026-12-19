@@ -1,4 +1,4 @@
-//! Native Mac execution is opt-in, not permission to use a different backend.
+//! Executing explicitly targeted Mac tests requires a native runtime.
 //! The guest image is prepared before a reservation. No source or tools are
 //! installed by this preflight and an unavailable Mac never becomes Linux.
 use crate::remote_backend::{Backend, Target};
@@ -8,11 +8,12 @@ use std::ffi::OsString;
 use std::process::Stdio;
 
 pub(crate) fn selected() -> bool {
-    crate::remote_windows::selected_platform().ok() == Some("macos")
+    // Never enter the Linux bootstrap on a backend/credential lookup error.
+    crate::hosted_worker::macos()
 }
 
 pub(crate) fn preflight(sub: &str, args: &[String]) -> Result<Option<String>> {
-    if crate::remote_windows::selected_platform()? != "macos" {
+    if crate::hosted_worker::platform()? != "macos" {
         return Ok(None);
     }
     ensure!(
@@ -25,7 +26,7 @@ pub(crate) fn preflight(sub: &str, args: &[String]) -> Result<Option<String>> {
         std::env::var_os("CARGO_BUILD_TARGET"),
         cfg!(all(target_os = "macos", target_arch = "aarch64")),
     )?;
-    Ok(Some(crate::remote_hosted::macos_scope()?))
+    Ok(Some(crate::remote_hosted::native_scope()?))
 }
 
 fn validate(
@@ -67,7 +68,7 @@ fn validate(
 }
 
 pub(crate) fn verify_scope(scope: Option<&str>) -> Result<()> {
-    let current = crate::remote_windows::selected_platform()?;
+    let current = crate::hosted_worker::platform()?;
     ensure!(
         (current == "macos") == scope.is_some(),
         "host platform changed during admission"
@@ -75,7 +76,7 @@ pub(crate) fn verify_scope(scope: Option<&str>) -> Result<()> {
     if let Some(authorized) = scope {
         ensure!(
             crate::remote_backend::load() == Some(Backend::Hosted)
-                && crate::remote_hosted::macos_scope()? == authorized,
+                && crate::remote_hosted::native_scope()? == authorized,
             "macOS account, service or backend changed during admission; retry the build"
         );
     }

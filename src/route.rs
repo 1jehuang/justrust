@@ -71,10 +71,12 @@ pub enum Mode {
 }
 
 pub fn mode() -> Mode {
-    required_mode(
-        mode_from(std::env::var("JUSTRUST_REMOTE").ok().as_deref()),
-        remote_required(),
-    )
+    required_mode(requested_mode(), remote_required())
+}
+
+/// A local-build prohibition alone is not a request for a native runtime.
+pub(crate) fn requested_mode() -> Mode {
+    mode_from(std::env::var("JUSTRUST_REMOTE").ok().as_deref())
 }
 
 fn remote_required() -> bool {
@@ -155,17 +157,16 @@ fn portable_wasm(args: &[String]) -> bool {
         && !custom_target_dir(args)
 }
 
-/// Only Linux hosted workers offer portable Darwin compiles. Keep native
-/// Apple Silicon builds and the managed `zigbuild` path separate.
+/// Only Linux hosted workers offer portable Darwin compiles. Native test
+/// execution and the managed `zigbuild` path are separate operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DarwinRoute {
     Other,
-    NativeMac,
     LinuxCross,
 }
 
 fn darwin_worker() -> Option<&'static str> {
-    let platform = crate::remote_windows::selected_platform().ok()?;
+    let platform = crate::hosted_worker::platform().ok()?;
     // The Linux worker does not receive client output-directory overrides.
     if platform == "linux"
         && ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
@@ -187,9 +188,6 @@ fn darwin_route(
         return DarwinRoute::Other;
     }
     match worker() {
-        Some("macos") if target == Some(crate::remote_windows::MACOS_TARGET) => {
-            DarwinRoute::NativeMac
-        }
         Some("linux") if portable_darwin_command(args) => DarwinRoute::LinuxCross,
         _ => DarwinRoute::Other,
     }
@@ -207,46 +205,61 @@ fn portable_darwin_command(args: &[String]) -> bool {
             .any(|arg| arg == "--config" || arg.starts_with("--config="))
 }
 
-fn unsupported_hosted_target_on(
-    args: &[OsString],
+/// Also used by nested `remote` commands, which bypass the router. Native
+/// execution has its own preflight. No implicit target is forwarded to Linux.
+pub(crate) fn validate_hosted_request(full: &[OsString]) -> anyhow::Result<()> {
+    let command: Vec<_> = full
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let darwin = darwin_route(&command, Some(&Backend::Hosted), darwin_worker);
+    validate_hosted_target(&command, std::env::var_os("CARGO_BUILD_TARGET"), darwin)
+}
+
+fn validate_hosted_target(
+    args: &[String],
     env_target: Option<OsString>,
     darwin: DarwinRoute,
-) -> bool {
-    const HOSTED_NATIVE: &str = "x86_64-unknown-linux-gnu";
-    let musl_build = args
-        .first()
-        .is_some_and(|a| a == "zigbuild" || a == "build");
-    let strings: Vec<String> = args
-        .iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    if darwin == DarwinRoute::LinuxCross || portable_wasm(&strings) {
-        return false;
+) -> anyhow::Result<()> {
+    let target = match crate::remote_artifacts::build_target(args) {
+        None if env_target.is_some_and(|t| !t.is_empty()) => {
+            anyhow::bail!(
+                "hosted commands do not forward CARGO_BUILD_TARGET. Pass an explicit --target instead"
+            )
+        }
+        None | Some("x86_64-unknown-linux-gnu") => return Ok(()),
+        Some("") => anyhow::bail!("expected one explicit --target"),
+        Some(target) => target,
+    };
+    let sub = args.first().map(String::as_str).unwrap_or_default();
+    if darwin == DarwinRoute::LinuxCross
+        || portable_wasm(args)
+        || (sub == "zigbuild" && extra_zig_target(target))
+        || (matches!(sub, "build" | "zigbuild") && crate::remote_artifacts::musl_target(target))
+        || (target == crate::cross_tools::WINDOWS_GNU
+            && (sub == "build" || crate::remote_artifacts::test_no_run(args)))
+        || (sub == "build"
+            && (crate::msvc_tools::supported(target)
+                || crate::arm64_tools::supported(target)
+                || (crate::ios_tools::supported(target) && ios_sdk_selected()))
+            && routable_build_on(args, darwin))
+    {
+        return Ok(());
     }
-    let windows_compile = crate::remote_artifacts::build_target(&strings)
-        == Some(crate::cross_tools::WINDOWS_GNU)
-        && (args.first().is_some_and(|a| a == "build")
-            || crate::remote_artifacts::test_no_run(&strings));
-    crate::record::requested_targets(args, env_target)
-        .iter()
-        .any(|target| {
-            target != HOSTED_NATIVE
-                && !(args.first().is_some_and(|a| a == "zigbuild")
-                    && target.to_str().is_some_and(extra_zig_target))
-                && !(args.first().is_some_and(|a| a == "build")
-                    && target.to_str().is_some_and(|t| {
-                        crate::msvc_tools::supported(t)
-                            || crate::arm64_tools::supported(t)
-                            || (crate::ios_tools::supported(t) && ios_sdk_selected())
-                            || darwin == DarwinRoute::NativeMac
-                    })
-                    && routable_build_on(&strings, darwin))
-                && !(windows_compile && target == crate::cross_tools::WINDOWS_GNU)
-                && !(musl_build
-                    && target
-                        .to_str()
-                        .is_some_and(crate::remote_artifacts::musl_target))
-        })
+    if sub == "test"
+        && crate::darwin_tools::supported(target)
+        && !crate::remote_artifacts::test_no_run(args)
+    {
+        anyhow::bail!(
+            "unsupported hosted target for test execution. Use test --no-run to compile macOS tests, then run them on a compatible Mac"
+        );
+    }
+    if sub == "build" && crate::msvc_tools::supported(target) {
+        anyhow::bail!(
+            "hosted Windows MSVC cross-builds require --release and a standard output directory"
+        );
+    }
+    anyhow::bail!("unsupported hosted target or operation. Pass one supported --target")
 }
 
 /// A `build` whose outputs can be returned efficiently: optimized native
@@ -271,7 +284,6 @@ fn routable_build_on(args: &[String], darwin: DarwinRoute) -> bool {
         if crate::msvc_tools::supported(target)
             || crate::arm64_tools::supported(target)
             || (crate::ios_tools::supported(target) && ios_sdk_selected())
-            || darwin == DarwinRoute::NativeMac
         {
             let os: Vec<OsString> = args.iter().map(OsString::from).collect();
             return crate::slots::profile_dir(&os).file_name()
@@ -946,9 +958,25 @@ pub fn maybe_remote(full: &[OsString]) {
     let backend = remote_backend::load();
     let is_ssh_backend = matches!(backend, Some(Backend::Ssh { .. }));
     let darwin = darwin_route(&args, backend.as_ref(), darwin_worker);
+    if backend == Some(Backend::Hosted)
+        && (routable(sub) || matches!(sub.as_str(), "build" | "zigbuild"))
+        && let Err(e) =
+            validate_hosted_target(&args, std::env::var_os("CARGO_BUILD_TARGET"), darwin)
+    {
+        if m == Mode::Force {
+            eprintln!("justrust: {e}");
+            std::process::exit(1);
+        }
+        return say_local(&e.to_string());
+    }
+    let forced_cross = m == Mode::Force
+        && backend == Some(Backend::Hosted)
+        && sub == "build"
+        && crate::remote_artifacts::build_target(&args).is_some_and(crate::msvc_tools::supported);
     // Native checks and tests must see the local OS unless explicitly forced.
     let compatible = cfg!(target_os = "linux")
         || is_ssh_backend
+        || forced_cross
         || darwin == DarwinRoute::LinuxCross
         || (backend == Some(Backend::Hosted) && portable_wasm(&args));
     if !compatible && m != Mode::Force {
@@ -985,19 +1013,6 @@ pub fn maybe_remote(full: &[OsString]) {
         }
         return say_local("no remote machine configured");
     };
-    if backend == Backend::Hosted
-        && unsupported_hosted_target_on(full, std::env::var_os("CARGO_BUILD_TARGET"), darwin)
-    {
-        if m == Mode::Force {
-            eprintln!(
-                "justrust: forced remote target is not supported by the hosted sysroot; install hosted target support or omit --remote for a recorded local build"
-            );
-            std::process::exit(1);
-        }
-        let reason = "target is not supported by the hosted sysroot; using a target-compatible local compiler with recording";
-        eprintln!("justrust: {reason}");
-        return say_local(reason);
-    }
     let now = crate::paths::now();
     // Optimized builds always go through the router: whether bringing
     // the binary back pays off depends on the project.
@@ -1180,7 +1195,7 @@ mod tests {
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        unsupported_hosted_target_on(args, env_target, linux_darwin_route(&strings))
+        validate_hosted_target(&strings, env_target, linux_darwin_route(&strings)).is_err()
     }
 
     #[test]
@@ -1412,6 +1427,39 @@ mod tests {
                 "--target=wasm32-unknown-unknown".into()
             ],
             None
+        ));
+    }
+
+    #[test]
+    fn hosted_routes_never_infer_or_merge_targets() {
+        for target in [
+            "x86_64-pc-windows-msvc",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-apple-darwin",
+            "wasm32-unknown-unknown",
+            "x86_64-unknown-linux-gnu",
+        ] {
+            for sub in ["check", "test", "build", "zigbuild"] {
+                let args = [sub.into(), "--release".into()];
+                assert!(
+                    unsupported_hosted_target(&args, Some(target.into())),
+                    "{sub} {target}"
+                );
+                let flag = format!("--target={target}");
+                assert!(unsupported_hosted_target(
+                    &[sub.into(), flag.clone().into(), flag.into()],
+                    None
+                ));
+            }
+        }
+        assert!(unsupported_hosted_target(
+            &["test".into(), "--target".into(), "--".into()],
+            None
+        ));
+        assert!(!unsupported_hosted_target(
+            &["check".into(), "--target=aarch64-apple-darwin".into()],
+            Some("x86_64-pc-windows-msvc".into())
         ));
     }
 
@@ -1852,15 +1900,16 @@ mod tests {
     }
 
     #[test]
-    fn macos_platform_release_build_is_routable() {
+    fn macos_builds_never_use_the_native_test_worker() {
         let target = crate::remote_windows::MACOS_TARGET;
         for args in [
             a(&["build", "--release", "--target", target]),
             a(&["build", "--target", target]),
         ] {
             let route = darwin_route(&args, Some(&Backend::Hosted), || Some("macos"));
-            assert_eq!(route, DarwinRoute::NativeMac);
-            assert_eq!(routable_build_on(&args, route), args[1] == "--release");
+            assert_eq!(route, DarwinRoute::Other);
+            assert!(!routable_build_on(&args, route));
+            assert!(routable_build(&args));
         }
     }
 }

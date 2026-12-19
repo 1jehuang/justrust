@@ -12,7 +12,7 @@ use self::api::Client;
 use self::approval::{Approval, Project};
 use self::build::{Invocation, Outcome};
 use self::frozen::Frozen;
-use crate::{remote_backend, remote_hosted, remote_windows, route};
+use crate::{remote_backend, remote_hosted, route};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -130,9 +130,9 @@ fn hosted() -> Result<()> {
     );
     ensure!(
         remote_backend::load() == Some(remote_backend::Backend::Hosted)
-            && remote_windows::selected_platform()? == "linux"
+            && crate::hosted_worker::platform()? == "linux"
             && route::mode() != route::Mode::Off,
-        "support requires hosted Linux, use 'justrust remote use hosted --platform linux' and remove local overrides"
+        "support requires the hosted backend, use 'justrust remote use hosted' and remove local overrides"
     );
     Ok(())
 }

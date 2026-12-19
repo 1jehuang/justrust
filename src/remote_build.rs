@@ -1501,7 +1501,10 @@ fn charge_hosted(
 ) -> ChargeResult {
     if remote_backend::load() != Some(remote_backend::Backend::Hosted) {
         anyhow::ensure!(
-            macos_scope.is_none() && prepare.is_none() && !crate::support::active(),
+            macos_scope.is_none()
+                && prepare.is_none()
+                && !crate::support::active()
+                && crate::hosted_worker::platform()? == "linux",
             "hosted backend changed before admission"
         );
         return Ok(Ok(None));
@@ -1512,11 +1515,12 @@ fn charge_hosted(
     };
     if let Some(scope) = macos_scope {
         anyhow::ensure!(
-            crate::remote_hosted::macos_scope_for(&c)? == scope,
+            crate::remote_hosted::native_scope_for(&c)? == scope,
             "macOS credentials changed before admission"
         );
     }
-    let platform = crate::remote_windows::selected_platform()?;
+    let platform = crate::hosted_worker::platform()?;
+    crate::hosted_worker::pin_admission(&c)?;
     if let Some(scope) = prepare {
         anyhow::ensure!(
             *scope == PrepareScope::for_host(&c, platform)?,
@@ -1961,6 +1965,19 @@ fn run_scoped(
         .then(PrepareScope::current)
         .transpose()?;
     let macos_scope = crate::remote_macos::preflight(sub, args)?;
+    if crate::remote_windows::selected()? {
+        crate::remote_windows::native_args(sub, args)?;
+    } else if matches!(sub, "check" | "build" | "test" | "clippy")
+        && crate::remote_artifacts::build_target(args).is_none()
+        && !crate::buildd::is_guess()
+        && !crate::support::active()
+        && remote_backend::load() == Some(remote_backend::Backend::Hosted)
+        && crate::platform_config::ignored_native_preference()
+    {
+        eprintln!(
+            "justrust: ignoring legacy hosted worker preference. Without --target, hosted builds default to Linux. Use --target for macOS or Windows."
+        );
+    }
     let _cancel_guard = (!crate::support::watching()).then(cancel_signal::Guard::install);
     let started = Instant::now();
     let mut diagnostic = RemoteDiagnostic::default();
@@ -2351,7 +2368,7 @@ fn run_remote_inner(
             sub == "build"
                 && !crate::support::active()
                 && remote_backend::load() == Some(remote_backend::Backend::Hosted)
-                && crate::remote_windows::selected_platform()? == "linux",
+                && crate::hosted_worker::platform()? == "linux",
             "redirected macOS releases require an explicit hosted Linux build"
         );
         output.check_roots(&roots)?;
@@ -2375,7 +2392,7 @@ fn run_remote_inner(
         && prepare.is_none()
         && admitted.is_none()
         && remote_backend::load() == Some(remote_backend::Backend::Hosted)
-        && !matches!(crate::remote_windows::selected(), Ok(true));
+        && crate::hosted_worker::platform()? == "linux";
     let overlap_admit = may_pre_sync
         && std::env::var("JUSTRUST_HOSTED_OVERLAP_ADMIT").as_deref() != Ok("0")
         && crate::remote_hosted::creds()

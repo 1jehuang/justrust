@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify two Apple Silicon release builds on your own JustRust hosted account.
 
-Run at a trusted, self-contained Git workspace root using JustRust >= 0.1.125.
+Run at a trusted, self-contained Git workspace root using JustRust >= 0.1.127.
 Start without --approve. Review the listed working-tree files for secrets and
 confirm that everything needed is included. Nothing is submitted by default.
 --approve DIGEST authorizes two ordinary remote builds of that snapshot using
@@ -131,13 +131,21 @@ def build(root, cli, env, label, extra, output, *, flags=FLAGS):
     require(not folder.exists() and not folder.is_symlink(), 'Unexpected previous release directory.')
     expected = ['build', *flags] + ([worker_flag(output)] if label == 'workspace' else extra)
     print(f'Verifying {label} release on hosted Linux...', flush=True)
-    result = invoke(root, [cli, 'build', '--remote', '--host-platform', 'linux', *flags, *extra], env)
+    result = invoke(root, [cli, 'build', '--remote', *flags, *extra], env)
     run_id, args = hosted_receipt(root, cli, env, label, result)
     require(args == expected, f'RESULT {label}: {run_id} could not confirm hosted request.')
     count = (sum(arm64_executable(f) for f in folder.iterdir())
              if folder.is_dir() and folder.resolve() == folder else 0)
     require(count, f'RESULT {label}: {run_id} missing fresh arm64 executable.')
     print(f'RESULT {label}: {run_id} hosted exit 0, {count} fresh arm64 executable(s)', flush=True)
+
+
+def check_version(root, cli, env):
+    # An older binary could still act on a saved native Mac preference.
+    result = invoke(root, [cli, '--version'], env)
+    version = re.fullmatch(r'justrust ([0-9]+)\.([0-9]+)\.([0-9]+)', result.stdout.strip())
+    require(not result.returncode and version and tuple(map(int, version.groups())) >= (0, 1, 127),
+            'Run justrust update to install v0.1.127 or newer. No upload.')
 
 
 def main():
@@ -152,7 +160,7 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'JUSTRUST_', 'CARGO_'))
            or k == 'JUSTRUST_HOME'}
     env.update(JUSTRUST_NO_UPDATE='1', JUSTRUST_NO_TELEMETRY='1',
-               JUSTRUST_REMOTE_REQUIRED='1', JUSTRUST_HOST_PLATFORM='linux',
+               JUSTRUST_REMOTE_REQUIRED='1',
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_ALLOW_PROTOCOL='')
     paths, digest = preview(root, cli, env)
     if args.approve is None:
@@ -161,6 +169,7 @@ def main():
         print('To authorize two hosted builds, repeat with --approve', digest)
         return
     require(args.approve == digest, 'Approval does not match the current preview. No upload.')
+    check_version(root, cli, env)
     with tempfile.TemporaryDirectory(prefix='mac-release-', dir=staging_parent(root)) as tmp:
         work = Path(tmp).resolve()
         stage(root, work, paths, digest, cli, env)

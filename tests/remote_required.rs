@@ -36,20 +36,35 @@ fn macos_link_local_commands_stay_offline_and_prepare_requires_hosted_linux() {
         assert!(pending.is_file());
         assert!(!dir.path().join("app").exists());
     }
-    for (platform, backend) in [
-        ("macos", r#"{"kind":"hosted"}"#),
-        ("windows", r#"{"kind":"hosted"}"#),
-        ("linux", r#"{"kind":"ssh","host":"not-used.invalid"}"#),
+    // Retired platform preferences cannot change the preparation worker or
+    // authorize a different backend. A hosted login is still required.
+    for (platform, backend, error) in [
+        (
+            "macos",
+            r#"{"kind":"hosted"}"#,
+            "not signed in for hosted builds",
+        ),
+        (
+            "windows",
+            r#"{"kind":"hosted"}"#,
+            "not signed in for hosted builds",
+        ),
+        (
+            "linux",
+            r#"{"kind":"ssh","host":"not-used.invalid"}"#,
+            "requires the hosted Linux backend",
+        ),
     ] {
         std::fs::write(home.join("remote/backend.json"), backend).unwrap();
         let out = cli()
             .args(["prepare", "--bin", "app"])
+            .env("JUSTRUST_REMOTE", "force")
             .env("JUSTRUST_HOST_PLATFORM", platform)
             .output()
             .unwrap();
         assert!(!out.status.success());
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("requires the hosted Linux backend"),
+            String::from_utf8_lossy(&out.stderr).contains(error),
             "{out:?}"
         );
         assert!(!dir.path().join("target").exists());

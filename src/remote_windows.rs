@@ -3,7 +3,6 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -18,124 +17,13 @@ const MAX_FRAME: usize = 1 << 20;
 const MAX_CHUNK: usize = 256 << 10;
 const MAX_ARTIFACT: u64 = 512 << 20;
 
-fn platform_value(value: &str) -> Result<&'static str> {
-    match value {
-        "linux" => Ok("linux"),
-        "windows" => Ok("windows"),
-        "macos" => Ok("macos"),
-        _ => bail!("unsupported hosted platform {value:?}: expected linux, windows, or macos"),
-    }
-}
-
-pub fn selected_platform() -> Result<&'static str> {
-    if let Some(value) = std::env::var_os("JUSTRUST_HOST_PLATFORM") {
-        return platform_value(value.to_str().context("host platform is not UTF-8")?);
-    }
-    let file = crate::paths::home()?.join("remote/hosted-platform.json");
-    match std::fs::read(file) {
-        Ok(data) => platform_value(
-            &serde_json::from_slice::<String>(&data)
-                .context("invalid hosted platform selection")?,
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("linux"),
-        Err(e) => Err(e.into()),
-    }
-}
-
 pub fn selected() -> Result<bool> {
-    Ok(selected_platform()? == "windows")
+    Ok(crate::hosted_worker::platform()? == "windows")
 }
 
-pub fn select(value: &str) -> Result<()> {
-    platform_value(value)?;
-    // Before changing platform or backend, stop the daemon at the old
-    // platform's credential-scoped socket, not the one we are selecting.
-    crate::remote_daemon::stop();
-    let dir = crate::remote::dir()?;
-    let file = dir.join("hosted-platform.json");
-    let tmp = dir.join("hosted-platform.json.tmp");
-    let mut out = crate::sys::create_private(&tmp)?;
-    out.write_all(&serde_json::to_vec(value)?)?;
-    drop(out);
-    std::fs::rename(tmp, file)?;
-    Ok(())
-}
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-pub fn setup_args(args: &[String]) -> Result<String> {
-    let mut platform = None;
-    let mut target = None;
-    let mut i = 0;
-    while i < args.len() {
-        let (key, value, n) = if let Some((key, value)) = args[i].split_once('=') {
-            (key, value, 1)
-        } else {
-            (
-                args[i].as_str(),
-                args.get(i + 1)
-                    .context("expected --platform linux|windows|macos [--target TRIPLE]")?
-                    .as_str(),
-                2,
-            )
-        };
-        match key {
-            "--platform" if platform.is_none() => {
-                platform_value(value)?;
-                platform = Some(value);
-            }
-            "--target" if target.is_none() => target = Some(value),
-            _ => bail!("unexpected or duplicate hosted option {key:?}"),
-        }
-        i += n;
-    }
-    let platform = platform.unwrap_or("linux");
-    ensure!(
-        target.is_none()
-            || (platform == "windows" && target == Some(TARGET))
-            || (platform == "macos" && target == Some(MACOS_TARGET)),
-        "hosted platform target mismatch: windows requires {TARGET}, macos requires {MACOS_TARGET}"
-    );
-    Ok(platform.into())
-}
-
-/// Per-invocation selection is deliberately separate from Cargo's --target.
-/// Stop at -- so a test or application can use its own --host-platform flag.
-pub fn take_platform_flags(args: Vec<OsString>) -> Result<Vec<OsString>> {
-    let mut out = Vec::new();
-    let mut iter = args.into_iter();
-    let mut selected = false;
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            out.push(arg);
-            out.extend(iter);
-            break;
-        }
-        let text = arg.to_str().unwrap_or("");
-        let value = if text == "--host-platform" {
-            Some(
-                iter.next()
-                    .context("--host-platform requires linux, windows or macos")?,
-            )
-        } else {
-            text.strip_prefix("--host-platform=").map(OsString::from)
-        };
-        if let Some(value) = value {
-            ensure!(!selected, "duplicate --host-platform");
-            let value = value.to_str().context("host platform is not UTF-8")?;
-            platform_value(value)?;
-            // CLI startup is single-threaded, before routing starts workers.
-            unsafe {
-                std::env::set_var("JUSTRUST_HOST_PLATFORM", value);
-            }
-            selected = true;
-        } else {
-            out.push(arg);
-        }
-    }
-    Ok(out)
-}
-
-const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-pub(crate) fn encode(data: &[u8]) -> String {
+fn encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let n = (u32::from(chunk[0]) << 16)
@@ -334,7 +222,7 @@ fn project_key(cwd: &Path) -> String {
         .collect()
 }
 
-fn native_args(sub: &str, args: &[String]) -> Result<Vec<String>> {
+pub(crate) fn native_args(sub: &str, args: &[String]) -> Result<Vec<String>> {
     ensure!(
         matches!(sub, "check" | "build" | "test" | "clippy"),
         "native Windows hosted supports check, build, test and clippy"
@@ -920,7 +808,20 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Option<Value>> {
 /// Once stdin is submitted, every failure is a hard error. Never silently run
 /// the same command on Linux after an unknown Windows result.
 pub fn execute(prepared: Prepared, run: &str) -> Result<NativeResult> {
-    let stage = crate::remote_hosted::dir()?.join(format!("artifacts-{run}"));
+    // Recheck the original admission after packaging and the Windows probe.
+    // The key and control socket are private to that login and destination.
+    let dir = crate::remote_hosted::dir()?;
+    ensure!(
+        selected()?
+            && prepared.target.native.is_none()
+            && prepared
+                .target
+                .opts
+                .windows(2)
+                .any(|pair| pair[0] == "-i" && Path::new(&pair[1]) == dir.join("id_ed25519")),
+        "Windows transport does not match the admitted credential"
+    );
+    let stage = dir.join(format!("artifacts-{run}"));
     let mut receiver = Receiver::new(run, stage.clone(), &crate::paths::runs_dir()?.join(run))?;
     let result = (|| -> Result<NativeResult> {
         let mut child = prepared
@@ -1128,39 +1029,6 @@ mod tests {
             assert!(decode(invalid).is_err(), "{invalid}");
         }
         assert!(decode(&"A".repeat(MAX_FRAME)).is_err());
-    }
-
-    #[test]
-    fn setup_is_explicit_and_rejects_mixed_targets() {
-        let strings = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert_eq!(setup_args(&[]).unwrap(), "linux");
-        assert_eq!(
-            setup_args(&strings(&["--platform=windows", "--target", TARGET])).unwrap(),
-            "windows"
-        );
-        assert_eq!(
-            setup_args(&strings(&["--platform=macos", "--target", MACOS_TARGET])).unwrap(),
-            "macos"
-        );
-        for args in [
-            vec!["windows"],
-            vec!["--platform", "freebsd"],
-            vec!["--platform"],
-            vec!["--target", TARGET],
-            vec![
-                "--platform",
-                "windows",
-                "--target",
-                "x86_64-unknown-linux-gnu",
-            ],
-            vec!["--platform", "windows", "--platform", "linux"],
-        ] {
-            assert!(setup_args(&strings(&args)).is_err(), "{args:?}");
-        }
-        assert_eq!(platform_value("linux").unwrap(), "linux");
-        assert_eq!(platform_value("windows").unwrap(), "windows");
-        assert_eq!(platform_value("macos").unwrap(), "macos");
-        assert!(platform_value("Linux").is_err());
     }
 
     #[test]

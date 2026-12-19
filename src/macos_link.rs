@@ -145,7 +145,7 @@ impl PrepareScope {
     pub(crate) fn current() -> Result<Self> {
         ensure!(
             crate::remote_backend::load() == Some(crate::remote_backend::Backend::Hosted)
-                && crate::remote_windows::selected_platform()? == "linux"
+                && crate::hosted_worker::platform()? == "linux"
                 && crate::route::mode() != crate::route::Mode::Off,
             "macos-link requires the hosted Linux backend. Select a finishing Mac separately with --mac when supported"
         );

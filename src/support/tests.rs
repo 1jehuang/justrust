@@ -157,6 +157,7 @@ fn unsupported_requests_never_turn_into_replays() {
         "build --target=aarch64-apple-darwin --target aarch64-apple-darwin",
         "build --target",
         "check --host-platform macos",
+        "check --platform=windows",
         "build --config=things",
         "build --local",
         "test -- --no-run",

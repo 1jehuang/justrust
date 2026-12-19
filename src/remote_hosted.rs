@@ -42,7 +42,7 @@ pub const DEFAULT_API_BASE: &str = "https://api.jcode.sh/v1";
 pub const DEFAULT_BUILD_BASE: &str = "https://build.jcode.sh/v1";
 
 fn host_status_path() -> Result<&'static str> {
-    Ok(match crate::remote_windows::selected_platform()? {
+    Ok(match crate::hosted_worker::platform()? {
         "windows" => "build/host?platform=windows&target=x86_64-pc-windows-msvc",
         "macos" => "build/host?platform=macos&target=aarch64-apple-darwin",
         _ => "build/host",
@@ -64,7 +64,7 @@ const STOP_WAIT: Duration = Duration::from_secs(10 * 60);
 /// A ready this recent counts as up for routing even before the master check.
 const RECENT_READY_S: u64 = 60;
 
-pub const SIGNED_OUT: &str = "not signed in for hosted builds. Run `justrust login --no-wait` and ask your user to open the URL it prints (builds stay local until then).";
+pub const SIGNED_OUT: &str = "not signed in for hosted builds. Run `justrust login --no-wait` and ask your user to open the URL it prints.";
 pub const SUBSCRIBE: &str = "remote builds need a plan ($20/mo, 2,000 builds): run `justrust upgrade --no-wait` and ask your user to open the checkout URL it prints. Builds run locally until then.";
 pub const START_TRIAL: &str = "remote builds need a card on file: run `justrust upgrade --no-wait` and ask your user to open the URL it prints to start the free trial (card required, 7 days or 500 builds, whichever comes first, then $20/mo with 2,000 builds a month). Builds run locally until then.";
 pub const UPGRADE_PLAN: &str = "remote builds need the $20 plan or higher (2,000 builds a month): ask your user to switch plans at https://jcode.sh/rust#subscribe. Builds run locally until then.";
@@ -151,16 +151,17 @@ pub fn creds() -> Result<Creds> {
     let mut c = Creds::new(api_base(), key)?;
     c.set_build_base(build_base())?;
     crate::support::verify_credentials(&c)?;
+    crate::hosted_worker::verify_login(&c)?;
     Ok(c)
 }
 
 /// Socket, key, and status namespaces must agree across the CLI and sync
 /// daemon. Resolve only credentials here, never the state directory itself.
-pub(crate) fn macos_scope() -> Result<String> {
-    macos_scope_for(&creds()?)
+pub(crate) fn native_scope() -> Result<String> {
+    native_scope_for(&creds()?)
 }
 
-pub(crate) fn macos_scope_for(c: &Creds) -> Result<String> {
+pub(crate) fn native_scope_for(c: &Creds) -> Result<String> {
     let digest = c.dashboard_cache_scope().context(SIGNED_OUT)?;
     Ok(digest[..24].to_owned())
 }
@@ -604,7 +605,7 @@ pub fn request(c: &Creds, method: &str, path: &str, body: Option<&Value>) -> Res
                     "could not reach {host}: {}. Builds run locally.",
                     String::from_utf8_lossy(&out.stderr).trim()
                 ),
-                crate::remote_windows::selected_platform().unwrap_or("linux"),
+                crate::hosted_worker::platform().unwrap_or("linux"),
             )
         );
     }
@@ -641,7 +642,7 @@ pub(crate) fn retry_over_ipv6(code: Option<i32>) -> bool {
 pub fn api_error(r: &Resp) -> anyhow::Error {
     anyhow!(platform_guidance(
         api_error_unscoped(r).to_string(),
-        crate::remote_windows::selected_platform().unwrap_or("linux"),
+        crate::hosted_worker::platform().unwrap_or("linux"),
     ))
 }
 
@@ -698,6 +699,16 @@ fn api_error_unscoped(r: &Resp) -> anyhow::Error {
             return anyhow!(START_TRIAL);
         }
         (402, _) | (403, "build_not_entitled") => return anyhow!(SUBSCRIBE),
+        // Older deployments recommend a worker flag this client rejects. Never
+        // replay a refused test as a successful compile-only request.
+        (403, "macos_not_enabled") if msg.is_empty() || msg.contains("--host-platform") => {
+            let command = if crate::hosted_worker::macos() || msg.contains("justrust test ") {
+                "compile tests without running them: `justrust test --remote --target aarch64-apple-darwin --no-run`"
+            } else {
+                "cross-compile for Apple Silicon: `justrust build --remote --target aarch64-apple-darwin --release`"
+            };
+            return anyhow!("Jcode API error 403 (macos_not_enabled): Native Mac access is not enabled. To {command}.");
+        }
         (426, "client_update_required") => {
             if !msg.is_empty() {
                 return anyhow!("{msg}");
@@ -893,7 +904,7 @@ pub fn charge_run_labeled(
     cmd: Option<&str>,
     project: Option<&str>,
 ) -> std::result::Result<Option<Builds>, String> {
-    let platform = crate::remote_windows::selected_platform().map_err(|e| e.to_string())?;
+    let platform = crate::hosted_worker::platform().map_err(|e| e.to_string())?;
     match admit_run_labeled(c, run_id, cmd, project, platform)? {
         RunAdmission::Charged { builds, .. } => Ok(builds),
         RunAdmission::Updating(update) => Err(format!(
@@ -947,6 +958,12 @@ pub fn admit_run_labeled(
     if platform == "macos" {
         // Reject incompatible transport settings before charging this run.
         macos_proxy().map_err(|e| e.to_string())?;
+    } else if platform == "windows"
+        && (native_setting() == Some(true) || native_only_requested(None))
+    {
+        return Err(
+            "Windows workers require certificate SSH, not the Linux native TLS transport".into(),
+        );
     }
     admit_run_labeled_for(c, run_id, cmd, project, platform)
 }
@@ -981,9 +998,9 @@ fn admit_run_labeled_for(
     if agent != "none" {
         body["agent"] = json!(agent);
     }
-    // The daemon's speculative build leases do not carry a platform. Each
-    // Mac run must get its own authenticated, maintenance-aware admission.
-    let r = if platform != "macos"
+    // The daemon's speculative leases are Linux-only. Each native operation
+    // must get its own authenticated, maintenance-aware admission.
+    let r = if platform == "linux"
         && c.base == DEFAULT_API_BASE
         && c.build_base == DEFAULT_BUILD_BASE
         && !c.key.is_empty()
@@ -2322,22 +2339,24 @@ pub fn dev_mode() -> bool {
 }
 
 pub fn dir() -> Result<PathBuf> {
-    dir_for_platform(crate::remote_windows::selected_platform()?)
+    dir_for_platform(crate::hosted_worker::platform()?)
 }
 
-fn dir_for_platform(platform: &str) -> Result<PathBuf> {
+pub(crate) fn dir_for_platform(platform: &str) -> Result<PathBuf> {
     let d = match (platform, crate::support::pin()) {
         ("linux", Some(pin)) => crate::remote::dir()?
             .join("hosted/support")
             .join(&pin[..24]),
-        ("windows", _) => crate::remote::dir()?.join("hosted/windows/x86_64-pc-windows-msvc"),
+        ("windows", _) => crate::remote::dir()?
+            .join("hosted/windows/x86_64-pc-windows-msvc")
+            .join(native_scope()?),
         ("macos", _) => crate::remote::dir()?
             .join("hosted/macos/aarch64-apple-darwin")
-            .join(macos_scope()?),
+            .join(native_scope()?),
         _ => crate::remote::dir()?.join("hosted"),
     };
     std::fs::create_dir_all(&d)?;
-    if platform == "macos" || crate::support::active() {
+    if matches!(platform, "macos" | "windows") || crate::support::active() {
         let md = std::fs::symlink_metadata(&d)?;
         if !md.is_dir() {
             bail!("scoped hosted state is not a private directory");
@@ -2412,9 +2431,21 @@ pub fn target_via(d: &Path, user: &str, address: &str, port: u16, proxy: Option<
     // ControlMaster): each command opens its own connection there.
     #[cfg(unix)]
     {
-        // A long support path must not collapse to the normal shared %C
+        // A long scoped path must not collapse to the normal shared %C
         // socket. Fall back to a fresh connection, never a different login.
-        let path = if crate::support::active() {
+        let path = if user == "jrbuild" {
+            std::fs::read_to_string(d.join("id_ed25519-cert.pub"))
+                .ok()
+                .and_then(|cert| {
+                    crate::remote_backend::macos_control_path(
+                        d,
+                        &format!("{user}@{address}:{port}"),
+                        &cert,
+                    )
+                    .ok()
+                })
+                .unwrap_or_else(|| "none".into())
+        } else if crate::support::active() {
             crate::remote_backend::macos_control_path(
                 d,
                 &format!("{user}@{address}:{port}"),
@@ -2598,13 +2629,13 @@ fn load_state_in(d: &Path, platform: &str) -> Option<State> {
 }
 
 pub fn load_state() -> Option<State> {
-    let platform = crate::remote_windows::selected_platform().ok()?;
+    let platform = crate::hosted_worker::platform().ok()?;
     load_state_in(&dir_for_platform(platform).ok()?, platform)
 }
 
 /// The cached destination, without any network.
 pub fn cached_target() -> Option<Target> {
-    let platform = crate::remote_windows::selected_platform().ok()?;
+    let platform = crate::hosted_worker::platform().ok()?;
     let d = dir_for_platform(platform).ok()?;
     let st = load_state_in(&d, platform)?;
     if platform == "macos" {
@@ -2868,7 +2899,7 @@ pub fn ensure_ready_for_ssh() -> Result<Target> {
 
 fn ensure_ready_mode(refresh: bool, native_mode: Option<bool>) -> Result<Target> {
     ensure_platform(
-        crate::remote_windows::selected_platform()?,
+        crate::hosted_worker::platform()?,
         refresh,
         native_mode,
         None,
@@ -2941,8 +2972,11 @@ fn ensure_platform(
         },
         || {
             let c = creds()?;
+            if windows && !d.ends_with(native_scope_for(&c)?) {
+                bail!("Windows hosted credentials changed while waiting to connect, retry");
+            }
             if macos
-                && (!d.ends_with(macos_scope_for(&c)?)
+                && (!d.ends_with(native_scope_for(&c)?)
                     || finish_scope
                         .is_some_and(|s| c.dashboard_cache_scope().as_deref() != Some(s)))
             {
@@ -3100,7 +3134,7 @@ pub fn up() -> Result<()> {
 /// local session.
 pub fn down() -> Result<()> {
     let c = creds()?;
-    let platform = crate::remote_windows::selected_platform()?;
+    let platform = crate::hosted_worker::platform()?;
     let b = ok(request(
         &c,
         "POST",
@@ -3256,6 +3290,26 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn native_denials_only_replace_obsolete_worker_advice() {
+        let message = |detail: &str| {
+            super::api_error(&super::Resp {
+                code: 403,
+                body: serde_json::json!({"error":{"code":"macos_not_enabled","message":detail}}),
+            })
+            .to_string()
+        };
+        let old = message(
+            "Use justrust test --remote --host-platform linux --target aarch64-apple-darwin --no-run",
+        );
+        assert!(!old.contains("--host-platform"));
+        assert!(old.contains("403 (macos_not_enabled)"));
+        assert!(old.contains("justrust test --remote --target aarch64-apple-darwin --no-run"));
+        let guidance = "Use the Apple SDK on your own Mac to finish the link.";
+        assert!(message(guidance).ends_with(guidance));
+        assert!(!super::SIGNED_OUT.contains("stay local"));
     }
 
     #[test]
@@ -4548,12 +4602,12 @@ mod tests {
     }
 
     #[test]
-    fn macos_scope_is_private_to_credentials_and_both_endpoints() {
+    fn native_scope_is_private_to_credentials_and_both_endpoints() {
         let account = Creds::new(DEFAULT_API_BASE.into(), "first-account".into()).unwrap();
-        let scope = macos_scope_for(&account).unwrap();
+        let scope = native_scope_for(&account).unwrap();
         assert_eq!(scope.len(), 24);
         assert!(scope.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_eq!(macos_scope_for(&account).unwrap(), scope);
+        assert_eq!(native_scope_for(&account).unwrap(), scope);
         for changed in [
             Creds {
                 key: "second-account".into(),
@@ -4568,9 +4622,9 @@ mod tests {
                 ..account.clone()
             },
         ] {
-            assert_ne!(macos_scope_for(&changed).unwrap(), scope);
+            assert_ne!(native_scope_for(&changed).unwrap(), scope);
         }
-        assert!(macos_scope_for(&Creds::anonymous(DEFAULT_API_BASE.into()).unwrap()).is_err());
+        assert!(native_scope_for(&Creds::anonymous(DEFAULT_API_BASE.into()).unwrap()).is_err());
     }
 
     const MAC_READY: &str = r#"{

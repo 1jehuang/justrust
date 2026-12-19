@@ -38,6 +38,7 @@ impl Invocation {
                     | "--build-dir"
                     | "--lockfile-path"
                     | "--host-platform"
+                    | "--platform"
                     | "--local"
                     | "--auto"
                     | "--remote"

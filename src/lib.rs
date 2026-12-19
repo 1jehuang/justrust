@@ -37,6 +37,7 @@ mod findings;
 mod gaps;
 mod hints;
 mod history;
+mod hosted_worker;
 mod incr_gc;
 mod install;
 mod ios_tools;
@@ -173,7 +174,11 @@ Give a reason for going local with `--local=\"why\"` (or
 JUSTRUST_LOCAL_REASON). A requested local build without a reason is refused
 unless JUSTRUST_REQUIRE_LOCAL_REASON=0 (env or ~/.config/jcode env file).
 
+The --target option selects the output, not the build machine. JustRust
+chooses the hosted worker automatically.
+
 Examples:
+  justrust build --remote --target aarch64-apple-darwin --release
   justrust check -p my-crate
   justrust test -p my-crate --lib some_module::
   justrust test -p my-crate -- --nocapture
@@ -712,9 +717,6 @@ enum RemoteCmd {
     },
     /// Create the machine, or start it if it is stopped.
     Up {
-        /// Hosted worker OS (linux, windows or macos), independent of Cargo --target.
-        #[arg(long = "platform", alias = "host-platform")]
-        platform: Option<String>,
         /// AWS region (default us-west-2).
         #[arg(long)]
         region: Option<String>,
@@ -800,6 +802,21 @@ struct RemoteArgs {
     args: Vec<String>,
 }
 
+impl RemoteArgs {
+    // Resolve the backend only after a pending login has had a chance to
+    // finish. Nested commands bypass the ordinary local/remote router.
+    fn run(self, sub: &str) -> anyhow::Result<()> {
+        let mut full = vec![OsString::from(sub)];
+        full.extend(self.args.iter().map(OsString::from));
+        if !hosted_worker::bind_request(sub, &full[1..])?
+            && remote_backend::load() == Some(remote_backend::Backend::Hosted)
+        {
+            route::validate_hosted_request(&full)?;
+        }
+        remote_build::run(sub, self.args)
+    }
+}
+
 /// `justrust <check|test|build|clippy|run|cargo> ARGS...` -> the subcommand
 /// and ARGS exactly as given, `--help` included (cargo's help, as before).
 fn passthrough_split(argv: &[OsString]) -> Option<(&'static str, Vec<OsString>)> {
@@ -812,18 +829,41 @@ fn passthrough_split(argv: &[OsString]) -> Option<(&'static str, Vec<OsString>)>
     Some((sub, argv[2..].to_vec()))
 }
 
-/// Select the hosted platform before routing nested Cargo commands. Give
-/// clap its own delimiter so it never consumes Cargo's leading `--`.
-fn remote_cli_args(mut argv: Vec<OsString>) -> anyhow::Result<Vec<OsString>> {
-    if argv.get(1).is_some_and(|a| a == "remote")
-        && matches!(
-            argv.get(2).and_then(|a| a.to_str()),
-            Some("check" | "test" | "build" | "clippy")
-        )
+/// A help request isn't a build. Pass only a known subcommand and the help
+/// flag to real Cargo, before login, reuse, SDK provisioning or source sync.
+fn check_cargo_args(sub: &str, args: &[OsString]) -> anyhow::Result<()> {
+    hosted_worker::reject_overrides(args)?;
+    if let Some(help) = args
+        .iter()
+        .take_while(|a| *a != "--")
+        .find(|a| *a == "-h" || *a == "--help")
     {
-        let args = remote_windows::take_platform_flags(argv.split_off(3))?;
-        argv.push("--".into());
-        argv.extend(args);
+        let mut cargo = std::process::Command::new(paths::real_cargo()?);
+        return Err(sys::exec(cargo.arg(sub).arg(help)).into());
+    }
+    Ok(())
+}
+
+fn remote_cargo_sub(argv: &[OsString]) -> Option<&str> {
+    match (argv.get(1)?.to_str()?, argv.get(2)?.to_str()?) {
+        ("remote", sub @ ("check" | "test" | "build" | "clippy")) => Some(sub),
+        _ => None,
+    }
+}
+
+/// Nested commands take verbatim Cargo args, including a leading `--`.
+/// Give clap its own delimiter so it never consumes Cargo's separator.
+fn remote_cli_args(mut argv: Vec<OsString>) -> anyhow::Result<Vec<OsString>> {
+    if remote_cargo_sub(&argv).is_some() {
+        argv.insert(3, "--".into());
+    } else if argv.get(1).is_some_and(|a| a == "remote") {
+        match argv.get(2).and_then(|a| a.to_str()) {
+            Some("up") => hosted_worker::reject_overrides(&argv[3..])?,
+            Some("use") if argv.get(3).is_some_and(|s| s == "hosted") => {
+                hosted_worker::reject_overrides(&argv[4..])?;
+            }
+            _ => {}
+        }
     }
     Ok(argv)
 }
@@ -892,13 +932,6 @@ fn route_then_accelerate(
 }
 
 fn agent(sub: &str, args: Vec<OsString>) -> ! {
-    let args = match remote_windows::take_platform_flags(args) {
-        Ok(args) => args,
-        Err(e) => {
-            eprintln!("justrust: {e:#}");
-            std::process::exit(2);
-        }
-    };
     let (args, route_mode, local_why) = take_route_flags(args);
     let (args, rerun) = test_reuse::take_rerun_flag(args);
     if let Some(m) = route_mode {
@@ -923,48 +956,31 @@ fn agent(sub: &str, args: Vec<OsString>) -> ! {
             }
         }
     }
-    match remote_windows::selected_platform() {
-        // Explicit native hosts never fall through to a local test result,
-        // Linux build daemon or a differently configured SSH destination.
-        Ok(platform @ ("windows" | "macos"))
-            if std::env::var_os(route::ON_AGENT).is_none()
-                && if platform == "macos" {
-                    route::mode() != route::Mode::Off
-                } else {
-                    route_mode != Some("off")
-                } =>
-        {
-            let args = full[1..]
-                .iter()
-                .map(|a| {
-                    a.to_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| anyhow::anyhow!("native {platform} arguments must be UTF-8"))
-                })
-                .collect::<anyhow::Result<Vec<_>>>();
-            let result = args.and_then(|args| remote_build::run(sub, args));
-            if let Err(e) = result {
-                eprintln!("justrust: {e:#}");
+    // A remote request that requires a native runtime cannot use a local
+    // test result, a Linux prediction or a different transport on failure.
+    if route::requested_mode() == route::Mode::Force {
+        match hosted_worker::bind_request(sub, &full[1..]) {
+            Ok(false) => {}
+            Ok(true) => {
+                let result = full[1..]
+                    .iter()
+                    .map(|arg| {
+                        arg.to_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| anyhow::anyhow!("native arguments must be UTF-8"))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()
+                    .and_then(|args| remote_build::run(sub, args));
+                if let Err(e) = result {
+                    eprintln!("justrust: {e:#}");
+                }
+                std::process::exit(2);
             }
-            std::process::exit(2);
+            Err(e) => {
+                eprintln!("justrust: {e:#}");
+                std::process::exit(2);
+            }
         }
-        Ok("windows") if !cfg!(windows) => {
-            eprintln!(
-                "justrust: native Windows execution cannot run locally on this platform; remove --local"
-            );
-            std::process::exit(2);
-        }
-        Ok("macos") if !cfg!(all(target_os = "macos", target_arch = "aarch64")) => {
-            eprintln!(
-                "justrust: native Apple Silicon execution cannot run locally on this platform; remove --local"
-            );
-            std::process::exit(2);
-        }
-        Err(e) => {
-            eprintln!("justrust: {e:#}");
-            std::process::exit(2);
-        }
-        _ => {}
     }
     // A caller-selected Darwin destination is local to this invocation. It
     // must not become a daemon prediction, a support retry or a worker path.
@@ -978,6 +994,17 @@ fn agent(sub: &str, args: Vec<OsString>) -> ! {
                 std::process::exit(1);
             }
         }
+    }
+    // Don't reuse a verdict from another backend for a target that cannot
+    // be tested here. A matched native request already exited above.
+    if sub == "test"
+        && route::mode() == route::Mode::Force
+        && std::env::var_os(route::ON_AGENT).is_none()
+        && remote_backend::load() == Some(remote_backend::Backend::Hosted)
+        && let Err(e) = route::validate_hosted_request(&full)
+    {
+        eprintln!("justrust: {e}");
+        std::process::exit(1);
     }
     // An identical passing test run needs no sync, build or run at all.
     if !rerun && let Some(code) = test_reuse::try_reuse(&full) {
@@ -1117,6 +1144,11 @@ pub fn main() -> anyhow::Result<()> {
             std::env::var_os("JUSTRUST_RUN_DIR").is_some(),
             std::env::var("JUSTRUST_CARGO_ROUTE").ok().as_deref(),
         ) {
+            if let Some(sub @ ("check" | "build" | "test" | "clippy" | "run" | "zigbuild")) =
+                args.first().and_then(|s| s.to_str())
+            {
+                check_cargo_args(sub, &args[1..])?;
+            }
             route::maybe_remote(&args);
         }
         record::main(args);
@@ -1128,6 +1160,9 @@ pub fn main() -> anyhow::Result<()> {
     // `test --skip x` and failed).
     let argv: Vec<OsString> = std::env::args_os().collect();
     if let Some((sub, rest)) = passthrough_split(&argv) {
+        if sub != "cargo" {
+            check_cargo_args(sub, &rest)?;
+        }
         account::poll_pending();
         if sub == "cargo" {
             record::main(rest);
@@ -1135,6 +1170,9 @@ pub fn main() -> anyhow::Result<()> {
         agent(sub, rest);
     }
 
+    if let Some(sub) = remote_cargo_sub(&argv) {
+        check_cargo_args(sub, &argv[3..])?;
+    }
     let cli = Cli::parse_from(remote_cli_args(argv)?);
     // A customer's link-only machine needs neither an account nor a network
     // connection. Do not poll a pending login or start telemetry/updates.
@@ -1427,32 +1465,16 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Upgrade { plan, no_wait } => account::upgrade(plan, no_wait)?,
         Command::Remote { cmd } => match cmd {
             RemoteCmd::Up {
-                platform,
                 region,
                 instance_type,
                 on_demand,
                 idle_minutes,
-            } => {
-                if let Some(platform) = platform {
-                    if remote_backend::load() != Some(remote_backend::Backend::Hosted) {
-                        anyhow::bail!(
-                            "--platform requires the hosted backend: use `justrust remote use hosted --platform windows`"
-                        );
-                    }
-                    remote_windows::select(&platform)?;
-                    // The explicit selection also overrides a stored setup default
-                    // for this single-threaded command invocation.
-                    unsafe {
-                        std::env::set_var("JUSTRUST_HOST_PLATFORM", platform);
-                    }
-                }
-                remote::up(remote::UpOptions {
-                    region,
-                    instance_type,
-                    on_demand,
-                    idle_minutes,
-                })?
-            }
+            } => remote::up(remote::UpOptions {
+                region,
+                instance_type,
+                on_demand,
+                idle_minutes,
+            })?,
             RemoteCmd::Down => remote::down()?,
             RemoteCmd::Destroy { yes } => {
                 if !yes {
@@ -1469,10 +1491,10 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             RemoteCmd::Gc { apply, prefix } => remote_evict::command(apply, &prefix)?,
             RemoteCmd::Ssh { cmd } => remote::ssh(cmd)?,
             RemoteCmd::ToolchainSlots { cmd } => toolchain::slots::remote(cmd)?,
-            RemoteCmd::Check(a) => remote_build::run("check", a.args)?,
-            RemoteCmd::Test(a) => remote_build::run("test", a.args)?,
-            RemoteCmd::Build(a) => remote_build::run("build", a.args)?,
-            RemoteCmd::Clippy(a) => remote_build::run("clippy", a.args)?,
+            RemoteCmd::Check(a) => a.run("check")?,
+            RemoteCmd::Test(a) => a.run("test")?,
+            RemoteCmd::Build(a) => a.run("build")?,
+            RemoteCmd::Clippy(a) => a.run("clippy")?,
             RemoteCmd::Use { kind, args } => remote_backend::use_command(&kind, &args)?,
             RemoteCmd::Env { refresh } => remote_backend::env_command(refresh)?,
         },

@@ -698,6 +698,7 @@ pub fn command(action: &str, args: Vec<OsString>) -> Result<()> {
         }
         "prebuild" => {
             let args: Vec<OsString> = args.into_iter().skip_while(|a| a == "--").collect();
+            crate::hosted_worker::reject_overrides(&args)?;
             let req = request_for(&args, true)
                 .context("prebuild takes `check|test|build|clippy ARGS...`")?;
             let mut s = connect()?;

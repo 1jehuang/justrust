@@ -31,7 +31,6 @@ def helper(name, directory=CI.parent / 'scripts'):
 
 
 probe = helper('verify-hosted-mac')
-LINUX = ['--remote', '--host-platform', 'linux']
 TARGET = ['--target', probe.TARGET]
 RETRY = [*TARGET, '--release']
 RETRIES = {'build': RETRY, 'check': TARGET, 'clippy': TARGET, 'test': [*TARGET, '--no-run']}
@@ -40,9 +39,9 @@ FAIL_MARKER = 'deliberate fixture release failure'
 
 def denial(verb):
     purpose = 'compile tests without running them' if verb == 'test' else 'cross-compile for Apple Silicon'
-    advice = ' '.join(['justrust', verb, *LINUX, *RETRIES[verb]])
+    advice = ' '.join(['justrust', verb, '--remote', *RETRIES[verb]])
     return ('Native macOS hosted builds are not enabled for this account. '
-            f'To {purpose} (v0.1.121+): `{advice}`.')
+            f'To {purpose} (v0.1.127+): `{advice}`.')
 
 
 def fixture_workspace(temp, create, name='mac-fixture'):
@@ -124,25 +123,32 @@ def simulate_denial(work, client, home):
         env = dict(os.environ, JCODE_HOME=str(home / 'fixture'), JCODE_API_KEY='offline-fixture', JCODE_API_BASE=base,
                    JUSTRUST_BUILD_BASE=base, JUSTRUST_HOME=str(home), JUSTRUST_NO_UPDATE='1',
                    JUSTRUST_NO_TELEMETRY='1', NO_PROXY='127.0.0.1', no_proxy='127.0.0.1')
-        env.pop('JUSTRUST_HOST_PLATFORM', None)
+        # Realistic upgrade: all three old preference sources are present.
+        # Seed files directly since these options no longer exist on the CLI.
+        env['JUSTRUST_HOST_PLATFORM'] = 'windows'
+        (home / 'remote').mkdir(parents=True, exist_ok=True)
+        (home / 'platform').mkdir(parents=True, exist_ok=True)
+        (home / 'remote/hosted-platform.json').write_text('"macos"')
+        (home / 'platform/config.json').write_text('{"values":{"host-platform":"macos"}}')
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for args in (['remote', 'use', 'hosted', '--platform', 'macos'],
-                         ['setup', 'set', 'host-platform', 'macos']):
-                probe.require(not probe.invoke(work, [client, *args], env).returncode, 'Cannot set Mac defaults')
-            probe.require(all(path in ('/v1/me', '/v1/build/host') for path in seen), 'Unexpected setup call')
-            for verb, retry in RETRIES.items():
-                seen.clear()
-                # A real native test request may run tests. The Linux advice must not.
-                flags = TARGET if verb == 'test' else retry
-                result = probe.invoke(work, [client, verb, '--remote', *flags], env)
-                advice = ' '.join(['justrust', verb, *LINUX, *retry])
-                probe.require(seen == [('/v1/build/runs', 'macos', ' '.join([verb, *flags]))]
-                              and result.returncode != 0 and '403 (macos_not_enabled)' in result.stdout
-                              and f'`{advice}`' in result.stdout and not (work / 'target').exists(),
-                              f'Expected one native Mac refusal, intact {verb} advice and no fallback')
-                print('Simulated native Mac 403: one admission, no build. Testing:', advice, flush=True)
+            for verb, flags in RETRIES.items():
+                result = probe.invoke(work, [client, verb, '--remote', '--host-platform', 'macos', *flags], env)
+                probe.require(not seen and result.returncode != 0 and '--target aarch64-apple-darwin' in result.stdout
+                              and not (work / 'target').exists(), f'Expected local {verb} migration advice')
+            setup = probe.invoke(work, [client, 'remote', 'use', 'hosted'], env)
+            probe.require(not setup.returncode and seen and all(path in ('/v1/me', '/v1/build/host') for path in seen),
+                          'Expected ordinary hosted setup, not a native worker request')
+            seen.clear()
+            # Only executing the targeted tests needs a Mac. Never silently change this to --no-run.
+            result = probe.invoke(work, [client, 'test', '--remote', *TARGET], env)
+            probe.require(seen == [('/v1/build/runs', 'macos', ' '.join(['test', *TARGET]))]
+                          and result.returncode != 0 and '403 (macos_not_enabled)' in result.stdout
+                          and denial('test') in result.stdout and not (work / 'target').exists(),
+                          'Expected one native test refusal, intact advice and no fallback')
+            check_mac_defaults(home)
+            print('Retired host flags: no requests. Native test denial: one admission, no build.', flush=True)
         finally:
             server.shutdown()
             thread.join()
@@ -161,7 +167,7 @@ def check_retries(work, client, home):
     probe.require(not os.path.lexists(work / 'target' / probe.TARGET / 'debug'), 'Previous debug output')
     for verb in ('check', 'clippy', 'test'):
         flags = RETRIES[verb]
-        result = probe.invoke(work, [client, verb, *LINUX, *flags], env)
+        result = probe.invoke(work, [client, verb, '--remote', *flags], env)
         run, args = probe.hosted_receipt(work, client, env, verb, result)
         # The CLI asks Cargo for a machine-readable list of test products.
         extra = ['--message-format=json-render-diagnostics'] if verb == 'test' else []
@@ -182,6 +188,7 @@ def prepare():
     cli.chmod(0o700)
     probe.require(probe.arm64_executable(cli), 'Expected an Apple Silicon client')
     production.validate_release(cli, info['version'])
+    probe.check_version(root, cli, os.environ)
     print('arm64 Mac client:', info['tag'], hashlib.sha256(binary).hexdigest(), flush=True)
     fixture(root)
     subprocess.run(verify, cwd=root, check=True)
@@ -223,7 +230,7 @@ def rebuild(work, client, redirected, original):
     src = work / 'tool/src/main.rs'
     source = src.read_text()
     flags = [*probe.FLAGS, '-p', 'release-tool', '--bin', 'release-tool']
-    command = [client, 'build', *LINUX, *flags, '--target-dir', str(redirected)]
+    command = [client, 'build', '--remote', *flags, '--target-dir', str(redirected)]
     expected = ['build', *flags, probe.worker_flag(redirected)]
 
     src.write_text(f'compile_error!("{FAIL_MARKER}");\n' + source)
@@ -269,7 +276,7 @@ def check_replay(result):
 def sdk_build(work, client, home, out):
     # This import isn't in the Linux framework stubs. Require actual SDK
     # finishing on the client Mac, not a full native build or a hosted Mac.
-    env = dict(os.environ, JUSTRUST_HOST_PLATFORM='linux', JUSTRUST_REMOTE='force')
+    env = dict(os.environ, JUSTRUST_REMOTE='force')
     probe.require(not os.path.lexists(out), 'Previous SDK output exists')
     probe.require(probe.preview(work, client, env)[1] == SDK_APPROVED, 'Unexpected SDK fixture digest')
     result = probe.invoke(work, [client, 'macos-link', 'build', '--mac', 'local', '--target', probe.TARGET,

@@ -400,9 +400,12 @@ pub fn use_command(kind: &str, args: &[String]) -> Result<()> {
             }
         }
         "hosted" => {
-            let platform = crate::remote_windows::setup_args(args)?;
+            if !args.is_empty() {
+                bail!(
+                    "use `justrust remote use hosted` without options. JustRust chooses the hosted worker automatically. Pass --target to the build command"
+                );
+            }
             crate::remote_hosted::check_use()?;
-            crate::remote_windows::select(&platform)?;
             Backend::Hosted
         }
         "off" | "none" => {
@@ -416,10 +419,7 @@ pub fn use_command(kind: &str, args: &[String]) -> Result<()> {
         }
         other => bail!("unknown backend {other}: use hosted, aws, ssh, or off"),
     };
-    // Hosted selection already stopped the daemon before switching platforms.
-    if b != Backend::Hosted {
-        crate::remote_daemon::stop();
-    }
+    crate::remote_daemon::stop();
     save(&b)?;
     println!("remote builds use {}", b.label());
     Ok(())

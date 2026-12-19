@@ -12,11 +12,26 @@ machine you can reach over ssh, Linux or macOS (Apple Silicon or Intel),
 with no account: `justrust remote use ssh <[user@]host> [ssh options]`.
 See [Your own machine over ssh](#your-own-machine-over-ssh).
 
-For macOS targets you can also [compile on hosted Linux](macos-linux.md).
-Portable binaries link there. For SDK framework imports, transfer just the
-compiled inputs to a Mac you manage for the final link.
-If you get [`403 macos_not_enabled`](macos-linux.md#hosted-mac-access-denied),
-switch the host to Linux and keep the Apple Silicon target.
+Choose the backend, not the hosted worker OS. JustRust uses the command and
+Cargo target to pick a worker. For example, this returns a native Apple
+Silicon executable from a Linux build:
+
+```sh
+justrust build --remote --target aarch64-apple-darwin --release
+```
+
+See [macOS builds](macos-linux.md) for Apple SDK linking and tests. If an
+older client gets [`403 macos_not_enabled`](macos-linux.md#hosted-mac-access-denied),
+update to v0.1.127 or later and remove any worker flags. The client ignores
+saved host preferences. `--local`, `--remote`, `--auto` and custom SSH backends
+still work as before.
+
+Pass one `--target` when requesting a different platform. Hosted commands
+do not forward `CARGO_BUILD_TARGET`. With no target, the hosted default is
+Linux. For `x86_64-pc-windows-msvc`, explicit remote `check`, `clippy` and
+`test` requests need Windows access. A `build --remote --release` for that
+target cross-compiles on Linux and still requires Microsoft SDK license
+consent. Hosted MSVC debug builds are not supported.
 
 ```text
 justrust login                      sign in: selects hosted builds

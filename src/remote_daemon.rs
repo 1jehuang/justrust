@@ -66,12 +66,12 @@ enum DaemonScope {
 impl DaemonScope {
     fn current() -> Result<Self> {
         crate::support::verify_transport()?;
-        match crate::remote_windows::selected_platform()? {
+        match crate::hosted_worker::platform()? {
             "macos" => {
                 if remote_backend::load() != Some(Backend::Hosted) {
                     bail!("native macOS execution requires the hosted backend");
                 }
-                Ok(Self::Macos(crate::remote_hosted::macos_scope()?))
+                Ok(Self::Macos(crate::remote_hosted::native_scope()?))
             }
             platform => Ok(Self::Other(platform)),
         }
@@ -142,7 +142,7 @@ impl DaemonScope {
         }
         match self {
             Self::Macos(scope) => {
-                let dir = crate::remote_hosted::dir()?;
+                let dir = crate::remote_hosted::dir_for_platform("macos")?;
                 if !dir.ends_with(scope) {
                     bail!("macOS hosted credentials changed while resolving daemon state");
                 }
@@ -480,7 +480,7 @@ pub fn pre_sync(roots: &[PathBuf]) -> Result<(usize, f64)> {
 /// Fast non-spawning check: true only when a matching daemon is already running
 /// with a live link and a recent clean hosted admission for `key`.
 pub fn hosted_warm_ready(key: &str) -> bool {
-    if key.is_empty() || matches!(crate::remote_windows::selected_platform(), Ok("macos")) {
+    if key.is_empty() || !matches!(crate::hosted_worker::platform(), Ok("linux")) {
         return false;
     }
     let Ok(sock_file) = sock_path() else {
@@ -696,12 +696,25 @@ fn shutdown_and_wait(s: &UnixStream) {
     while matches!(r.read(&mut buf), Ok(n) if n > 0) {}
 }
 
-/// Stop a running daemon (backend changed or `remote use off`).
+/// A backend change must also retire any credential-bound native daemon,
+/// even though management commands no longer have a persistent worker OS.
 pub fn stop() {
-    if let Ok(p) = sock_path()
-        && let Ok(s) = UnixStream::connect(&p)
-    {
-        shutdown_and_wait(&s);
+    let stop_scope = |scope: DaemonScope| {
+        if let Ok(p) = scope.socket()
+            && let Ok(s) = UnixStream::connect(&p)
+        {
+            shutdown_and_wait(&s);
+        }
+    };
+    stop_scope(DaemonScope::Other("linux"));
+    if remote_backend::load() == Some(Backend::Hosted) && !crate::support::active() {
+        // Older clients could also start a dedicated Windows admission daemon.
+        stop_scope(DaemonScope::Other("windows"));
+        if crate::remote::dir().is_ok_and(|d| d.join("hosted/macos").is_dir())
+            && let Ok(id) = crate::remote_hosted::native_scope()
+        {
+            stop_scope(DaemonScope::Macos(id));
+        }
     }
 }
 
@@ -730,12 +743,9 @@ fn spawn(scope: &DaemonScope) -> Result<()> {
     if crate::support::active() {
         c.arg("support");
     }
-    // A daemon launched from a saved platform selection must not follow a
-    // later platform change on its next background reconnect.
-    match scope {
-        DaemonScope::Macos(id) => c.env("JUSTRUST_HOST_PLATFORM", "macos").arg(id),
-        DaemonScope::Other(platform) => c.env("JUSTRUST_HOST_PLATFORM", platform),
-    };
+    if let DaemonScope::Macos(id) = scope {
+        c.arg(id);
+    }
     c
         // Long-lived and shared by every build: per-build switches of the
         // build that happened to start it must not stick. Builds still opt
@@ -1288,6 +1298,9 @@ fn daemon(macos_scope: Option<&str>) -> Result<()> {
         crate::support::bind_daemon()?;
         None
     } else {
+        if let Some(id) = macos_scope {
+            crate::hosted_worker::bind_mac_daemon(id)?;
+        }
         macos_scope
     };
     let backend = remote_backend::load().context("no remote backend configured")?;
@@ -4812,7 +4825,8 @@ mod tests {
                 .env_remove("JCODE_API_KEY")
                 .env_remove("JCODE_API_BASE")
                 .env_remove("JUSTRUST_BUILD_BASE")
-                .env_remove("JUSTRUST_HOST_PLATFORM")
+                .env_remove(crate::route::ON_AGENT)
+                .env("JUSTRUST_HOST_PLATFORM", "windows")
                 .env_remove("JUSTRUST_PEER_SOCK")
                 .env_remove("JUSTRUST_DEPCACHE_NAMESPACE")
                 .env("JUSTRUST_HOSTED_SESSION", "1")
@@ -4857,7 +4871,11 @@ mod tests {
             std::fs::read_to_string(path).ok()
         };
         std::fs::write(linux.state("daemon-status").unwrap(), "linux").unwrap();
-        crate::remote_windows::select("macos").unwrap();
+        assert!(crate::hosted_worker::bind_mac_daemon("wrong-scope").is_err());
+        assert!(
+            crate::hosted_worker::bind_request("test", &["--target=aarch64-apple-darwin".into()])
+                .unwrap()
+        );
         let first = DaemonScope::current().unwrap();
         let id = first.macos().unwrap();
         let socket = first.socket().unwrap();
@@ -4907,6 +4925,8 @@ mod tests {
         login("key-one", "first");
         remote_backend::save(&Backend::Aws).unwrap();
         assert!(first.verify().is_err());
+        assert!(crate::remote_macos::selected());
+        assert!(!peercache::enabled());
         remote_backend::save(&Backend::Hosted).unwrap();
         assert_eq!(status_hint().as_deref(), Some("mac-one"));
         assert_eq!(
@@ -4914,10 +4934,10 @@ mod tests {
             "linux"
         );
 
-        // Swapping platforms must retire this socket, not the new platform's.
+        // A backend change still retires the matching private socket.
         let old = UnixListener::bind(&socket).unwrap();
         old.set_nonblocking(true).unwrap();
-        let switch = std::thread::spawn(|| crate::remote_windows::select("linux"));
+        let switch = std::thread::spawn(stop);
         let start = Instant::now();
         let mut connection = loop {
             match old.accept() {
@@ -4938,14 +4958,13 @@ mod tests {
         ));
         assert_eq!(DaemonScope::current().unwrap().macos(), Some(id));
         drop(connection);
-        switch.join().unwrap().unwrap();
+        switch.join().unwrap();
         drop(old);
         std::fs::remove_file(&socket).unwrap();
-        assert_eq!(
+        assert_ne!(
             DaemonScope::current().unwrap().socket().unwrap(),
             linux.socket().unwrap()
         );
-        crate::remote_windows::select("macos").unwrap();
 
         let expected = id.to_owned();
         std::thread::spawn(move || daemon(Some(&expected)).unwrap());

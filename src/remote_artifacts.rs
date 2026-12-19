@@ -454,20 +454,20 @@ fn selected_run(req: &Request) -> Result<(PathBuf, Vec<serde_json::Value>)> {
 
 /// Cargo's explicit target selector, before any trailing command arguments.
 /// Empty means malformed or multiple selectors, which routing must reject.
-pub(crate) fn build_target(args: &[String]) -> Option<&str> {
-    let mut args = args.iter().take_while(|a| a.as_str() != "--");
+pub(crate) fn build_target(args: &[impl AsRef<std::ffi::OsStr>]) -> Option<&str> {
+    let mut args = args.iter().map(AsRef::as_ref).take_while(|a| *a != "--");
     let mut target = None;
     while let Some(arg) = args.next() {
         if arg == "--target" {
             if target.is_some() {
                 return Some("");
             }
-            target = Some(args.next().map(String::as_str).unwrap_or(""));
-        } else if let Some(value) = arg.strip_prefix("--target=") {
+            target = Some(args.next().and_then(|a| a.to_str()).unwrap_or(""));
+        } else if let Some(value) = arg.as_encoded_bytes().strip_prefix(b"--target=") {
             if target.is_some() {
                 return Some("");
             }
-            target = Some(value);
+            target = Some(std::str::from_utf8(value).unwrap_or(""));
         }
     }
     target

@@ -49,7 +49,6 @@ fi"#,
             .env("JUSTRUST_HOME", root)
             .env("JUSTRUST_REAL_CARGO", root.join("cargo"))
             .env("JUSTRUST_TOOLCHAIN", "system")
-            .env("JUSTRUST_HOST_PLATFORM", "linux")
             .env("PATH", root)
             .output().unwrap();
         assert!(output.status.success(), "{output:?}");

@@ -54,6 +54,22 @@ class HostedReleaseTest(unittest.TestCase):
                 invoke.assert_called_once()
                 self.assertEqual(invoke.call_args.args[1][1:], ['support', 'preview'])
 
+    def test_approved_verifier_requires_a_target_only_client_before_upload(self):
+        for version in ('0.1.126', '0.1.127-alpha', 'invalid', '0.1.127', '0.2.0'):
+            with self.subTest(version=version), patch('sys.argv', ['verify', '--package', 'tool', '--approve', DIGEST]), \
+                    patch.object(probe.shutil, 'which', return_value='/example/justrust'), \
+                    patch.object(probe, 'preview', return_value=([], DIGEST)), \
+                    patch.object(probe, 'invoke') as invoke, patch.object(probe, 'staging_parent') as staging:
+                invoke.return_value = subprocess.CompletedProcess([], 0, f'justrust {version}\n')
+                staging.side_effect = SystemExit('staging')
+                current = version in ('0.1.127', '0.2.0')
+                with self.assertRaisesRegex(SystemExit, 'staging' if current else 'justrust update'):
+                    probe.main()
+                self.assertEqual(staging.call_count, int(current))
+                invoke.assert_called_once()
+                self.assertEqual(invoke.call_args.args[1], ['/example/justrust', '--version'])
+                self.assertNotIn('JUSTRUST_HOST_PLATFORM', invoke.call_args.args[2])
+
     def test_staging_refuses_links_traversal_and_changed_bytes(self):
         (self.root / 'Cargo.toml').write_text('[workspace]\n')
         (self.root / 'link').symlink_to('Cargo.toml')
@@ -85,7 +101,8 @@ class HostedReleaseTest(unittest.TestCase):
     def simulate(self, cpu=0x0100000c, redirected=False, names=('private-name',)):
         def invoke(root, command, env):
             if command[1] == 'build':
-                self.assertEqual(command[2:5], ['--remote', '--host-platform', 'linux'])
+                self.assertEqual(command[2], '--remote')
+                self.assertNotIn('--host-platform', command)
                 for name in names:
                     product(self.folder / name, cpu)
                 return subprocess.CompletedProcess([], 0, f'private-output justrust show {RUN}')
@@ -168,7 +185,7 @@ class HostedReleaseTest(unittest.TestCase):
         server.assert_not_called()
 
     def test_ci_recovery_must_match_the_public_command_and_not_accept_stale_products(self):
-        expected = 'justrust build --remote --host-platform linux --target aarch64-apple-darwin --release'
+        expected = 'justrust build --remote --target aarch64-apple-darwin --release'
         self.assertIn(f'`{expected}`', ci.denial('build')[:200])
         self.assertIn(expected, (ci.CI.parent / 'docs/macos-linux.md').read_text().splitlines())
         self.receipt['args'] = ['build', '--target', probe.TARGET, '--release']
@@ -195,17 +212,20 @@ class HostedReleaseTest(unittest.TestCase):
 
     def test_ci_all_advice_is_intact_and_linux_tests_are_never_executed(self):
         for verb, extra in [('build', ' --release'), ('check', ''), ('clippy', ''), ('test', ' --no-run')]:
-            command = f'justrust {verb} --remote --host-platform linux --target aarch64-apple-darwin{extra}'
+            command = f'justrust {verb} --remote --target aarch64-apple-darwin{extra}'
             self.assertIn(f'`{command}`', ci.denial(verb)[:200])
+            self.assertIn('v0.1.127+', ci.denial(verb))
+            self.assertNotIn('--host-platform', ci.denial(verb))
         seen = []
 
         def invoke(root, command, env):
             self.assertEqual(env['JUSTRUST_HOST_PLATFORM'], 'macos')
             if command[1] != 'show':
                 seen.append(command)
-                self.assertEqual(command[2:5], ['--remote', '--host-platform', 'linux'])
+                self.assertEqual(command[2], '--remote')
+                self.assertNotIn('--host-platform', command)
                 return subprocess.CompletedProcess([], 0, f'justrust show {RUN}')
-            args = [seen[-1][1], *seen[-1][5:]]
+            args = [seen[-1][1], *seen[-1][3:]]
             if args[0] == 'test':
                 args.append('--message-format=json-render-diagnostics')
             return subprocess.CompletedProcess([], 0, json.dumps(dict(self.receipt, args=args)))
@@ -214,7 +234,7 @@ class HostedReleaseTest(unittest.TestCase):
                 patch.object(ci, 'check_mac_defaults'), contextlib.redirect_stdout(io.StringIO()):
             ci.check_retries(self.root, 'jr', self.root)
             self.assertEqual([args[1] for args in seen], ['check', 'clippy', 'test'])
-            self.assertEqual(seen[-1][5:], ['--target', probe.TARGET, '--no-run'])
+            self.assertEqual(seen[-1][3:], ['--target', probe.TARGET, '--no-run'])
             helper.return_value.collect.assert_called_once()
             helper.return_value.execute.assert_not_called()
             (self.out / probe.TARGET / 'debug').mkdir(parents=True)
@@ -246,7 +266,7 @@ class HostedReleaseTest(unittest.TestCase):
                                    exit=0 if case == 'mismatched-exit' else code)
                     return subprocess.CompletedProcess([], 0, json.dumps(receipt))
                 self.assertNotEqual(case, 'wrong-input')
-                self.assertEqual(command, ['jr', 'build', *ci.LINUX, *flags, '--target-dir', str(out)])
+                self.assertEqual(command, ['jr', 'build', '--remote', *flags, '--target-dir', str(out)])
                 if broken and case == 'damage':
                     other.write_bytes(other.read_bytes() + b'changed')
                 if not broken:
@@ -291,7 +311,7 @@ class HostedReleaseTest(unittest.TestCase):
 
     def test_ci_sdk_requires_the_current_hosted_link_package_and_matching_output(self):
         def invoke(root, command, env):
-            self.assertEqual(env['JUSTRUST_HOST_PLATFORM'], 'linux')
+            self.assertEqual(env.get('JUSTRUST_HOST_PLATFORM'), ci.os.getenv('JUSTRUST_HOST_PLATFORM'))
             self.assertEqual(env['JUSTRUST_REMOTE'], 'force')
             if command[1:3] == ['macos-link', 'build']:
                 self.assertEqual(command[3:], ['--mac', 'local', '--target', probe.TARGET, '-p', 'darwin-smoke',

@@ -1,27 +1,30 @@
 # Build macOS binaries on hosted Linux
 
-Use **`justrust build`** to stay entirely on hosted Linux. Use
-**`justrust macos-link build`** when a binary may need the Apple SDK at the
-last link, or when you also want to sign, verify or run it on a trusted Mac.
-Neither command rebuilds the Cargo workspace on a Mac.
+Choose the **target** you want to run on. JustRust chooses the worker. For
+an Apple Silicon release on a [hosted account](#set-up-hosted-linux), run:
+
+```sh
+justrust build --remote --target aarch64-apple-darwin --release
+```
+
+This builds on Linux and returns native arm64 Mach-O binaries to
+`target/aarch64-apple-darwin/release/`. Use `x86_64-apple-darwin` for Intel.
+The output runs on a compatible Mac without Linux or emulation.
 
 ## Hosted Mac access denied
 
-`403 macos_not_enabled` means your account cannot use the hosted Mac. The
-restriction is on the **host**, not the Apple Silicon **target**. If your
-project can cross-compile on Linux and you already use the hosted backend,
-retry without changing your defaults:
+`403 macos_not_enabled` means your account cannot use the native Mac worker.
+It doesn't prevent cross-compiling a macOS binary. On a client older than
+**v0.1.127**, run `justrust update`. Remove `--host-platform` from your command.
+The new client ignores old worker preferences in setup, the environment and
+the hosted backend. You do not need to change your saved settings.
+
+The release command above builds Cargo's default members. It does **not**
+replay a refused request. Keep your package, binary and feature selections.
+For example, with a lockfile and a [dedicated output directory](#choose-where-the-release-binary-comes-back):
 
 ```sh
-justrust build --remote --host-platform linux --target aarch64-apple-darwin --release
-```
-
-That command builds Cargo's default members. It does **not** replay the
-rejected command. Keep your package, binary and feature selections. For
-example, with a lockfile and a [dedicated output directory](#choose-where-the-release-binary-comes-back):
-
-```sh
-justrust build --remote --host-platform linux --release --locked --target aarch64-apple-darwin \
+justrust build --remote --release --locked --target aarch64-apple-darwin \
   -p my-package --bin myapp --target-dir "$HOME/justrust-output/myapp"
 ```
 
@@ -34,12 +37,11 @@ If only the final link needs the Apple SDK, use [JustRust v0.1.125 or newer](#co
 on a trusted Mac with Command Line Tools. Use a **new** output file:
 
 ```sh
-JUSTRUST_HOST_PLATFORM=linux JUSTRUST_REMOTE=force justrust macos-link build \
+justrust macos-link build \
   --mac local --target aarch64-apple-darwin -p my-package --bin myapp --locked --out ./myapp
 ```
 
-`--mac` chooses only the finisher. The environment prefix selects hosted
-Linux for this invocation even if your saved host is macOS. Substitute
+`--mac` chooses only the finisher, not the build worker. Substitute
 `--mac ssh:builder@my-mac` for another trusted Mac you control. The
 hosted finisher is **owner-only**.
 
@@ -52,18 +54,15 @@ without giving the maintainer your repository or credentials.
 
 ## Set up hosted Linux
 
-For builds, the first setting wins: `--host-platform`, `JUSTRUST_HOST_PLATFORM`,
-`justrust setup`, then `justrust remote use`. To use the Linux default below,
-clear a conflicting environment override with `unset JUSTRUST_HOST_PLATFORM`
-or remove it from CI. If `justrust setup show` lists a different
-`host-platform`, run `justrust setup unset host-platform`.
+`--remote` uses your configured backend. If you previously selected SSH or
+AWS, switch to the hosted service before following these examples.
 
 At the workspace root, replace `myapp` with your Cargo binary name. Choose
 `aarch64-apple-darwin` for Apple Silicon or `x86_64-apple-darwin` for Intel:
 
 ```sh
 justrust login                         # if not already signed in
-justrust remote use hosted --platform linux
+justrust remote use hosted
 target=aarch64-apple-darwin
 ```
 
@@ -95,7 +94,10 @@ the selected test executables and prints their paths, including when a
 background build already compiled them. With `--message-format=json`, read
 the `executable` field of each `compiler-artifact` with `profile.test` set
 to `true` instead of scanning the target directory for old harnesses.
-The command does **not** run them. Run and test on a compatible Mac.
+The command does **not** run them. Run and test on a compatible Mac. Without
+`--no-run`, `justrust test --remote --target aarch64-apple-darwin` requests
+actual execution and needs native Mac access. A refusal never silently turns
+into a compile-only success.
 
 Pass exactly one `--target`. Omit `--config` and leave `CARGO_TARGET_DIR`
 and `CARGO_BUILD_TARGET_DIR` unset.
