@@ -15,7 +15,7 @@
 
 use crate::sys::Detach;
 use anyhow::{Context, Result, bail};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -113,17 +113,13 @@ fn send(out: &Out, m: &Msg, payload: &[u8]) {
 fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("/"));
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(
-        ".{}.jr-tmp",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    let res = std::fs::write(&tmp, data)
-        .and_then(|()| crate::sys::set_mode(&tmp, mode & 0o777))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
+    // Other agent connections may be publishing this same path. Never
+    // truncate or rename their staging file (or a real source-tree entry).
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(data)?;
+    let tmp = file.into_temp_path(); // close before publishing executable scripts
+    crate::sys::set_mode(&tmp, mode & 0o777)?;
+    tmp.persist(path).map_err(|e| e.error)
 }
 
 /// One low-disk collection pass over this agent's mirrored roots
@@ -192,6 +188,41 @@ pub(crate) fn is_disk_full(e: &std::io::Error) -> bool {
         e.kind(),
         std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
     ) || matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
+}
+
+/// Paths whose latest write or delete failed, and whether it ran out of
+/// space. A later success repairs only that path, never a different root.
+#[derive(Default)]
+struct SyncFailures {
+    paths: BTreeMap<String, bool>,
+}
+
+impl SyncFailures {
+    /// Returns true for a new disk-full error so writes can trigger eviction.
+    fn record(&mut self, op: &str, path: String, result: std::io::Result<()>) -> bool {
+        if let Err(e) = result {
+            eprintln!("justrust agent: {op} {path}: {e}");
+            let full = is_disk_full(&e);
+            self.paths.insert(path, full);
+            full
+        } else {
+            self.paths.remove(&path);
+            false
+        }
+    }
+
+    fn disk_full(&self) -> bool {
+        self.paths.values().any(|&full| full)
+    }
+
+    fn ack(&self, id: u64, lost: Vec<String>) -> Msg {
+        Msg::BarrierAck {
+            id,
+            failed: self.paths.keys().cloned().collect(),
+            disk_full: self.disk_full(),
+            lost,
+        }
+    }
 }
 
 fn remove(path: &Path) -> std::io::Result<()> {
@@ -362,13 +393,7 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
     let roots: crate::remote_evict::Shared = Arc::new(Mutex::new(registry));
     let admission_gc = Arc::new(admission_gc::AdmissionGc::default());
     let last_periodic_collection = Arc::new(Mutex::new(None));
-    // Paths whose latest Write or Delete failed: the tree differs from what
-    // the daemon believes. Reported with every barrier until a later frame
-    // for the same path succeeds, so no build runs on a stale file.
-    let mut failed: BTreeSet<String> = BTreeSet::new();
-    // The subset of `failed` whose cause was a full disk (ENOSPC), so the
-    // client can say "hosted disk full" instead of a generic sync failure.
-    let mut disk_full: BTreeSet<String> = BTreeSet::new();
+    let mut failures = SyncFailures::default();
     // Source checkpoints this connection wrote or verified
     // (`remote_checkpoint`): only its own frames may change those roots.
     let mut held: HashMap<PathBuf, crate::remote_checkpoint::Held> = HashMap::new();
@@ -390,37 +415,16 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
             note_edit(&mut edits, &path);
         }
         match msg {
-            Msg::Write { path, mode } => match write_atomic(&at(&path), &payload, mode) {
-                Ok(()) => {
-                    failed.remove(&path);
-                    disk_full.remove(&path);
+            Msg::Write { path, mode } => {
+                let result = write_atomic(&at(&path), &payload, mode);
+                if failures.record("write", path, result) {
+                    evict_now(&roots);
                 }
-                Err(e) => {
-                    eprintln!("justrust agent: write {path}: {e}");
-                    if is_disk_full(&e) {
-                        evict_now(&roots);
-                        disk_full.insert(path.clone());
-                    } else {
-                        disk_full.remove(&path);
-                    }
-                    failed.insert(path);
-                }
-            },
-            Msg::Delete { path } => match remove(&at(&path)) {
-                Ok(()) => {
-                    failed.remove(&path);
-                    disk_full.remove(&path);
-                }
-                Err(e) => {
-                    eprintln!("justrust agent: delete {path}: {e}");
-                    if is_disk_full(&e) {
-                        disk_full.insert(path.clone());
-                    } else {
-                        disk_full.remove(&path);
-                    }
-                    failed.insert(path);
-                }
-            },
+            }
+            Msg::Delete { path } => {
+                let result = remove(&at(&path));
+                failures.record("delete", path, result);
+            }
             Msg::Mkdir { path } => {
                 let _ = std::fs::create_dir_all(at(&path));
             }
@@ -429,8 +433,7 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
                     eprintln!("justrust agent: target GC enrollment refused for {path}: {e}");
                 }
                 let under = format!("{}/", path.trim_end_matches('/'));
-                failed.retain(|p| !p.starts_with(&under));
-                disk_full.retain(|p| !p.starts_with(&under));
+                failures.paths.retain(|p, _| !p.starts_with(&under));
                 // Mirrored out of band: no checkpoint describes it now.
                 held.remove(&at(&path));
                 crate::remote_checkpoint::forget(&at(&path));
@@ -439,7 +442,7 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
                 let dir = at(&path);
                 let under = format!("{}/", path.trim_end_matches('/'));
                 held.remove(&dir);
-                if failed.iter().any(|p| p.starts_with(&under)) {
+                if failures.paths.keys().any(|p| p.starts_with(&under)) {
                     crate::remote_checkpoint::forget(&dir);
                 } else if let Err(e) = crate::remote_checkpoint::write(&dir, &token) {
                     eprintln!("justrust agent: checkpoint {path}: {e}");
@@ -485,12 +488,7 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
             }
             Msg::Barrier { id } => send(
                 &out,
-                &Msg::BarrierAck {
-                    id,
-                    failed: failed.iter().cloned().collect(),
-                    disk_full: !disk_full.is_empty(),
-                    lost: crate::remote_checkpoint::take_lost(&mut held),
-                },
+                &failures.ack(id, crate::remote_checkpoint::take_lost(&mut held)),
                 &[],
             ),
             Msg::Run {
@@ -515,17 +513,8 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
                 if sync_run {
                     let lost = crate::remote_checkpoint::take_lost(&mut held);
                     let displaced = crate::remote_checkpoint::blocks_run(&lost, &run_roots);
-                    send(
-                        &out,
-                        &Msg::BarrierAck {
-                            id,
-                            failed: failed.iter().cloned().collect(),
-                            disk_full: !disk_full.is_empty(),
-                            lost,
-                        },
-                        &[],
-                    );
-                    if displaced && failed.is_empty() {
+                    send(&out, &failures.ack(id, lost), &[]);
+                    if displaced && failures.paths.is_empty() {
                         send(
                             &out,
                             &Msg::Error {
@@ -537,12 +526,12 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
                         );
                         continue;
                     }
-                    if !failed.is_empty() {
+                    if !failures.paths.is_empty() {
                         send(
                             &out,
                             &Msg::Error {
                                 id,
-                                msg: if disk_full.is_empty() {
+                                msg: if !failures.disk_full() {
                                     "source sync failed, build not started".into()
                                 } else {
                                     "hosted build machine disk full: source sync failed, build not started".into()
@@ -1727,6 +1716,42 @@ mod tests {
         assert!(
             stopped,
             "detached recorder survived its owner without receiving SIGTERM"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn disk_full_receipts_survive_unrelated_writes_until_exact_repair() {
+        let mut failures = SyncFailures::default();
+        let path = "/idle/lib.rs";
+        // Genuine ENOSPC without filling any filesystem or requiring a
+        // predictable staging path that follows symlinks.
+        let mut full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        assert!(failures.record("write", path.into(), full.write_all(b"latest")));
+        for id in 2..=4 {
+            failures.record("write", "/build/lib.rs".into(), Ok(()));
+            assert_eq!(
+                failures.ack(id, vec![]),
+                Msg::BarrierAck {
+                    id,
+                    failed: vec![path.into()],
+                    disk_full: true,
+                    lost: vec![],
+                }
+            );
+        }
+        failures.record("write", path.into(), Ok(()));
+        assert_eq!(
+            failures.ack(5, vec![]),
+            Msg::BarrierAck {
+                id: 5,
+                failed: vec![],
+                disk_full: false,
+                lost: vec![],
+            }
         );
     }
 

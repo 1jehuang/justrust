@@ -594,6 +594,47 @@ fn writes_deletes_and_barriers() {
 }
 
 #[test]
+fn simultaneous_mirror_writes_use_private_staging_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut a = Agent::start("concurrent-writes");
+    let mut b = Agent::beside(&a);
+    let path = "/proj/src/lib.rs";
+    let dir = a.at("/proj/src");
+    std::fs::create_dir_all(&dir).unwrap();
+    // This is a legitimate source-tree entry, not ours to overwrite.
+    let sibling = dir.join(".lib.rs.jr-tmp");
+    std::fs::write(&sibling, "keep").unwrap();
+    let publish = |agent: &mut Agent, byte, mode| {
+        let data = vec![byte; 128 * 1024];
+        let mut failures = 0;
+        for id in 0..32 {
+            agent.send(
+                Msg::Write {
+                    path: path.into(),
+                    mode,
+                },
+                &data,
+            );
+            failures += agent.barrier(id).len();
+        }
+        failures
+    };
+    let failures = std::thread::scope(|scope| {
+        let first = scope.spawn(|| publish(&mut a, b'a', 0o600));
+        let second = publish(&mut b, b'b', 0o755);
+        first.join().unwrap() + second
+    });
+    assert_eq!(failures, 0, "failed writes across 64 sync barriers");
+    let bytes = std::fs::read(a.at(path)).unwrap();
+    let mode = std::fs::metadata(a.at(path)).unwrap().permissions().mode() & 0o777;
+    assert_eq!(bytes.len(), 128 * 1024);
+    assert!(matches!((bytes[0], mode), (b'a', 0o600) | (b'b', 0o755)));
+    assert!(bytes.iter().all(|&b| b == bytes[0]));
+    assert_eq!(read(&sibling), "keep");
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+}
+
+#[test]
 fn failed_writes_fail_barriers_until_fixed() {
     let mut a = Agent::start("fail");
     a.send(
@@ -914,7 +955,7 @@ fn invalid_caller_umask_rejects_run_before_execution() {
 }
 
 #[test]
-fn disk_full_other_root_requires_exact_repair_before_unchanged_run() {
+fn failed_publish_in_other_root_requires_exact_repair_before_unchanged_run() {
     let mut a = Agent::start("disk-recovery-other-root");
     for (path, data) in [
         ("/idle/lib.rs", &b"old idle source"[..]),
@@ -933,9 +974,13 @@ fn disk_full_other_root_requires_exact_repair_before_unchanged_run() {
         );
     }
     assert!(a.barrier(1).is_empty());
-    // The atomic writer's scratch file follows this test-owned symlink.
-    // /dev/full produces genuine ENOSPC without filling any filesystem.
-    std::os::unix::fs::symlink("/dev/full", a.at("/idle/.lib.rs.jr-tmp")).unwrap();
+    // Force publication to fail *after* writing the private staging file.
+    // The agent must clean it up and keep rejecting runs after we remove
+    // the obstruction, until the exact path has been repaired.
+    let dest = a.at("/idle/lib.rs");
+    let old = a.at("/idle/old");
+    std::fs::rename(&dest, &old).unwrap();
+    std::fs::create_dir(&dest).unwrap();
     a.send(
         Msg::Write {
             path: "/idle/lib.rs".into(),
@@ -949,14 +994,14 @@ fn disk_full_other_root_requires_exact_repair_before_unchanged_run() {
         Msg::BarrierAck {
             id: 2,
             failed: vec!["/idle/lib.rs".into()],
-            disk_full: true,
+            disk_full: false,
             lost: vec![],
         }
     );
-    assert_eq!(read(&a.at("/idle/lib.rs")), "old idle source");
-    // The failing scratch file was removed: capacity is healthy again,
-    // but that alone cannot clear the receipt or authorize another root.
-    assert!(!a.at("/idle/.lib.rs.jr-tmp").exists());
+    std::fs::remove_dir(&dest).unwrap();
+    std::fs::rename(&old, &dest).unwrap();
+    assert_eq!(std::fs::read_dir(a.at("/idle")).unwrap().count(), 1);
+    assert_eq!(read(&dest), "old idle source");
     let request = |a: &Agent, id| Msg::RunSync {
         id,
         cwd: "/build".into(),
@@ -981,7 +1026,7 @@ fn disk_full_other_root_requires_exact_repair_before_unchanged_run() {
             Msg::BarrierAck {
                 id,
                 failed: vec!["/idle/lib.rs".into()],
-                disk_full: true,
+                disk_full: false,
                 lost: vec![],
             }
         );
