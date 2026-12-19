@@ -1,6 +1,8 @@
 //! Trusted maintainer-published, immutable toolchain prefixes. Never a tenant upload.
 use super::*;
 use std::io::{Read, Write};
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 #[path = "bundle_tests.rs"]
@@ -239,24 +241,37 @@ fn extract(archive: &Path, prefix: &Path, want_bytes: u64) -> Result<()> {
     Ok(())
 }
 
+const EXEC_BUSY_WINDOW: Duration = Duration::from_secs(1);
+
+// A concurrent fork can inherit the freshly extracted binary's writable
+// descriptor until exec. Retry only that spawn error, never a running child.
+fn spawn_fresh(command: &mut Command, deadline: Instant) -> std::io::Result<Child> {
+    loop {
+        match command.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(10).min(remaining));
+                if Instant::now() >= deadline {
+                    return Err(e);
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
 fn version(prefix: &Path, bin: &str, flag: &str) -> Result<String> {
     let path = prefix.join("bin").join(crate::sys::exe_name(bin));
     if !is_executable(&path) {
         bail!("toolchain bundle missing executable {bin}");
     }
-    // The binary was written a moment ago. A child another thread is forking
-    // shares the descriptor it was written through until that child execs,
-    // and the kernel refuses to run a file open for writing (ETXTBSY).
-    let mut busy = 0;
-    let out = loop {
-        match Command::new(&path).arg(flag).output() {
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && busy < 100 => {
-                busy += 1;
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            out => break out?,
-        }
-    };
+    let mut command = Command::new(path);
+    command
+        .arg(flag)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = spawn_fresh(&mut command, Instant::now() + EXEC_BUSY_WINDOW)?.wait_with_output()?;
     if !out.status.success() {
         bail!(
             "toolchain bundle {bin} does not run: {}",
@@ -268,30 +283,31 @@ fn version(prefix: &Path, bin: &str, flag: &str) -> Result<String> {
 
 /// Validate the shipped runtime closure without ambient loader overrides.
 /// Null output avoids unbounded buffering and pipe-blocked version processes.
-fn helper_version(prefix: &Path, bin: &str, timeout: std::time::Duration) -> Result<()> {
+fn helper_version(prefix: &Path, bin: &str, timeout: Duration) -> Result<()> {
     let path = prefix.join("bin").join(crate::sys::exe_name(bin));
     if !is_executable(&path) {
         bail!("toolchain bundle missing executable {bin}");
     }
-    let mut child = Command::new(path)
+    let mut command = Command::new(path);
+    command
         .arg("--version")
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("LD_PRELOAD")
         .env_remove("DYLD_LIBRARY_PATH")
         .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
         .env_remove("DYLD_INSERT_LIBRARIES")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let start = Instant::now();
+    let mut child = spawn_fresh(&mut command, start + timeout.min(EXEC_BUSY_WINDOW))
         .with_context(|| format!("starting toolchain bundle {bin} --version"))?;
-    let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => bail!("toolchain bundle {bin} --version does not run: {status}"),
             Ok(None) if start.elapsed() < timeout => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(10));
             }
             result => {
                 let _ = child.kill();
@@ -307,7 +323,7 @@ fn helper_version(prefix: &Path, bin: &str, timeout: std::time::Duration) -> Res
 
 /// Non-mutating validation also available to repeat-install callers.
 pub(super) fn verify_helpers(prefix: &Path, components: &[String]) -> Result<()> {
-    helper_version(prefix, "rustdoc", std::time::Duration::from_secs(10))?;
+    helper_version(prefix, "rustdoc", Duration::from_secs(10))?;
     for (component, bins) in [
         ("clippy-preview", &["clippy-driver", "cargo-clippy"][..]),
         ("rustfmt-preview", &["rustfmt", "cargo-fmt"][..]),
@@ -315,7 +331,7 @@ pub(super) fn verify_helpers(prefix: &Path, components: &[String]) -> Result<()>
     ] {
         if components.iter().any(|c| c == component) {
             for bin in bins {
-                helper_version(prefix, bin, std::time::Duration::from_secs(10))?;
+                helper_version(prefix, bin, Duration::from_secs(10))?;
             }
         }
     }

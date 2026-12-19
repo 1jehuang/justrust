@@ -1,5 +1,41 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn helper_retries_only_busy_spawns() {
+    let f = Fixture::new();
+    let bin = f.0.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let path = bin.join("rustdoc");
+    std::fs::write(&path, b"#!/bin/sh\nprintf x >> \"$0.runs\"\nexit 126\n").unwrap();
+    crate::sys::set_mode(&path, 0o700).unwrap();
+    // Hold a real writable descriptor across exec, as a concurrent fork can.
+    let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let timeout = Duration::from_millis(30);
+    let start = Instant::now();
+    let error = helper_version(&f.0, "rustdoc", timeout).unwrap_err();
+    assert!(start.elapsed() >= timeout, "{error:#}");
+    assert_eq!(
+        error.to_string(),
+        "starting toolchain bundle rustdoc --version"
+    );
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::ExecutableFileBusy
+    );
+
+    // Once exec succeeds, even a shell's exit 126 must never be retried.
+    let error = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(timeout);
+            drop(writer);
+        });
+        helper_version(&f.0, "rustdoc", Duration::from_secs(2)).unwrap_err()
+    });
+    assert!(error.to_string().contains("exit status: 126"), "{error:#}");
+    assert_eq!(std::fs::read(bin.join("rustdoc.runs")).unwrap(), b"x");
+}
+
 #[cfg(unix)]
 #[test]
 fn declared_helpers_must_run_before_atomic_install() {
@@ -25,7 +61,13 @@ fn declared_helpers_must_run_before_atomic_install() {
             if broken == bins.len() {
                 assert!(result.is_ok(), "{component}: {result:?}");
             } else {
-                assert!(result.is_err(), "{component}/{}", bins[broken]);
+                let error = result.unwrap_err();
+                let text = format!("{error:#}");
+                assert!(
+                    text.contains(&format!("{} --version does not run", bins[broken])),
+                    "{component}: {text}"
+                );
+                assert!(text.contains("127"), "{component}: {text}");
                 assert!(
                     super::super::installed_in(&jr(), &f.root())
                         .unwrap()
@@ -120,6 +162,11 @@ fn executable_with_missing_elf_loader_is_rejected_without_compiling() {
         assert!(text.contains("rustfmt --version"), "{text}");
         if missing_library {
             assert!(text.contains("127"), "{text}");
+        } else {
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::NotFound
+            );
         }
         assert!(
             super::super::installed_in(&jr(), &f.root())
