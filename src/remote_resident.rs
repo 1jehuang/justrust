@@ -116,9 +116,10 @@ fn candidate(cwd: &Path, target: &Path, args: &[String], check: bool, inputs: &I
     if debug.join(".fingerprint").is_dir() {
         return true;
     }
-    // The recorder picks a slot *after* this decision. Do not demote an
-    // existing private edit loop just because the shared target is cold.
-    // An empty slots directory is normal on non-reflink hosts.
+    // The recorder picks a slot *after* this decision. Keep resident mode
+    // if any possible target is warm or ambiguous, but a private directory
+    // alone doesn't make an invalidated dependency chain warm. Bound the
+    // extra fingerprint work to the default four slots.
     let kind = if check {
         WarmTarget::Check { lib_only: lib }
     } else {
@@ -127,8 +128,15 @@ fn candidate(cwd: &Path, target: &Path, args: &[String], check: bool, inputs: &I
     warm_unit(&debug.join("build"), pkg, kind, inputs) != Some(false)
         || entries(&target.join("justrust-slots"), 32).is_none_or(|slots| {
             slots
-                .iter()
-                .any(|s| s.path().join("debug/build").join(pkg).is_dir())
+                .into_iter()
+                .map(|s| s.path().join("debug"))
+                .filter(|dir| dir.join("build").join(pkg).is_dir())
+                .enumerate()
+                .any(|(i, dir)| {
+                    i >= 4
+                        || dir.join(".fingerprint").is_dir()
+                        || warm_unit(&dir.join("build"), pkg, kind, inputs) != Some(false)
+                })
         })
 }
 
@@ -166,6 +174,7 @@ fn entries(dir: &Path, limit: usize) -> Option<Vec<fs::DirEntry>> {
     (entries.len() <= limit).then_some(entries)
 }
 
+#[derive(Clone, Copy)]
 enum WarmTarget {
     Check { lib_only: bool },
     LibTest,
@@ -524,6 +533,57 @@ mod tests {
         fs::rename(pkg, private.join("pkg")).unwrap();
         assert!(eligible(root, &request, &[]));
         assert!(!eligible(root, &args("test -p unrelated --lib"), &[]));
+    }
+
+    #[test]
+    fn a_stale_private_target_does_not_override_a_direct_edit() {
+        use super::super::SourceEdits;
+        let tmp = workspace();
+        let root = tmp.path();
+        let upstream = root.join("upstream");
+        fs::create_dir(&upstream).unwrap();
+        fs::write(upstream.join("Cargo.toml"), "[package]\nname='upstream'\n").unwrap();
+        let request = args("test -p leaf --lib");
+        let make_unit = || {
+            unit(
+                root,
+                "leaf",
+                "1111111111111111",
+                true,
+                "0100000000000000",
+                r#"[87,"upstream",false,1]"#,
+            )
+        };
+        let slots = root.join("target/justrust-slots");
+        let make_slot = |n: usize| {
+            make_unit();
+            let build = slots.join(n.to_string()).join("debug/build");
+            fs::create_dir_all(&build).unwrap();
+            fs::rename(root.join("target/debug/build/leaf"), build.join("leaf")).unwrap();
+        };
+        make_slot(0);
+        let stamp = make_unit();
+        let built = stamp.metadata().unwrap().modified().unwrap();
+        let mut edits = SourceEdits::from([(built + std::time::Duration::from_secs(60), upstream)]);
+        let eligible = |edits: &SourceEdits| super::eligible(root, &request, &[], edits);
+        assert!(!eligible(&edits));
+        // Once a private target has incorporated the edit, leave it alone
+        // even though the shared target is still stale.
+        let private = slots.join("0/debug/build/leaf/1111111111111111/fingerprint/test-lib-leaf");
+        fs::File::open(&private)
+            .unwrap()
+            .set_modified(edits[0].0)
+            .unwrap();
+        assert!(eligible(&edits));
+        edits[0].0 += std::time::Duration::from_secs(60);
+        assert!(!eligible(&edits));
+        fs::remove_dir_all(root.join("target/debug/build/leaf")).unwrap();
+        for n in 1..=3 {
+            make_slot(n);
+        }
+        assert!(!eligible(&edits));
+        make_slot(4);
+        assert!(eligible(&edits)); // no decision from a partial scan
     }
 
     #[test]
