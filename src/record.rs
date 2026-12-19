@@ -367,10 +367,9 @@ pub fn run(args: Vec<OsString>, opts: Options) -> ! {
     // once before either the recorded or the unrecorded Cargo path can run.
     #[cfg(target_os = "linux")]
     if std::env::var_os(crate::route::ON_AGENT).is_some()
-        && let Err(err) =
-            crate::remote_artifacts::DarwinOutput::prepare_worker(Path::new("."), &args)
+        && let Err(err) = crate::remote_artifacts::prepare_worker(Path::new("."), &args)
     {
-        eprintln!("justrust: preparing hosted macOS release output: {err:#}");
+        eprintln!("justrust: preparing hosted release output: {err:#}");
         std::process::exit(1);
     }
     // The build daemon's note is for this process only: out of the
@@ -845,11 +844,16 @@ fn record(
         .iter()
         .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
         .collect();
+    // Keep routing history and command replay on the original caller argv.
+    let private_arm = std::env::var_os(crate::route::ON_AGENT).is_some()
+        && crate::remote_artifacts::arm64_worker_args(args);
     let meta = Meta {
         id: id.to_owned(),
         args: args
             .iter()
-            .map(|a| a.to_string_lossy().into_owned())
+            .enumerate()
+            .filter(|(i, _)| !private_arm || *i != 1)
+            .map(|(_, a)| a.to_string_lossy().into_owned())
             .collect(),
         subcommand: subcommand(args).unwrap_or_default(),
         cwd: std::env::current_dir()?.to_string_lossy().into_owned(),

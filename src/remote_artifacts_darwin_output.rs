@@ -5,11 +5,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-const WORKER_FLAG: &str = "--target-dir=target/justrust-darwin/";
-
-#[cfg(target_os = "linux")]
-#[path = "remote_artifacts_darwin_worker.rs"]
-mod worker;
+pub(super) const WORKER_FLAG: &str = "--target-dir=target/justrust-darwin/";
 
 /// `target` alone is not enough: some repositories have source fixtures
 /// named target. The mirror skips Cargo-tagged trees, and otherwise includes

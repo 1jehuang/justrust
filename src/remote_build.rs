@@ -2531,8 +2531,29 @@ fn run_remote_inner(
     let setup_watch = SetupWatch::start(r.get_ref().try_clone().ok());
     // Declared after `r` so it clears the registered fd before `r` closes it.
     let _cancel_sock = cancel_signal::ActiveSocket::register(r.get_ref());
-    let mut full = vec![sub.to_string()];
-    full.extend(args.iter().cloned());
+    let full = label;
+    use crate::remote_artifacts::BuildOutput;
+    let output = match output {
+        Some(darwin) => BuildOutput::Darwin(darwin),
+        None if crate::remote_artifacts::arm64_release(&full)
+            && macos_scope.is_none()
+            && !crate::support::active()
+            && remote_backend::load() == Some(remote_backend::Backend::Hosted)
+            && crate::hosted_worker::platform()? == "linux"
+            && [
+                "CARGO_TARGET_DIR",
+                "CARGO_BUILD_TARGET_DIR",
+                "CARGO_BUILD_BUILD_DIR",
+            ]
+            .iter()
+            .all(|k| std::env::var_os(k).is_none())
+            && crate::slots::shared_target_dir(&[]).as_deref()
+                == Some(cwd.join("target").as_path()) =>
+        {
+            BuildOutput::Arm64
+        }
+        None => BuildOutput::Standard,
+    };
     let compile_only = crate::remote_artifacts::test_no_run(&full);
     let json_output = full
         .iter()
@@ -2545,7 +2566,7 @@ fn run_remote_inner(
     let remote_args = if compile_only {
         compile_only_args(&full)
     } else {
-        full.clone()
+        output.worker_args(&full)
     };
     diagnostic.transport_phase = "request_send";
     crate::support::verify_transport()?;

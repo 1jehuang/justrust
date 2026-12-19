@@ -58,29 +58,107 @@ fi"#,
         let cwd = root.canonicalize().unwrap();
         assert_eq!(first.cwd, format!("/isolated{}", cwd.display()));
         assert_eq!(retry.cwd, first.cwd);
+        assert_eq!(first.args[1], ARM64_FLAG);
+        assert_eq!(retry.args, first.args);
+        assert_eq!(build_target(&first.args), Some(crate::arm64_tools::TARGET));
         assert!(first.anchors && !retry.anchors && retry.have.is_empty());
         assert_eq!(tests.cwd, cwd.to_str().unwrap());
+        assert!(!tests.args.iter().any(|arg| arg.starts_with("--target-dir")));
         assert_eq!(tests.test_run.as_deref(), Some("run-2"));
         assert!(tests.anchors);
         return;
     }
 
     let cwd = std::env::current_dir().unwrap().display().to_string();
-    let target = "--target=x86_64-apple-darwin";
     fetch(
-        &["build", target].map(String::from),
+        &["build", "--release", "--target", crate::arm64_tools::TARGET].map(String::from),
         0.0,
         &format!("/isolated{cwd}"),
-        None,
+        BuildOutput::Arm64,
     )
     .unwrap();
     fetch_tests(
-        &["test", target, "--no-run"].map(String::from),
+        &["test", "--target=x86_64-apple-darwin", "--no-run"].map(String::from),
         0.0,
         "run-2",
         &cwd,
     )
     .unwrap();
+}
+
+#[test]
+fn managed_arm64_fetch_never_uses_a_stale_sibling() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path();
+    let triple = crate::arm64_tools::TARGET;
+    let args = BuildOutput::Arm64
+        .worker_args(&["build", "--release", "--bin=app", "--target", triple].map(String::from));
+    let profile = Path::new(triple).join("release");
+    let old = cwd.join("target").join(&profile);
+    let private = cwd
+        .join(ARM64_FLAG.strip_prefix("--target-dir=").unwrap())
+        .join(&profile);
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("app"), "stale").unwrap();
+    assert!(check_arm64_output(cwd, &old, &args).is_err());
+    assert!(check_arm64_output(cwd, &private, &args).is_err());
+    fs::create_dir_all(private.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&old, &private).unwrap();
+    assert!(check_arm64_output(cwd, &private, &args).is_err());
+    fs::remove_file(&private).unwrap();
+    fs::create_dir(&private).unwrap();
+    assert!(check_arm64_output(cwd, &private, &args).is_err());
+    fs::write(private.join("app"), "current").unwrap();
+    check_arm64_output(cwd, &private, &args).unwrap();
+}
+
+#[test]
+fn only_plain_single_arm64_release_uses_a_worker_directory() {
+    let target = "--target=aarch64-unknown-linux-gnu";
+    let args = [
+        "build",
+        "--locked",
+        "--release",
+        target,
+        "-Zbuild-std=std,panic_abort",
+    ];
+    assert!(arm64_release(&args));
+    assert!(arm64_release(&[
+        "build",
+        "-r",
+        "--target",
+        crate::arm64_tools::TARGET
+    ]));
+    for options in [
+        vec!["test", "-r", target],
+        vec!["zigbuild", "-r", target],
+        vec!["build", "--locked", target],
+        vec!["build", "-r", "--target=x86_64-unknown-linux-gnu"],
+        vec!["build", "-r", "--target=aarch64-unknown-linux-musl"],
+        vec!["build", "-r", target, target],
+        vec!["build", "-r", "--", target],
+        vec!["build", target, "--", "-r"],
+        vec!["build", target, "-r", "--target-dir", "mine"],
+        vec!["build", target, "-r", "--target-dir=mine"],
+        vec!["build", target, "-r", "--build-dir=mine"],
+        vec!["build", target, "-r", "--profile=test"],
+        vec!["build", target, "-r", "--config", "build.target-dir='mine'"],
+        vec!["build", target, "-r", "--manifest-path=other/Cargo.toml"],
+        vec!["build", target, "-r", "--message-format=json"],
+    ] {
+        assert!(!arm64_release(&options), "{options:?}");
+    }
+    let local = args.map(String::from);
+    assert_eq!(BuildOutput::Standard.worker_args(&local), local);
+    let remote = BuildOutput::Arm64.worker_args(&local);
+    assert_eq!(remote, artifact_args(BuildOutput::Arm64, &local));
+    assert!(arm64_worker_args(&remote));
+    assert!(!arm64_release(&remote));
+    assert!(!arm64_worker_args(&local));
+    assert_eq!(remote.len(), local.len() + 1);
+    assert_eq!(remote[1], ARM64_FLAG);
+    assert_eq!(remote[2..], local[1..]);
 }
 
 #[cfg(unix)]
@@ -721,7 +799,7 @@ fn redirected_darwin_release_round_trip_from_deep_workspace() {
     ];
     let output = DarwinOutput::take(&mut args).unwrap();
     args.push(output.worker_flag());
-    f.req.args = artifact_args(&args);
+    f.req.args = artifact_args(BuildOutput::Darwin(&output), &args);
     f.req.have.clear();
     assert!(!f.req.args.join(" ").contains("client output"));
     let flag = f

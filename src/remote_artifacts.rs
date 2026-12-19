@@ -38,8 +38,13 @@ mod macos_link;
 mod prediction;
 #[path = "remote_artifact_stream.rs"]
 mod stream;
+#[cfg(target_os = "linux")]
+#[path = "remote_artifacts_worker.rs"]
+mod worker;
 pub(crate) use darwin_output::DarwinOutput;
 pub(crate) use macos_link::fetch_macos_link;
+#[cfg(target_os = "linux")]
+pub(crate) use worker::prepare_worker;
 
 /// Hidden subcommand the machine runs (`justrust __artifacts`).
 pub const ARG: &str = "__artifacts";
@@ -298,11 +303,80 @@ fn profile_dir(cwd: &Path, args: &[String]) -> Result<PathBuf> {
     Ok(target.join(crate::slots::profile_dir(&os)))
 }
 
+// Explicit targets still lock the host's target/release for build scripts
+// and proc macros. Keep concurrent Linux release lanes independent, but
+// stable across runs of one lane and inside the mirror's evicted target/.
+const ARM64_FLAG: &str = "--target-dir=target/justrust-cross/aarch64-unknown-linux-gnu";
+
+#[derive(Clone, Copy)]
+pub(crate) enum BuildOutput<'a> {
+    Standard,
+    Darwin(&'a DarwinOutput),
+    Arm64,
+}
+
+impl BuildOutput<'_> {
+    /// Keep this decision bound to the build across transfers and retries.
+    /// A CLI flag, not CARGO_TARGET_DIR: do not redirect nested Cargo runs.
+    pub(crate) fn worker_args(self, args: &[String]) -> Vec<String> {
+        let mut args = args.to_vec();
+        if matches!(self, Self::Arm64) {
+            args.insert(1, ARM64_FLAG.into());
+        }
+        args
+    }
+}
+
+pub(crate) fn arm64_worker_args(args: &[impl AsRef<std::ffi::OsStr>]) -> bool {
+    args.get(1).is_some_and(|a| a.as_ref() == ARM64_FLAG)
+        && args.first().is_some_and(|a| a.as_ref() == "build")
+        && arm64_options(&args[2..])
+}
+
+pub(crate) fn arm64_release(args: &[impl AsRef<std::ffi::OsStr>]) -> bool {
+    args.first().is_some_and(|a| a.as_ref() == "build") && arm64_options(&args[1..])
+}
+
+fn arm64_options(args: &[impl AsRef<std::ffi::OsStr>]) -> bool {
+    if build_target(args) != Some(crate::arm64_tools::TARGET) {
+        return false;
+    }
+    let mut release = false;
+    for arg in args.iter().map(AsRef::as_ref).take_while(|a| *a != "--") {
+        let Some(arg) = arg.to_str() else {
+            return false;
+        };
+        release |= matches!(arg, "--release" | "-r");
+        match arg.split('=').next().unwrap_or(arg) {
+            "--target-dir" | "--build-dir" | "--config" | "--profile" | "--artifact-dir"
+            | "--out-dir" | "--message-format" | "--manifest-path" | "-m" => return false,
+            _ => (),
+        }
+    }
+    release
+}
+
+fn check_arm64_output(cwd: &Path, dir: &Path, args: &[String]) -> Result<()> {
+    // A stale client binary must not make a missing private output look
+    // successful. Never fall back to the old shared directory.
+    let target = ARM64_FLAG.strip_prefix("--target-dir=").unwrap();
+    let expected = cwd
+        .canonicalize()?
+        .join(target)
+        .join(crate::arm64_tools::TARGET)
+        .join("release");
+    anyhow::ensure!(
+        dir.canonicalize()? == expected,
+        "unexpected hosted ARM64 output directory"
+    );
+    ensure_requested_bins(dir, args)
+}
+
 /// Artifact lookup uses Cargo's output triple, not cargo-zigbuild's ABI
 /// selector. Normalize on the client too: deployed hosts may predate support
 /// for the selector. The original args still control local ELF validation.
-fn artifact_args(args: &[String]) -> Vec<String> {
-    let mut args = args.to_vec();
+fn artifact_args(output: BuildOutput<'_>, args: &[String]) -> Vec<String> {
+    let mut args = output.worker_args(args);
     let mut target_value = false;
     for arg in &mut args {
         if arg == "--" {
@@ -567,7 +641,12 @@ fn serve(mut inp: impl Read, out: impl Write) -> Result<()> {
         let (dir, artifacts) = selected_run(&req)?;
         (dir, Some(artifacts))
     } else {
-        (profile_dir(Path::new(&req.cwd), &req.args)?, None)
+        let cwd = Path::new(&req.cwd);
+        let dir = profile_dir(cwd, &req.args)?;
+        if arm64_worker_args(&req.args) {
+            check_arm64_output(cwd, &dir, &req.args)?;
+        }
+        (dir, None)
     };
     let sent_root = crate::paths::home()?.join("sent");
     std::fs::create_dir_all(&sent_root)?;
@@ -1568,7 +1647,7 @@ pub(crate) fn fetch(
     args: &[String],
     start: f64,
     remote_cwd: &str,
-    output: Option<&DarwinOutput>,
+    output: BuildOutput<'_>,
 ) -> Result<String> {
     retry_full(|full| fetch_inner(args, start, None, remote_cwd, full, output, None))
         .map(|(line, _)| line)
@@ -1604,7 +1683,17 @@ pub(crate) fn fetch_tests(
     run_id: &str,
     remote_cwd: &str,
 ) -> Result<(String, Vec<serde_json::Value>)> {
-    retry_full(|full| fetch_inner(args, start, Some(run_id), remote_cwd, full, None, None))
+    retry_full(|full| {
+        fetch_inner(
+            args,
+            start,
+            Some(run_id),
+            remote_cwd,
+            full,
+            BuildOutput::Standard,
+            None,
+        )
+    })
 }
 
 /// Never execute from the project's mutable target directory. Use an empty
@@ -1623,7 +1712,7 @@ pub(crate) fn fetch_mac_tests(
         Some(run_id),
         cwd,
         true,
-        None,
+        BuildOutput::Standard,
         Some(staging.path()),
     )?;
     let target = build_target(args)
@@ -1770,11 +1859,15 @@ fn fetch_inner(
     test_run: Option<&str>,
     remote_cwd: &str,
     force_full: bool,
-    output: Option<&DarwinOutput>,
+    build_output: BuildOutput<'_>,
     staging: Option<&Path>,
 ) -> Result<(String, Vec<serde_json::Value>)> {
     let t0 = Instant::now();
     let cwd = std::env::current_dir()?;
+    let output = match build_output {
+        BuildOutput::Darwin(output) => Some(output),
+        _ => None,
+    };
     let dir = if let Some(dir) = staging {
         dir.to_owned()
     } else if let Some(output) = output {
@@ -1824,7 +1917,7 @@ fn fetch_inner(
     let t = backend.ensure_ready()?;
     let req = Request {
         cwd: remote_cwd.to_owned(),
-        args: artifact_args(args),
+        args: artifact_args(build_output, args),
         start,
         have,
         test_run: test_run.map(str::to_owned),
@@ -2392,7 +2485,7 @@ mod tests {
                 .chain(target)
                 .map(str::to_owned)
                 .collect();
-            let normalized = artifact_args(&args);
+            let normalized = artifact_args(BuildOutput::Standard, &args);
             assert_eq!(build_target(&args), Some(GLIBC_217_TARGET));
             assert_eq!(build_target(&normalized), Some("x86_64-unknown-linux-gnu"));
             let os: Vec<OsString> = normalized.iter().map(OsString::from).collect();
@@ -2406,7 +2499,7 @@ mod tests {
             "--".into(),
             format!("--target={GLIBC_217_TARGET}"),
         ];
-        assert_eq!(artifact_args(&args), args);
+        assert_eq!(artifact_args(BuildOutput::Standard, &args), args);
     }
 
     #[test]

@@ -292,7 +292,7 @@ fn capacity() -> usize {
 
 /// The shared target dir for the workspace, as cargo resolves it (config,
 /// workspace root). About 20 ms.
-fn shared_target_dir(args: &[OsString]) -> Option<PathBuf> {
+pub(crate) fn shared_target_dir(args: &[OsString]) -> Option<PathBuf> {
     let metadata = directory_metadata(Path::new("."), args).ok()?;
     shared_target_from_metadata(&metadata)
 }

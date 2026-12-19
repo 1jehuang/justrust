@@ -1,9 +1,9 @@
 //! A cold default build publishes a tagged `target` by rename. Cargo creating
-//! parents for a simultaneous `--target-dir=target/justrust-darwin/<hash>`
+//! parents for a simultaneous nested release under `target/<namespace>/`
 //! can briefly leave `target` empty. A rename over it strands the nested mkdir
 //! on an unlinked inode (ENOENT). Publish a nonempty parent before starting
 //! redirected Cargo, without serializing the builds or retrying user code.
-use super::{DarwinOutput, WORKER_FLAG};
+use super::{arm64_worker_args, darwin_output::WORKER_FLAG};
 use anyhow::{Context, Result};
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, mkdirat, open, openat, renameat_with};
 use rustix::io::Errno;
@@ -12,41 +12,43 @@ use std::fs;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
-const NAMESPACE: &str = "justrust-darwin";
+const DARWIN: &str = "justrust-darwin";
 const DIR: OFlags = OFlags::PATH
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
-impl DarwinOutput {
-    pub(crate) fn prepare_worker(cwd: &Path, args: &[OsString]) -> Result<()> {
-        // Only the normalized client flag, never a user-supplied output path.
-        let args = args.split(|arg| arg == "--").next().unwrap_or_default();
-        if args.first().is_none_or(|arg| arg != "build")
-            || !args.iter().any(|arg| arg == "--release" || arg == "-r")
-        {
-            return Ok(());
-        }
-        let Some(hash) = args.iter().find_map(|arg| {
-            arg.to_str()?.strip_prefix(WORKER_FLAG).filter(|key| {
-                key.len() == 64
-                    && key
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-            })
-        }) else {
-            return Ok(());
-        };
-        if let [target] = crate::record::requested_targets(args, None).as_slice()
-            && target.to_str().is_some_and(crate::darwin_tools::supported)
-        {
-            prepare_parent(cwd, hash).context("target/justrust-darwin")?;
-        }
-        Ok(())
+pub(crate) fn prepare_worker(cwd: &Path, args: &[OsString]) -> Result<()> {
+    if arm64_worker_args(args) {
+        return prepare_parent(cwd, "justrust-cross", crate::arm64_tools::TARGET)
+            .context("target/justrust-cross");
     }
+    // Only the normalized client flag, never a user-supplied output path.
+    let args = args.split(|arg| arg == "--").next().unwrap_or_default();
+    if args.first().is_none_or(|arg| arg != "build")
+        || !args.iter().any(|arg| arg == "--release" || arg == "-r")
+    {
+        return Ok(());
+    }
+    let Some(hash) = args.iter().find_map(|arg| {
+        arg.to_str()?.strip_prefix(WORKER_FLAG).filter(|key| {
+            key.len() == 64
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+    }) else {
+        return Ok(());
+    };
+    if let [target] = crate::record::requested_targets(args, None).as_slice()
+        && target.to_str().is_some_and(crate::darwin_tools::supported)
+    {
+        prepare_parent(cwd, DARWIN, hash).context("target/justrust-darwin")?;
+    }
+    Ok(())
 }
 
-fn prepare_parent(cwd: &Path, hash: &str) -> Result<()> {
+fn prepare_parent(cwd: &Path, namespace: &str, leaf: &str) -> Result<()> {
     let root = cwd.join("target");
     let open_root = || open(&root, DIR, Mode::empty());
     let target = match open_root() {
@@ -55,7 +57,7 @@ fn prepare_parent(cwd: &Path, hash: &str) -> Result<()> {
             let stage = tempfile::Builder::new()
                 .prefix(".jr-target-")
                 .tempdir_in(cwd)?;
-            fs::create_dir(stage.path().join(NAMESPACE))?;
+            fs::create_dir(stage.path().join(namespace))?;
             fs::write(
                 stage.path().join("CACHEDIR.TAG"),
                 b"Signature: 8a477f597d28d172789f06886806bc55\n# JustRust cargo build cache.\n",
@@ -73,25 +75,25 @@ fn prepare_parent(cwd: &Path, hash: &str) -> Result<()> {
         }
         Err(err) => return Err(err.into()),
     };
-    ensure_namespace(&root, target, hash)
+    ensure_namespace(&root, target, namespace, leaf)
 }
 
-fn ensure_namespace(root: &Path, mut target: OwnedFd, hash: &str) -> Result<()> {
+fn ensure_namespace(root: &Path, mut target: OwnedFd, namespace: &str, leaf: &str) -> Result<()> {
     // Existing targets may contain sources. Never retag them or follow links.
     // Only an *empty* preexisting target can still be displaced by Cargo.
-    let mut result = mkdirat(&target, NAMESPACE, Mode::RWXU);
+    let mut result = mkdirat(&target, namespace, Mode::RWXU);
     if result == Err(Errno::NOENT) {
         target = open(root, DIR, Mode::empty())?;
-        result = mkdirat(&target, NAMESPACE, Mode::RWXU);
+        result = mkdirat(&target, namespace, Mode::RWXU);
     }
     if let Err(err) = result
         && err != Errno::EXIST
     {
         return Err(err.into());
     }
-    let parent = openat(&target, NAMESPACE, DIR, Mode::empty())?;
-    // Leave the digest leaf to Cargo so it gets its normal cache tag.
-    match openat(parent, hash, DIR, Mode::empty()) {
+    let parent = openat(&target, namespace, DIR, Mode::empty())?;
+    // Leave the leaf to Cargo so it gets its normal cache tag.
+    match openat(parent, leaf, DIR, Mode::empty()) {
         Ok(_) | Err(Errno::NOENT) => Ok(()),
         Err(err) => Err(err.into()),
     }
@@ -124,13 +126,13 @@ mod tests {
             for _ in 0..4 {
                 scope.spawn(|| {
                     start.wait();
-                    DarwinOutput::prepare_worker(cwd, &request()).unwrap();
+                    prepare_worker(cwd, &request()).unwrap();
                 });
             }
         });
         assert!(fs::rename(&cargo, &root).is_err());
         assert!(root.join("CACHEDIR.TAG").is_file());
-        assert_eq!(fs::read_dir(root.join(NAMESPACE)).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(root.join(DARWIN)).unwrap().count(), 0);
         assert_eq!(fs::read_dir(cwd).unwrap().count(), 2);
     }
 
@@ -145,13 +147,13 @@ mod tests {
         fs::create_dir(&cargo).unwrap();
         fs::write(cargo.join("CACHEDIR.TAG"), "original").unwrap();
         fs::rename(cargo, &root).unwrap();
-        assert_eq!(mkdirat(&stale, NAMESPACE, Mode::RWXU), Err(Errno::NOENT));
+        assert_eq!(mkdirat(&stale, DARWIN, Mode::RWXU), Err(Errno::NOENT));
         let hash = "f".repeat(64);
-        ensure_namespace(&root, stale, &hash).unwrap();
-        let leaf = root.join(NAMESPACE).join(hash);
+        ensure_namespace(&root, stale, DARWIN, &hash).unwrap();
+        let leaf = root.join(DARWIN).join(hash);
         fs::create_dir(&leaf).unwrap();
         fs::write(leaf.join("product"), "warm").unwrap();
-        DarwinOutput::prepare_worker(cwd, &request()).unwrap();
+        prepare_worker(cwd, &request()).unwrap();
         assert_eq!(fs::read_to_string(leaf.join("product")).unwrap(), "warm");
         assert_eq!(
             fs::read_to_string(root.join("CACHEDIR.TAG")).unwrap(),
@@ -166,19 +168,60 @@ mod tests {
             let cwd = temp.path();
             let outside = cwd.join("elsewhere");
             fs::create_dir(&outside).unwrap();
-            let blocked: std::path::PathBuf = ["target", NAMESPACE, &"f".repeat(64)][..depth]
+            let blocked: std::path::PathBuf = ["target", DARWIN, &"f".repeat(64)][..depth]
                 .iter()
                 .collect();
             let blocked = cwd.join(blocked);
             fs::create_dir_all(blocked.parent().unwrap()).unwrap();
             symlink(&outside, &blocked).unwrap();
-            assert!(DarwinOutput::prepare_worker(cwd, &request()).is_err());
+            assert!(prepare_worker(cwd, &request()).is_err());
             assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
             fs::remove_file(&blocked).unwrap();
             fs::write(&blocked, "source").unwrap();
-            assert!(DarwinOutput::prepare_worker(cwd, &request()).is_err());
+            assert!(prepare_worker(cwd, &request()).is_err());
             assert_eq!(fs::read_to_string(&blocked).unwrap(), "source");
             assert!(!cwd.join("target/CACHEDIR.TAG").exists());
+        }
+    }
+
+    #[test]
+    fn arm64_prepares_only_the_bound_release_inside_cargos_eviction_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let mut args = ["build", "-r", "--target", crate::arm64_tools::TARGET]
+            .map(OsString::from)
+            .to_vec();
+        prepare_worker(cwd, &args).unwrap();
+        args.insert(1, "--target-dir=target/justrust-cross/other".into());
+        prepare_worker(cwd, &args).unwrap();
+        prepare_worker(cwd, &request()[..3]).unwrap();
+        assert!(!cwd.join("target").exists());
+        args[1] = super::super::ARM64_FLAG.into();
+        prepare_worker(cwd, &args).unwrap();
+        let relative = super::super::ARM64_FLAG
+            .strip_prefix("--target-dir=")
+            .unwrap();
+        let leaf = cwd.join(relative);
+        assert!(cwd.join("target/CACHEDIR.TAG").is_file());
+        assert!(leaf.parent().unwrap().is_dir());
+        assert!(!leaf.exists());
+        fs::create_dir(&leaf).unwrap();
+        fs::write(leaf.join("product"), "warm").unwrap();
+        prepare_worker(cwd, &args).unwrap();
+        assert_eq!(fs::read(leaf.join("product")).unwrap(), b"warm");
+        for part in Path::new(relative)
+            .ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let cwd = temp.path();
+            let blocked = cwd.join(part);
+            fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+            let outside = cwd.join("outside");
+            fs::create_dir(&outside).unwrap();
+            symlink(&outside, &blocked).unwrap();
+            assert!(prepare_worker(cwd, &args).is_err());
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         }
     }
 
@@ -194,11 +237,11 @@ mod tests {
         ] {
             let mut args = request();
             args[index] = other.into();
-            DarwinOutput::prepare_worker(temp.path(), &args).unwrap();
+            prepare_worker(temp.path(), &args).unwrap();
         }
         let mut args = request();
         args.insert(3, "--".into());
-        DarwinOutput::prepare_worker(temp.path(), &args).unwrap();
+        prepare_worker(temp.path(), &args).unwrap();
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 }
