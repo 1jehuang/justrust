@@ -15,6 +15,8 @@ See [Your own machine over ssh](#your-own-machine-over-ssh).
 For macOS targets you can also [compile on hosted Linux](macos-linux.md).
 Portable binaries link there. For SDK framework imports, transfer just the
 compiled inputs to a Mac you manage for the final link.
+If you get [`403 macos_not_enabled`](macos-linux.md#hosted-mac-access-denied),
+switch the host to Linux and keep the Apple Silicon target.
 
 ```text
 justrust login                      sign in: selects hosted builds

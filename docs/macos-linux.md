@@ -5,18 +5,39 @@ Use **`justrust build`** to stay entirely on hosted Linux. Use
 last link, or when you also want to sign, verify or run it on a trusted Mac.
 Neither command rebuilds the Cargo workspace on a Mac.
 
-The private hosted finisher is **owner-only**. Other accounts can finish on
-their own Mac using `--mac local` or `--mac ssh:builder@my-mac`. Neither
-option grants access to a hosted Mac. [Managed Mac jobs](managed-macos.md)
-are a separate, approval-only service for native Cargo builds.
+## Hosted Mac access denied
+
+`403 macos_not_enabled` means your account cannot use the hosted Mac. The
+restriction is on the **host**, not the Apple Silicon **target**. If your
+project can cross-compile on Linux and you already use the hosted backend,
+retry without changing your defaults:
+
+```sh
+justrust build --remote --host-platform linux --target aarch64-apple-darwin --release
+```
+
+If only the final link needs the Apple SDK, [set up hosted Linux](#set-up-hosted-linux)
+and use [`justrust macos-link build`](#compile-once-finish-only-what-needs-a-mac)
+with `--mac local` on your own Mac or `--mac ssh:builder@my-mac` over SSH to
+a trusted Mac you control. The hosted finisher is **owner-only**.
+
+If a build script needs Xcode, build natively on a Mac with Xcode instead.
+[Managed Mac jobs](managed-macos.md) are a separate, approval-only service.
 
 To get help reproducing a failed cross-build, see [time-limited hosted
 testing](hosted-support.md). You can authorize retries of one frozen build
 without giving the maintainer your repository or credentials.
 
+## Set up hosted Linux
+
+For builds, the first setting wins: `--host-platform`, `JUSTRUST_HOST_PLATFORM`,
+`justrust setup`, then `justrust remote use`. To use the Linux default below,
+clear a conflicting environment override with `unset JUSTRUST_HOST_PLATFORM`
+or remove it from CI. If `justrust setup show` lists a different
+`host-platform`, run `justrust setup unset host-platform`.
+
 At the workspace root, replace `myapp` with your Cargo binary name. Choose
-`aarch64-apple-darwin` for Apple Silicon or `x86_64-apple-darwin` for Intel.
-The worker platform and the output target are separate:
+`aarch64-apple-darwin` for Apple Silicon or `x86_64-apple-darwin` for Intel:
 
 ```sh
 justrust login                         # if not already signed in
@@ -25,8 +46,7 @@ target=aarch64-apple-darwin
 ```
 
 Both routes sync source and run build scripts on hosted Linux. Keep signing
-keys and SDKs out of the workspace. If set, `JUSTRUST_HOST_PLATFORM` must be
-`linux`.
+keys and SDKs out of the workspace.
 
 ## Compile and link on Linux
 
