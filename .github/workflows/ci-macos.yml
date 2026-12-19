@@ -103,7 +103,15 @@ jobs:
             cargo new -q "$RUNNER_TEMP/dc-$d"
             cd "$RUNNER_TEMP/dc-$d"
             printf 'serde = { version = "1", features = ["derive"] }\nserde_json = "1"\n' >> Cargo.toml
-            printf '#[derive(serde::Serialize)]\nstruct S { a: u8 }\n#[test]\nfn t() { assert_eq!(serde_json::to_string(&S { a: 1 }).unwrap(), "{\\"a\\":1}"); }\nfn main() {}\n' > src/main.rs
+            # The signed-out routing check also compiles this without cfg(test).
+            cat > src/main.rs <<'RS'
+          #[derive(serde::Serialize)]
+          struct S { a: u8 }
+          fn encode() -> String { serde_json::to_string(&S { a: 1 }).unwrap() }
+          fn main() { println!("{}", encode()); }
+          #[test]
+          fn t() { assert_eq!(encode(), r#"{"a":1}"#); }
+          RS
             "$bin" test 2>&1 | tee out.txt
             cd -
           done
@@ -112,6 +120,7 @@ jobs:
           grep -q "1 passed" "$RUNNER_TEMP/dc-b/out.txt"
       # One check per macOS path the port changed (FINDINGS 45 maps them).
       - name: macOS integration paths
+        shell: bash
         run: |
           set -x
           bin="$PWD/target/debug/justrust"
@@ -134,7 +143,9 @@ jobs:
           python3 -c "import json; s=json.load(open('status.json')); assert s['active']==[], s"
           # Routing: a signed-out Mac stays local and says why.
           JUSTRUST_REMOTE_EXPLAIN=1 "$bin" check 2>&1 | tee route.txt
-          "$bin" show | grep -E "^where +local"
+          grep -E '^justrust: local \(.+\)$' route.txt
+          "$bin" show --json > route.json
+          python3 -c 'import json; r=json.load(open("route.json")); assert r["place"] == "local" and r["args"] == ["check"] and r["exit"] == 0, r["id"]'
           # Slots: a second session seeds its own slot by APFS clone.
           touch src/main.rs
           JCODE_SESSION_ID=other "$bin" test 2>&1 | tee slot.txt
