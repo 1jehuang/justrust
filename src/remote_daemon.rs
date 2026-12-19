@@ -3919,6 +3919,132 @@ fn source_receipt(st: &mut Sync, roots: &[PathBuf]) -> Result<String> {
     Ok(value)
 }
 
+fn bind_source(st: &mut Sync, roots: &[PathBuf], env: &mut Vec<(String, String)>) -> Result<()> {
+    // Correlate each durable invocation with its own mirror, not an earlier
+    // rejected request or a receipt supplied in the client's environment.
+    env.retain(|(key, _)| key != crate::remote_session::SOURCE_ID);
+    env.push((
+        crate::remote_session::SOURCE_ID.into(),
+        source_receipt(st, roots)?,
+    ));
+    Ok(())
+}
+
+/// The barrier covers the entire link. Never extend this build's source
+/// authority to a parent, a child, or a different spelling of a requested
+/// root. Leave unrelated losses invalidated for their own next build.
+fn displaced_roots<'a>(st: &Sync, ack: &SyncAck, roots: &'a [PathBuf]) -> Option<Vec<&'a Path>> {
+    if !ack.failed.is_empty() || ack.disk_full || roots.is_empty() {
+        return None;
+    }
+    let blocking = remote_checkpoint::blocking(&ack.lost, roots);
+    if blocking.is_empty() {
+        return None;
+    }
+    let mut repair = Vec::new();
+    for name in blocking {
+        let path = Path::new(name);
+        let root = roots.iter().find(|r| r.as_os_str() == path.as_os_str())?;
+        let (tracked, state) = st.roots.get_key_value(root)?;
+        if tracked.as_os_str() != root.as_os_str() || !state.needs_full_sync || state.pending_repair
+        {
+            return None;
+        }
+        if !repair.contains(&root.as_path()) {
+            repair.push(root.as_path());
+        }
+    }
+    Some(repair)
+}
+
+/// A queued Cancel, EOF or socket error all preclude resubmission. Check
+/// both the frame reader's lookahead and the socket without consuming input.
+#[cfg(unix)]
+fn client_waiting(r: &BufReader<UnixStream>) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: r.get_ref().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one initialized descriptor borrowed from the live stream.
+    r.buffer().is_empty() && unsafe { libc::poll(&mut fd, 1, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+fn client_waiting(_: &BufReader<UnixStream>) -> bool {
+    false
+}
+
+fn recovery_allowed(d: &Daemon, st: &Sync, link: &Arc<Link>, r: &BufReader<UnixStream>) -> bool {
+    st.backend == Backend::Hosted
+        && d.scope == DaemonScope::Other("linux")
+        && link.checkpoint
+        && link.mirror.prefix.is_empty()
+        && !d.scope.isolated_mirror()
+        && !d.draining.load(Ordering::SeqCst)
+        && st.link.as_ref().is_some_and(|live| Arc::ptr_eq(live, link))
+        && link.alive()
+        && client_waiting(r)
+}
+
+type RunOutput = Receiver<(Msg, Vec<u8>)>;
+
+fn confirmed_displacement(rx: &RunOutput, id: u64) -> bool {
+    // The agent emits this terminal immediately after BarrierAck. An Out,
+    // an Exit, or the synthetic Error on transport loss is never evidence.
+    matches!(
+        rx.recv_timeout(Duration::from_secs(5)),
+        Ok((Msg::Error { id: got, msg }, data))
+            if got == id && msg == remote_checkpoint::DISPLACED && data.is_empty()
+    )
+}
+
+fn submit_run(
+    link: &Link,
+    w: &mut BufWriter<UnixStream>,
+    id: u64,
+    msg: &Msg,
+) -> Result<(RunOutput, Option<SyncAck>)> {
+    let pipeline = matches!(msg, Msg::RunSync { .. });
+    let (tx, rx) = channel();
+    let (barrier_tx, barrier_rx) = channel();
+    {
+        let mut rt = link.routes.lock().unwrap();
+        if rt.dead {
+            bail!("connection to the remote machine was lost");
+        }
+        rt.runs.insert(id, tx);
+        if pipeline {
+            rt.barriers.insert(id, barrier_tx);
+        }
+    }
+    if pipeline {
+        // From here on a missing acknowledgement is ambiguous. Never
+        // authorize local fallback or a second submission on a timeout.
+        write_frame(
+            w,
+            &Msg::RunState {
+                id,
+                may_have_started: true,
+                phase: None,
+            },
+            &[],
+        )?;
+    }
+    link.send(msg, &[])?;
+    let ack = if pipeline {
+        Some(
+            barrier_rx
+                .recv_timeout(BARRIER_TIMEOUT)
+                .context("remote machine did not acknowledge the sync; build may have started")?,
+        )
+    } else {
+        None
+    };
+    Ok((rx, ack))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     d: &Arc<Daemon>,
@@ -3934,15 +4060,15 @@ fn run(
 ) -> Result<()> {
     let t = Instant::now();
     let roots: Vec<PathBuf> = roots.into_iter().map(PathBuf::from).collect();
-    let id = d.id();
-    let (tx, rx) = channel();
-    let (link, files, note, timing) = {
+    let mut id = d.id();
+    let (link, rx, files, note, timing) = {
+        let initial_id = id;
         let setup_phase = |w: &mut BufWriter<UnixStream>, phase: &str| -> Result<()> {
             if pipeline {
                 write_frame(
                     w,
                     &Msg::RunState {
-                        id,
+                        id: initial_id,
                         may_have_started: false,
                         phase: Some(phase.into()),
                     },
@@ -3998,8 +4124,8 @@ fn run(
                     }
                 }
             }
-            let pushed = t.elapsed();
-            let note = oversized_note(&st, &roots)?;
+            let mut pushed = t.elapsed();
+            let mut note = oversized_note(&st, &roots)?;
             setup_phase(w, "applying sources")?;
             if !pipeline {
                 barrier(d, &mut st, &link, Some(&roots))?;
@@ -4008,41 +4134,14 @@ fn run(
                 // Never let client overrides re-enable a peer socket on the guest.
                 env.retain(|(key, _)| key != "JUSTRUST_PEER_CACHE" && key != "JUSTRUST_PEER_SOCK");
                 env.push(("JUSTRUST_PEER_CACHE".into(), "0".into()));
-            } else if st.backend == Backend::Hosted && crate::remote_session::enabled() {
-                // A correlation fingerprint of this acknowledged mirror, not
-                // an authenticated content hash or a new snapshot guarantee.
-                env.retain(|(key, _)| key != crate::remote_session::SOURCE_ID);
-                env.push((
-                    crate::remote_session::SOURCE_ID.into(),
-                    source_receipt(&mut st, &roots)?,
-                ));
             }
-            d.scope.verify()?;
-            let (barrier_tx, barrier_rx) = channel();
-            {
-                let mut rt = link.routes.lock().unwrap();
-                if rt.dead {
-                    bail!("connection to the remote machine was lost");
-                }
-                rt.runs.insert(id, tx);
-                if pipeline {
-                    rt.barriers.insert(id, barrier_tx);
-                }
+            let durable = d.scope.macos().is_none()
+                && st.backend == Backend::Hosted
+                && crate::remote_session::enabled();
+            if durable {
+                bind_source(&mut st, &roots, &mut env)?;
             }
-            if pipeline {
-                // Once sent upstream, a lost acknowledgement is ambiguous:
-                // the client must not silently run a second local build.
-                write_frame(
-                    w,
-                    &Msg::RunState {
-                        id,
-                        may_have_started: true,
-                        phase: None,
-                    },
-                    &[],
-                )?;
-            }
-            let msg = if pipeline {
+            let mut msg = if pipeline {
                 Msg::RunSync {
                     id,
                     cwd: cwd.clone(),
@@ -4065,36 +4164,73 @@ fn run(
                     run_id,
                 }
             };
-            link.send(&msg, &[])?;
-            if pipeline {
-                let ack = match barrier_rx.recv_timeout(BARRIER_TIMEOUT) {
-                    Ok(ack) => ack,
-                    Err(_) => {
-                        let _ = link.send(&Msg::Cancel { id }, &[]);
-                        let mut rt = link.routes.lock().unwrap();
-                        rt.barriers.remove(&id);
-                        rt.runs.remove(&id);
-                        bail!(
-                            "remote machine did not acknowledge the sync; build may have started"
-                        );
-                    }
+            let rx = loop {
+                d.scope.verify()?;
+                let (rx, ack) = submit_run(&link, w, id, &msg)?;
+                let Some(ack) = ack else { break rx };
+                let Err(error) = check_sync_failures(&mut st, &ack, Some(&roots)) else {
+                    break rx;
                 };
-                if let Err(e) = check_sync_failures(&mut st, &ack, Some(&roots)) {
-                    // The agent confirmed it never launched this request.
-                    // A local fallback is safe only after this rejection.
-                    write_frame(
-                        w,
-                        &Msg::RunState {
-                            id,
-                            may_have_started: false,
-                            phase: None,
-                        },
-                        &[],
-                    )?;
-                    link.routes.lock().unwrap().runs.remove(&id);
-                    return Err(e);
+                // A displaced barrier alone is not permission to resubmit.
+                // Keep may_have_started true on any ambiguous terminal.
+                if ack.failed.is_empty() && !confirmed_displacement(&rx, id) {
+                    bail!("{error}; no matching agent rejection, build may have started");
                 }
-            }
+                link.routes.lock().unwrap().runs.remove(&id);
+                let repair = (id == initial_id && recovery_allowed(d, &st, &link, r))
+                    .then(|| displaced_roots(&st, &ack, &roots))
+                    .flatten();
+                write_frame(
+                    w,
+                    &Msg::RunState {
+                        id,
+                        may_have_started: false,
+                        phase: repair
+                            .as_ref()
+                            .map(|_| "refreshing displaced sources".into()),
+                    },
+                    &[],
+                )?;
+                let Some(repair) = repair else {
+                    return Err(error);
+                };
+                let Msg::RunSync { id: job, env, .. } = &mut msg else {
+                    return Err(error);
+                };
+                // Remain under the original foreground lock and admission. The
+                // agent's lost marks were cleared by check_sync_failures, so
+                // this is a full checksum/delete mirror, never a stale resume.
+                let refresh = Instant::now();
+                for root in repair {
+                    if !recovery_allowed(d, &st, &link, r) {
+                        return Err(error);
+                    }
+                    files += mirror_root(d, &mut st, &link, root)
+                        .inspect_err(|_| st.source_sync_failed(root))?;
+                }
+                if roots.iter().any(|p| {
+                    st.roots
+                        .get(p)
+                        .is_none_or(|s| s.needs_full_sync || s.pending_repair)
+                }) {
+                    return Err(error);
+                }
+                note = oversized_note(&st, &roots)?;
+                if durable {
+                    bind_source(&mut st, &roots, env)?;
+                }
+                pushed += refresh.elapsed();
+                if !recovery_allowed(d, &st, &link, r) {
+                    return Err(error);
+                }
+                // The durable job ID is spent even for a rejected invocation.
+                // Preserve the client run ID and all other invocation inputs.
+                id = d.id();
+                log(&format!(
+                    "refreshed displaced source mirror for rejected job {initial_id}, retrying once as {id}"
+                ));
+                *job = id;
+            };
             let part_ms = |i: usize| link_parts.map_or(0.0, |p| p[i].as_secs_f64() * 1000.0);
             let timing = crate::e2e::SyncTiming {
                 lock_ms: locked.as_secs_f64() * 1000.0,
@@ -4115,7 +4251,7 @@ fn run(
                     (t.elapsed() - pushed).as_secs_f64()
                 ));
             }
-            Ok((link, files, note, timing))
+            Ok((link, rx, files, note, timing))
         })();
         match res {
             Ok(v) => v,
@@ -5993,6 +6129,121 @@ mod tests {
             full.contains("hosted build machine disk full") && full.contains("No space left"),
             "{full}"
         );
+    }
+
+    #[test]
+    fn displacement_requires_the_matching_no_start_terminal_first() {
+        let rejection = |id| Msg::Error {
+            id,
+            msg: remote_checkpoint::DISPLACED.into(),
+        };
+        let check = |first: Option<(Msg, Vec<u8>)>| {
+            let (tx, rx) = channel();
+            if let Some(frame) = first {
+                tx.send(frame).unwrap();
+                tx.send((rejection(7), vec![])).unwrap();
+            }
+            drop(tx);
+            confirmed_displacement(&rx, 7)
+        };
+        assert!(check(Some((rejection(7), vec![]))));
+        assert!(!check(None));
+        assert!(!check(Some((rejection(7), vec![1]))));
+        for msg in [
+            rejection(8),
+            Msg::Error {
+                id: 7,
+                msg: "connection to the remote machine was lost".into(),
+            },
+            Msg::Out { id: 7, stream: 1 },
+            Msg::RunFiles { id: 7 },
+            Msg::Exit {
+                id: 7,
+                code: 0,
+                timing: None,
+            },
+        ] {
+            assert!(!check(Some((msg, vec![]))));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn displacement_never_retries_a_cancelled_or_disconnected_client() {
+        use std::io::BufRead;
+        let (mut client, socket) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(socket);
+        assert!(client_waiting(&reader));
+        write_frame(&mut client, &Msg::Cancel { id: 0 }, &[]).unwrap();
+        assert!(!client_waiting(&reader));
+        assert!(!reader.fill_buf().unwrap().is_empty());
+        assert!(!client_waiting(&reader));
+        assert_eq!(
+            read_frame(&mut reader).unwrap().unwrap().0,
+            Msg::Cancel { id: 0 }
+        );
+        assert!(client_waiting(&reader));
+        drop(client);
+        assert!(!client_waiting(&reader));
+    }
+
+    #[test]
+    fn displacement_repairs_only_exact_requested_roots_and_rebinds_source() {
+        let mut st = Sync {
+            install_retry: Default::default(),
+            link_parts: None,
+            recent_roots: vec![],
+            receipt: None,
+            backend: Backend::Hosted,
+            link: None,
+            roots: BTreeMap::new(),
+        };
+        let roots = [PathBuf::from("/w"), PathBuf::from("/w/nested")];
+        for path in ["/w", "/w/nested", "/other"] {
+            st.roots.insert(
+                path.into(),
+                Root {
+                    pending_repair: false,
+                    manifest: Manifest::new(),
+                    watch_dirs: None,
+                    oversized: vec![],
+                    needs_full_sync: false,
+                    mark: Default::default(),
+                    clean_event_gen: None,
+                },
+            );
+        }
+        let mut env = vec![(crate::remote_session::SOURCE_ID.into(), "bogus".into()); 2];
+        bind_source(&mut st, &roots, &mut env).unwrap();
+        let before = env.clone();
+        let mut ack = SyncAck {
+            lost: vec!["/w".into(), "/other".into(), "/w/nested".into()],
+            ..Default::default()
+        };
+        assert!(check_sync_failures(&mut st, &ack, Some(&roots)).is_err());
+        assert_eq!(displaced_roots(&st, &ack, &roots).unwrap(), roots);
+        assert!(st.needs_mirror(Path::new("/other")));
+        assert!(displaced_roots(&st, &ack, &[]).is_none());
+        assert!(displaced_roots(&st, &ack, &roots[..1]).is_none());
+        assert!(displaced_roots(&st, &ack, &roots[1..]).is_none());
+        ack.disk_full = true;
+        assert!(displaced_roots(&st, &ack, &roots).is_none());
+        ack.disk_full = false;
+        ack.failed.push("/other/bad.rs".into());
+        assert!(displaced_roots(&st, &ack, &roots).is_none());
+        ack.failed.clear();
+        for lost in ["/w/.", "/w/untracked", "/other"] {
+            ack.lost = vec![lost.into()];
+            assert!(displaced_roots(&st, &ack, &roots).is_none());
+        }
+        st.roots
+            .get_mut(&roots[0])
+            .unwrap()
+            .oversized
+            .push("asset".into());
+        bind_source(&mut st, &roots, &mut env).unwrap();
+        assert_eq!(env.len(), 1);
+        assert_ne!(before, env);
     }
 
     #[test]

@@ -533,8 +533,7 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
                             &out,
                             &Msg::Error {
                                 id,
-                                msg: "another connection changed the source mirror, build not started"
-                                    .into(),
+                                msg: crate::remote_checkpoint::DISPLACED.into(),
                             },
                             &[],
                         );

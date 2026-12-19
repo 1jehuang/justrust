@@ -2235,7 +2235,7 @@ fn checkpoint_survives_a_reconnect_only_while_nothing_else_wrote() {
             cwd: "/w".into(),
             args: vec!["check".into()],
             env: vec![],
-            roots: vec![],
+            roots: vec!["/w".into()],
             start: false,
             run_id: format!("checkpoint-{}", std::process::id()),
         },
@@ -2243,9 +2243,14 @@ fn checkpoint_survives_a_reconnect_only_while_nothing_else_wrote() {
     );
     assert!(matches!(
         new.recv().0,
-        Msg::BarrierAck { id: 17, ref lost, .. } if lost == &["/w".to_string()]
+        Msg::BarrierAck { id: 17, failed, disk_full: false, lost }
+            if failed.is_empty() && lost == ["/w"]
     ));
-    assert!(matches!(new.recv().0, Msg::Error { id: 17, .. }));
+    assert!(matches!(
+        new.recv(),
+        (Msg::Error { id: 17, msg }, payload)
+            if msg == "another connection changed the source mirror, build not started" && payload.is_empty()
+    ));
 
     // A checkpoint is refused while a write under the root is failed.
     std::fs::create_dir_all(new.at("/w/src/blocked.rs")).unwrap();

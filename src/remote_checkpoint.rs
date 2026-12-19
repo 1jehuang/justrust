@@ -48,6 +48,10 @@ use std::path::{Path, PathBuf};
 
 /// `Hello` capability of an agent that serves `Checkpoint` and `Verify`.
 pub const CAP: &str = "checkpoint-hash";
+
+/// Only this terminal error paired with the job's displaced RunSync barrier
+/// confirms that the agent rejected the invocation before launching it.
+pub const DISPLACED: &str = "another connection changed the source mirror, build not started";
 pub const TOKEN_FILE: &str = ".justrust/mirror-token";
 
 /// Unix clients only: relative paths travel as raw bytes.
