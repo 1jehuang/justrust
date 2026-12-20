@@ -114,9 +114,34 @@ instead of bypassing it or pretending a private client is production. It fails
 closed on timeout or a moved tag. Daily client auto-update is not used to keep
 the developer's test client current.
 
+## Measured client updates
+
+For a stable `vX.Y.Z` client release, put `## Performance` after `## Highlights`
+only when you have comparable measurements. Give the workload, baseline and new
+versions, before and after values with units, statistic and sample count, machine,
+cache state, execution mode and a public evidence reference. Report regressions
+and ties too. Keep hosted-service and toolchain changes separate. A focused test
+does not establish an overall speedup.
+
+Follow `../jcode-website/tools/changelog/PERFORMANCE.md` and its `performance.py`
+tool to review the `justrust` update and cards for that exact tag. Discord uses
+the published cards or keeps the usual text. The notification workflow checks
+out the trusted **default branch**, so local `stable` changes alone do not enable it.
+
+If cards arrive later, preview with a read-only `GH_TOKEN` and `$TAG` set to the
+exact release. The second command requires `DISCORD_RELEASE_WEBHOOK` and **edits
+the public gallery** only after verifying the release's announcement and message
+markers against Discord. It never posts a new message or rewrites the release.
+
+```bash
+python3 scripts/post_discord_release.py --repository 1jehuang/justrust --tag "$TAG" --preview
+python3 scripts/post_discord_release.py --repository 1jehuang/justrust --tag "$TAG" --refresh-gallery
+```
+
 ## Validation
 
 ```bash
+python3 -m unittest -v scripts.test_post_discord_release.ReleaseGalleryTests
 python3 -m unittest discover -s scripts -p test_exact_client_gate.py -v
 python3 -m unittest discover -s scripts -p test_release_client.py -v
 python3 -m unittest discover -s scripts -p test_client_ci_concurrency.py -v
