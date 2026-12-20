@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -516,6 +517,133 @@ Fast startup.
             token="token",
             message_id="message-54",
         )
+
+
+class ReleaseGalleryTests(unittest.TestCase):
+    repository = "1jehuang/justrust"
+    tag = "v1.2.3"
+    url = f"https://github.com/{repository}/releases/tag/{tag}"
+    webhook = "https://discord.com/api/webhooks/111111111111111111/token?thread_id=333333333333333333"
+    message_id = "222222222222222222"
+    card = {
+        "slug": "perf-test-loop", "title": "Fixture latency",
+        "description": "Synthetic test: 2 ms to 1 ms (2×).", "sha256": "0123456789abcdef" * 4,
+    }
+    embed = {
+        "title": card["title"], "description": card["description"],
+        "url": "https://jcode.sh/justrust/updates#visual-justrust-v1.2.3-perf-test-loop",
+        "image": {"url": "https://jcode.sh/release-visuals/discord/justrust/v1.2.3/"
+                         "perf-test-loop.png?v=0123456789abcdef"},
+    }
+
+    def setUp(self) -> None:
+        self.release = {
+            "id": 77, "tag_name": self.tag, "html_url": self.url, "draft": False,
+            "prerelease": False, "published_at": "2026-01-02T03:04:05Z",
+            "body": "## Highlights\n\n- Client fixture.\n\n## Performance\n\nSee reviewed results.",
+        }
+        self.content = f"## justrust {self.tag}\n## Highlights\n\n- Client fixture.\n<{self.url}>"
+        self.args = dict(repository=self.repository, tag=self.tag, webhook_url=self.webhook, token="gh")
+        self.fetch = self.enterContext(mock.patch.object(MODULE, "fetch_release", return_value=self.release))
+        self.github = self.enterContext(mock.patch.object(MODULE, "github_request"))
+        self.site = self.enterContext(mock.patch.object(MODULE.http.client, "HTTPSConnection"))
+        self.response = self.site.return_value.getresponse.return_value
+        self.response.status = 200
+        self.index = {"schema": 1, "releases": {"justrust": {self.tag: [self.card]}}}
+        self.response.read.return_value = json.dumps(self.index).encode()
+        self.message = {
+            "id": self.message_id, "webhook_id": "111111111111111111", "channel_id": "333333333333333333",
+            "content": self.content, "embeds": [],
+        }
+        self.requests = []
+        self.enterContext(mock.patch.object(MODULE.urllib.request, "urlopen", side_effect=self.discord))
+        self.stdout = self.enterContext(mock.patch("sys.stdout", new_callable=io.StringIO))
+        self.stderr = self.enterContext(mock.patch("sys.stderr", new_callable=io.StringIO))
+
+    def discord(self, request, timeout):
+        self.assertEqual(timeout, 30)
+        payload = json.loads(request.data) if request.data else None
+        self.requests.append((request.get_method(), request.full_url, payload))
+        if payload:
+            self.message.update(payload)
+        return io.BytesIO(json.dumps(self.message).encode())
+
+    def test_new_post_uses_only_reviewed_client_cards_and_records_delivery(self) -> None:
+        self.args["webhook_url"] += "&wait=false"
+        self.assertEqual(MODULE.announce_release(**self.args), self.message_id)
+        self.site.assert_called_once_with("jcode.sh", timeout=5)
+        self.site.return_value.request.assert_called_once_with("GET", "/release-visuals/discord.json", headers={
+            "Accept": "application/json", "User-Agent": "justrust-release-bot/1.0",
+        })
+        self.response.read.assert_called_once_with(MODULE.GALLERY_LIMIT + 1)
+        self.site.return_value.close.assert_called_once()
+        self.assertEqual(self.requests, [("POST", self.webhook + "&wait=true", {
+            "content": self.content, "embeds": [self.embed], "allowed_mentions": {"parse": []},
+        })])
+        recorded = self.github.call_args.kwargs["payload"]["body"]
+        self.assertIn(f"<!-- justrust-discord-announced:{self.tag} -->", recorded)
+        self.assertIn(f"<!-- justrust-discord-message:{self.tag}:{self.message_id} -->", recorded)
+        self.release["body"] = recorded
+        self.assertIsNone(MODULE.announce_release(**self.args))
+        self.assertEqual(len(self.requests), 1)
+        self.site.assert_called_once()
+
+    def test_preview_prints_reviewed_cards_in_order_without_a_webhook_or_writes(self) -> None:
+        second = {**self.card, "slug": "perf-resource-use", "description": "Synthetic tie: 1×."}
+        self.index["releases"]["justrust"][self.tag].append(second)
+        self.response.read.return_value = json.dumps(self.index).encode()
+        with mock.patch.dict("os.environ", {"GH_TOKEN": "gh"}, clear=True), mock.patch(
+            "sys.argv", [str(SCRIPT), "--preview", "--tag", self.tag, "--repository", self.repository]
+        ):
+            self.assertEqual(MODULE.main(), 0)
+        preview = self.stdout.getvalue()
+        self.assertTrue(preview.startswith(self.content + "\n"))
+        embeds = json.loads(preview[len(self.content):])["embeds"]
+        self.assertEqual(embeds[0], self.embed)
+        self.assertEqual(embeds[1]["description"], second["description"])
+        self.assertEqual(self.requests, [])
+        self.github.assert_not_called()
+
+    def test_other_repositories_and_non_public_stable_release_identities_do_not_load_cards(self) -> None:
+        for tag in ("v1.2", "v01.2.3", "v1.2.3-beta", "toolchain-v1.2.3", "v1.2.3+hosted", "v1.2.3\n"):
+            release = {**self.release, "tag_name": tag, "html_url": self.url.replace(self.tag, tag)}
+            self.assertEqual(MODULE.release_embeds(self.repository, tag, release), [])
+        for change in ({"draft": True}, {"prerelease": True}, {"published_at": None},
+                       {"tag_name": "v1.2.30"}, {"html_url": self.url + "0"}):
+            self.assertEqual(MODULE.release_embeds(self.repository, self.tag, {**self.release, **change}), [])
+        other = "1jehuang/justrust-cloud"
+        release = {**self.release, "html_url": self.url.replace(self.repository, other)}
+        self.assertEqual(MODULE.release_embeds(other, self.tag, release), [])
+        self.site.assert_not_called()
+
+    def test_bad_index_or_one_bad_card_omits_the_entire_gallery(self) -> None:
+        indexes = [None, {**self.index, "schema": True}, {**self.index, "schema": 2},
+                   {"schema": 1, "releases": {"justrust": {"v1.2.30": [self.card]},
+                                               "justrust-cloud": {self.tag: [self.card]},
+                                               "desktop": {self.tag: [self.card]}}}]
+        cards = [[], {}, [self.card, self.card], [{**self.card, "slug": f"perf-{i}"} for i in range(11)]]
+        for change in ({"slug": "hosted"}, {"slug": "perf-../other"}, {"slug": "perf-" + "a" * 96},
+                       {"title": "@everyone"}, {"title": "😀" * 81}, {"description": "x" * 381},
+                       {"description": "https://other.test"}, {"description": "\n"}, {"sha256": "z" * 64},
+                       {"image": "https://other.test/a.png"}, {"sha256": None}):
+            cards.append([self.card, {**self.card, "slug": "perf-second", **change}])
+        indexes.extend({"schema": 1, "releases": {"justrust": {self.tag: items}}} for items in cards)
+        for index in indexes:
+            with self.subTest(index=index):
+                self.response.read.return_value = json.dumps(index).encode()
+                self.assertEqual(MODULE.release_embeds(self.repository, self.tag, self.release), [])
+
+    def test_unavailable_gallery_posts_the_original_text_only_once(self) -> None:
+        for status, data in ((302, b""), (404, b""), (200, b"{"), (200, b"x" * (MODULE.GALLERY_LIMIT + 1)),
+                             (200, b'{"schema":1,"releases":{}}'), (200, TimeoutError("offline"))):
+            with self.subTest(status=status, data=type(data)):
+                self.response.status = status
+                self.response.read.side_effect = [data]
+                self.requests.clear()
+                self.assertEqual(MODULE.announce_release(**self.args), self.message_id)
+                self.assertEqual(self.requests, [("POST", self.webhook + "&wait=true", {
+                    "content": self.content, "allowed_mentions": {"parse": []},
+                })])
 
 
 if __name__ == "__main__":

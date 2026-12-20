@@ -9,6 +9,8 @@ the notifier also listens for successful tag-driven Release workflow runs.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
+import http.client
 import json
 import os
 import re
@@ -20,6 +22,9 @@ from typing import Any
 
 
 DISCORD_LIMIT = 2_000
+SOURCE_REPOSITORY = "1jehuang/justrust"
+STABLE_TAG = re.compile(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+GALLERY_LIMIT = 2 * 1024 * 1024
 MARKER_PREFIX = "justrust-discord-announced"
 MESSAGE_MARKER_PREFIX = "justrust-discord-message"
 MAX_HIGHLIGHTS = 5
@@ -36,6 +41,73 @@ def announcement_marker(tag: str) -> str:
 
 def already_announced(body: str, tag: str) -> bool:
     return announcement_marker(tag) in body
+
+
+def is_stable_client(repository: str, tag: str, release: dict[str, Any]) -> bool:
+    return (
+        repository == SOURCE_REPOSITORY and STABLE_TAG.fullmatch(tag) is not None
+        and release.get("tag_name") == tag
+        and release.get("html_url") == f"https://github.com/{repository}/releases/tag/{tag}"
+        and release.get("draft") is False and release.get("prerelease") is False
+        and bool(release.get("published_at"))
+    )
+
+
+def gallery_embeds(index: Any, tag: str) -> list[dict[str, Any]]:
+    """Use reviewed copy verbatim. Never infer a measurement from the release notes."""
+    if (not isinstance(index, dict) or type(index.get("schema")) is not int
+            or index["schema"] != 1 or not isinstance(index.get("releases"), dict)):
+        raise ValueError("Unexpected release visual index")
+    versions = index["releases"].get("justrust", {})
+    if not isinstance(versions, dict) or tag not in versions:
+        return []
+    cards = versions[tag]
+    if not isinstance(cards, list) or not 1 <= len(cards) <= 10:
+        raise ValueError("Expected one to ten comparison cards")
+    embeds = []
+    seen = set()
+    for card in cards:
+        if (not isinstance(card, dict) or set(card) != {"slug", "title", "description", "sha256"}
+                or not all(isinstance(value, str) and value.strip() for value in card.values())):
+            raise ValueError("Invalid comparison metadata")
+        slug = card["slug"]
+        if (len(slug) > 100 or not re.fullmatch(r"perf-[a-z0-9]+(?:-[a-z0-9]+)*", slug)
+                or slug in seen or not re.fullmatch(r"[0-9a-f]{64}", card["sha256"])):
+            raise ValueError("Invalid or duplicate comparison card")
+        seen.add(slug)
+        # Bound all ten embeds to 5400 UTF-16 units, below Discord's 6000 limit.
+        for key, limit in (("title", 160), ("description", 380)):
+            text = card[key]
+            if len(text.encode("utf-16-le")) > limit * 2 or re.search(r"[\x00-\x1f@<>]|://|\]\(", text):
+                raise ValueError("Expected short plain-text comparison copy")
+        embeds.append({
+            "title": card["title"], "description": card["description"],
+            "url": f"https://jcode.sh/justrust/updates#visual-justrust-{tag}-{slug}",
+            "image": {"url": f"https://jcode.sh/release-visuals/discord/justrust/{tag}/"
+                             f"{slug}.png?v={card['sha256'][:16]}"},
+        })
+    return embeds
+
+
+def release_embeds(repository: str, tag: str, release: dict[str, Any]) -> list[dict[str, Any]]:
+    if not is_stable_client(repository, tag, release):
+        return []
+    try:
+        # No credentials, redirects, or URL supplied by a release or index entry.
+        with closing(http.client.HTTPSConnection("jcode.sh", timeout=5)) as connection:
+            connection.request("GET", "/release-visuals/discord.json", headers={
+                "Accept": "application/json", "User-Agent": "justrust-release-bot/1.0",
+            })
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ValueError("Unavailable release visual index")
+            data = response.read(GALLERY_LIMIT + 1)
+            if len(data) > GALLERY_LIMIT:
+                raise ValueError("Oversized release visual index")
+        return gallery_embeds(json.loads(data), tag)
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        print("Release visuals unavailable or invalid. Skipping gallery.", file=sys.stderr)
+        return []
 
 
 def release_notes_for_discord(body: str) -> str:
@@ -204,9 +276,9 @@ def fetch_release(*, repository: str, tag: str, token: str) -> dict[str, Any]:
 
 def discord_webhook_url(webhook_url: str) -> str:
     parts = urllib.parse.urlsplit(webhook_url)
-    query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
-    if not any(key == "wait" for key, _ in query):
-        query.append(("wait", "true"))
+    # Always request the message ID needed by the delivery marker.
+    query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if k != "wait"]
+    query.append(("wait", "true"))
     return urllib.parse.urlunsplit(
         (
             parts.scheme,
@@ -218,12 +290,15 @@ def discord_webhook_url(webhook_url: str) -> str:
     )
 
 
-def post_to_discord(*, webhook_url: str, content: str) -> dict[str, Any]:
+def post_to_discord(
+    *, webhook_url: str, content: str, embeds: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     request = urllib.request.Request(
         discord_webhook_url(webhook_url),
         data=json.dumps(
             {
                 "content": content,
+                **({"embeds": embeds} if embeds else {}),
                 # Release notes are generated from commit subjects. Never let
                 # them turn @everyone or user-looking text into real mentions.
                 "allowed_mentions": {"parse": []},
@@ -333,7 +408,9 @@ def announce_release(
             tag=tag, release_url=release["html_url"],
         )
     else:
-        message = post_to_discord(webhook_url=webhook_url, content=content)
+        message = post_to_discord(
+            webhook_url=webhook_url, content=content, embeds=release_embeds(repository, tag, release),
+        )
     message_id = str(message["id"])
     print(f"{'Updated' if editing else 'Posted'} {tag} on Discord as message {message_id}")
 
@@ -367,6 +444,8 @@ def main() -> int:
         if args.preview:
             release = fetch_release(repository=repository, tag=tag, token=token)
             print(release_message(repository=repository, tag=tag, release=release, token=token))
+            if not args.edit_message_id and (embeds := release_embeds(repository, tag, release)):
+                print(json.dumps({"embeds": embeds}, ensure_ascii=False, indent=2))
             return 0
         webhook_url = required(os.environ.get("DISCORD_RELEASE_WEBHOOK"), "DISCORD_RELEASE_WEBHOOK")
         announce_release(
