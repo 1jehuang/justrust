@@ -645,6 +645,148 @@ class ReleaseGalleryTests(unittest.TestCase):
                     "content": self.content, "allowed_mentions": {"parse": []},
                 })])
 
+    def record_delivery(self) -> None:
+        self.release["body"] += (
+            f"\r\n<!-- justrust-discord-announced:{self.tag} -->\r\n"
+            f"<!-- justrust-discord-message:{self.tag}:{self.message_id} -->\r\n"
+        )
+
+    def test_refresh_uses_post_receipt_once_preserving_text_and_other_media(self) -> None:
+        self.response.status = 404
+        MODULE.announce_release(**self.args)
+        self.release["body"] = self.github.call_args.kwargs["payload"]["body"]
+        self.github.reset_mock()
+        self.requests.clear()
+        self.response.status = 200
+        other = {"title": "Preserve this", "type": "rich", "image": {"url": "attachment://demo.png"}}
+        self.message.update(attachments=[{"id": "42"}], embeds=[other], flags=0)
+        with mock.patch.dict("os.environ", {"GH_TOKEN": "gh", "DISCORD_RELEASE_WEBHOOK": self.webhook + "&wait=true"},
+                             clear=True), mock.patch("sys.argv", [
+            str(SCRIPT), "--refresh-gallery", "--tag", self.tag, "--repository", self.repository,
+        ]):
+            self.assertEqual(MODULE.main(), 0)
+        endpoint = self.webhook.replace("?", f"/messages/{self.message_id}?")
+        self.assertEqual(self.requests, [("GET", endpoint, None), ("PATCH", endpoint, {
+            "embeds": [other, self.embed], "allowed_mentions": {"parse": []},
+        })])
+        # Discord decorates rich embeds before returning them.
+        self.message["embeds"][1].update(type="rich", flags=0)
+        self.message["embeds"][1]["image"].update(proxy_url="https://proxy.test/image", width=1200)
+        self.assertFalse(MODULE.refresh_gallery(**self.args))
+        self.assertEqual([method for method, _, _ in self.requests], ["GET", "PATCH", "GET"])
+        self.github.assert_not_called()
+
+    def test_refresh_replaces_an_older_revision_of_the_exact_same_card(self) -> None:
+        self.record_delivery()
+        content = f"## justrust {self.tag} | Release name\nLong release\n… (full notes: <{self.url}>)"
+        self.message.update(content=content, embeds=[{
+            **self.embed, "image": {"url": self.embed["image"]["url"][:-16] + "a" * 16},
+        }])
+        self.assertTrue(MODULE.refresh_gallery(**self.args))
+        self.assertEqual(self.message["embeds"], [self.embed])
+        self.assertEqual(self.message["content"], content)
+        self.github.assert_not_called()
+
+    def test_refresh_refuses_missing_duplicate_malformed_or_mismatched_receipts(self) -> None:
+        marker = MODULE.announcement_marker(self.tag)
+        receipt = f"<!-- justrust-discord-message:{self.tag}:{self.message_id} -->"
+        for lines in ([], [marker], [receipt], [marker, marker, receipt], [marker, receipt, receipt],
+                      [marker, receipt, receipt.replace(self.tag, "v1.2.30")], ["inline " + marker, receipt],
+                      [marker, receipt.replace(self.tag, "v1.2.30")], [marker, receipt.replace(self.message_id, "../42")]):
+            with self.subTest(lines=lines), self.assertRaisesRegex(RuntimeError, "receipt"):
+                self.release["body"] = "\n".join(lines)
+                MODULE.refresh_gallery(**self.args)
+        self.assertEqual(self.requests, [])
+        self.site.assert_not_called()
+        self.github.assert_not_called()
+
+    def test_bad_message_id_or_replaced_release_cannot_seed_a_refresh(self) -> None:
+        self.message["id"] = "invalid -->"
+        MODULE.announce_release(**self.args)
+        body = self.github.call_args.kwargs["payload"]["body"]
+        self.assertIn(MODULE.announcement_marker(self.tag), body)
+        self.assertNotIn(MODULE.MESSAGE_MARKER_PREFIX, body)
+        self.github.reset_mock()
+        self.message["id"] = self.message_id
+        self.fetch.side_effect = [self.release, {**self.release, "id": 99}]
+        MODULE.announce_release(**self.args)
+        self.github.assert_not_called()
+
+    def test_refresh_rejects_non_client_and_mismatched_release_before_webhook(self) -> None:
+        self.record_delivery()
+        for change in ({"repository": "1jehuang/justrust-cloud"}, {"tag": "v1.2.3-rc1"}):
+            with self.assertRaises(RuntimeError):
+                MODULE.refresh_gallery(**{**self.args, **change})
+        self.fetch.assert_not_called()
+        for change in ({"html_url": self.url + "0"}, {"prerelease": True}, {"tag_name": "v1.2.30"}):
+            self.fetch.return_value = {**self.release, **change}
+            with self.assertRaises(RuntimeError):
+                MODULE.refresh_gallery(**self.args)
+        self.site.assert_not_called()
+        self.github.assert_not_called()
+        self.assertEqual(self.requests, [])
+
+    def test_refresh_refuses_wrong_message_webhook_product_thread_tag_or_final_url(self) -> None:
+        self.record_delivery()
+        original = self.message
+        for change in ({"id": "999999999999999999"}, {"webhook_id": None}, {"channel_id": "other"},
+                       {"content": self.content.replace("## justrust", "## hosted")},
+                       {"content": self.content.replace(self.tag, "v1.2.30", 1)},
+                       {"content": self.content + f"\n<{self.url}0>"}, {"content": ""}):
+            with self.subTest(change=change):
+                self.message = {**original, **change}
+                self.requests.clear()
+                with self.assertRaises(RuntimeError):
+                    MODULE.refresh_gallery(**self.args)
+                self.assertEqual([method for method, _, _ in self.requests], ["GET"])
+        self.github.assert_not_called()
+
+    def test_no_discord_access_on_empty_invalid_or_offline_refresh(self) -> None:
+        self.record_delivery()
+        self.message["embeds"] = [self.embed]
+        for data in (b'{"schema":1,"releases":{}}', b"not JSON", TimeoutError("offline")):
+            self.response.read.side_effect = [data]
+            self.assertFalse(MODULE.refresh_gallery(**self.args))
+        self.assertEqual(self.requests, [])
+        self.github.assert_not_called()
+
+    def test_refresh_never_drops_existing_comparisons_or_unsupported_media(self) -> None:
+        self.record_delivery()
+        for embeds in (None, [{"type": "video"}], [{"title": "Other"}] * 10,
+                       [{**self.embed, "url": self.embed["url"] + "-other"}],
+                       [{**self.embed, "image": {"url": "attachment://demo.png"}}],
+                       [{**self.embed, "fields": [{"name": "custom"}]}]):
+            self.message["embeds"] = embeds
+            self.requests.clear()
+            with self.subTest(embeds=embeds), self.assertRaises(RuntimeError):
+                MODULE.refresh_gallery(**self.args)
+            self.assertEqual([method for method, _, _ in self.requests], ["GET"])
+        self.github.assert_not_called()
+
+    def test_manual_text_repair_never_sends_embeds(self) -> None:
+        self.record_delivery()
+        self.message["embeds"] = [self.embed]
+        self.assertEqual(MODULE.announce_release(**self.args, message_id=self.message_id), self.message_id)
+        self.assertEqual([method for method, _, _ in self.requests], ["GET", "PATCH"])
+        self.assertEqual(self.requests[1][2], {"content": self.content, "allowed_mentions": {"parse": []}})
+        self.site.assert_not_called()
+        self.github.assert_not_called()
+
+    def test_refresh_rejects_manual_id_and_redacts_webhook_failures(self) -> None:
+        self.record_delivery()
+        with mock.patch.dict("os.environ", {"GH_TOKEN": "gh", "DISCORD_RELEASE_WEBHOOK": self.webhook},
+                             clear=True), mock.patch("sys.argv", [
+            str(SCRIPT), "--refresh-gallery", "--tag", self.tag, "--repository", self.repository,
+        ]):
+            with mock.patch.dict("os.environ", {"DISCORD_RELEASE_MESSAGE_ID": self.message_id}), self.assertRaises(SystemExit):
+                MODULE.main()
+            self.fetch.assert_not_called()
+            with mock.patch.object(MODULE.urllib.request, "urlopen", side_effect=urllib.error.URLError(self.webhook)):
+                self.assertEqual(MODULE.main(), 1)
+        self.assertNotIn(self.webhook, self.stderr.getvalue())
+        self.assertEqual(self.requests, [])
+        self.github.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

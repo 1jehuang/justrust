@@ -25,6 +25,7 @@ DISCORD_LIMIT = 2_000
 SOURCE_REPOSITORY = "1jehuang/justrust"
 STABLE_TAG = re.compile(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 GALLERY_LIMIT = 2 * 1024 * 1024
+SNOWFLAKE = r"[1-9][0-9]{16,19}"
 MARKER_PREFIX = "justrust-discord-announced"
 MESSAGE_MARKER_PREFIX = "justrust-discord-message"
 MAX_HIGHLIGHTS = 5
@@ -49,7 +50,7 @@ def is_stable_client(repository: str, tag: str, release: dict[str, Any]) -> bool
         and release.get("tag_name") == tag
         and release.get("html_url") == f"https://github.com/{repository}/releases/tag/{tag}"
         and release.get("draft") is False and release.get("prerelease") is False
-        and bool(release.get("published_at"))
+        and isinstance(release.get("published_at"), str) and bool(release["published_at"].strip())
     )
 
 
@@ -316,13 +317,56 @@ def post_to_discord(
     return result
 
 
+def merged_gallery(previous: Any, embeds: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Never clear an existing card on a partial index or drop unrelated media."""
+    if not isinstance(previous, list) or not embeds:
+        raise RuntimeError("Missing Discord embed list or reviewed cards")
+    root = embeds[0]["image"]["url"].rsplit("/", 1)[0] + "/"
+    pending = {card["url"]: card for card in embeds}
+    merged = []
+    changed = False
+    for item in previous:
+        # An automatic link preview cannot safely be submitted as a rich embed.
+        if (not isinstance(item, dict) or item.get("type", "rich") != "rich"
+                or not isinstance(item.get("url", ""), str) or not isinstance(item.get("image", {}), dict)):
+            raise RuntimeError("Refusing to replace unrecognized Discord media")
+        image = item.get("image", {}).get("url", "")
+        card = pending.pop(item.get("url"), None)
+        if not card and isinstance(image, str) and not image.startswith(root):
+            merged.append(item)
+            continue
+        if (not card or not isinstance(image, str)
+                or not re.fullmatch(re.escape(card["image"]["url"][:-16]) + "[0-9a-f]{16}", image)
+                or set(item) - {"title", "description", "url", "image", "type", "flags"}):
+            raise RuntimeError("Refusing to drop an existing or manually modified comparison")
+        # Ignore proxy URLs, image dimensions and other decoration added by Discord.
+        if image != card["image"]["url"] or any(item.get(k) != card[k] for k in ("title", "description")):
+            changed = True
+        merged.append(card)
+    merged.extend(pending.values())
+    if len(merged) > 10:
+        raise RuntimeError("Not enough room for all reviewed comparisons")
+    return merged if changed or pending else None
+
+
 def edit_discord_message(
-    *, webhook_url: str, message_id: str, content: str, tag: str, release_url: str
-) -> dict[str, Any]:
+    *, webhook_url: str, message_id: str, tag: str, release_url: str,
+    content: str | None = None, embeds: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    if (content is None) == (embeds is None):
+        raise RuntimeError("Edit either announcement text or gallery, never both")
     if not re.fullmatch(r"[0-9]{1,22}", message_id):
         raise RuntimeError("Discord message id must be a numeric snowflake")
     parts = urllib.parse.urlsplit(webhook_url)
-    query = [(key, value) for key, value in urllib.parse.parse_qsl(parts.query) if key != "wait"]
+    query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if k != "wait"]
+    webhook_id = None
+    if embeds is not None:
+        hook = re.fullmatch(rf"https://discord(?:app)?\.com/api(?:/v[0-9]+)?/webhooks/({SNOWFLAKE})/"
+                            r"[A-Za-z0-9_-]+/?(?:\?[^#\s]*)?", webhook_url)
+        if not hook or (query and (len(query) != 1 or query[0][0] != "thread_id"
+                                   or not re.fullmatch(SNOWFLAKE, query[0][1]))):
+            raise RuntimeError("Invalid Discord gallery webhook or thread")
+        webhook_id = hook[1]
     url = urllib.parse.urlunsplit((
         parts.scheme, parts.netloc, parts.path.rstrip("/") + f"/messages/{message_id}",
         urllib.parse.urlencode(query), "",
@@ -330,24 +374,62 @@ def edit_discord_message(
     headers = {"Content-Type": "application/json", "User-Agent": "justrust-release-bot/1.0"}
     with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as response:
         existing = json.load(response)
-    previous = existing.get("content") or ""
-    title = previous.splitlines()[0] if previous else ""
+    if not isinstance(existing, dict) or not isinstance(existing.get("content"), str):
+        raise RuntimeError("Missing Discord message content")
+    previous = existing["content"]
+    title = previous.partition("\n")[0]
     expected = f"## justrust {tag}"
     if (
-        str(existing.get("id")) != message_id
+        existing.get("id") != message_id
         or not (title == expected or title.startswith(expected + " | "))
-        or release_url not in re.findall(r"https?://[^\s<>\)]+", previous)
+        or not previous.endswith((f"\n<{release_url}>", f"\n… (full notes: <{release_url}>)"))
     ):
         raise RuntimeError("Refusing to edit a Discord message belonging to another release")
+    payload: dict[str, Any] = {"allowed_mentions": {"parse": []}}
+    if embeds is not None:
+        if existing.get("webhook_id") != webhook_id or (query and existing.get("channel_id") != query[0][1]):
+            raise RuntimeError("Refusing to edit a different webhook or thread")
+        merged = merged_gallery(existing.get("embeds"), embeds)
+        if merged is None:
+            return None
+        # Omit content, attachments and flags. A gallery refresh only owns embeds.
+        payload["embeds"] = merged
+    else:
+        payload["content"] = content
     request = urllib.request.Request(
         url, method="PATCH", headers=headers,
-        data=json.dumps({"content": content, "allowed_mentions": {"parse": []}}).encode("utf-8"),
+        data=json.dumps(payload).encode("utf-8"),
     )
     with urllib.request.urlopen(request, timeout=30) as response:
         result = json.load(response)
-    if str(result.get("id")) != message_id:
+    if not isinstance(result, dict) or result.get("id") != message_id:
         raise RuntimeError("Discord did not confirm the requested message edit")
+    if embeds is not None and (
+        result.get("webhook_id") != webhook_id or result.get("channel_id") != existing.get("channel_id")
+        or result.get("content") != previous or merged_gallery(result.get("embeds"), embeds) is not None
+    ):
+        raise RuntimeError("Discord did not confirm the gallery update")
     return result
+
+
+def refresh_gallery(*, repository: str, tag: str, token: str, webhook_url: str) -> bool:
+    """One previously delivered public client release. Never POST or write to GitHub."""
+    if repository != SOURCE_REPOSITORY or not STABLE_TAG.fullmatch(tag):
+        raise RuntimeError("Expected the canonical repository and a stable client tag")
+    release = fetch_release(repository=repository, tag=tag, token=token)
+    if not is_stable_client(repository, tag, release):
+        raise RuntimeError("Not the requested public stable client release")
+    body = release.get("body") or ""
+    receipt = re.search(rf"^<!-- {MESSAGE_MARKER_PREFIX}:{re.escape(tag)}:({SNOWFLAKE}) -->\r?$", body, re.M)
+    if (not receipt or announcement_marker(tag) not in body.splitlines()
+            or body.count(f"<!-- {MARKER_PREFIX}:") != 1 or body.count(f"<!-- {MESSAGE_MARKER_PREFIX}:") != 1):
+        raise RuntimeError("Expected exactly one announcement and matching Discord message receipt")
+    embeds = release_embeds(repository, tag, release)
+    if not embeds:
+        return False
+    return edit_discord_message(
+        webhook_url=webhook_url, message_id=receipt[1], tag=tag, release_url=release["html_url"], embeds=embeds,
+    ) is not None
 
 
 def mark_release_announced(
@@ -356,6 +438,9 @@ def mark_release_announced(
 ) -> None:
     body = release.get("body") or ""
     marker = announcement_marker(tag)
+    if message_id and not re.fullmatch(r"[0-9]{1,22}", message_id):
+        # Still deduplicate the public post, but never insert arbitrary response text.
+        message_id = None
     message_marker = f"<!-- {MESSAGE_MARKER_PREFIX}:{tag}:{message_id} -->" if message_id else ""
     if marker in body and (not message_marker or message_marker in body):
         return
@@ -378,8 +463,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tag", default=os.environ.get("GITHUB_REF_NAME"))
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY"))
     parser.add_argument("--edit-message-id", default=os.environ.get("DISCORD_RELEASE_MESSAGE_ID"))
-    parser.add_argument("--preview", action="store_true", help="Print the announcement without posting or marking it")
-    return parser.parse_args()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--preview", action="store_true", help="Print the announcement without posting or marking it")
+    mode.add_argument("--refresh-gallery", action="store_true", help="Refresh only reviewed cards on the recorded message")
+    args = parser.parse_args()
+    if args.refresh_gallery and args.edit_message_id:
+        parser.error("--refresh-gallery cannot use an explicit message ID")
+    return args
 
 
 def required(value: str | None, description: str) -> str:
@@ -403,7 +493,7 @@ def announce_release(
     content = release_message(repository=repository, tag=tag, release=release, token=token)
     editing = bool(message_id)
     if message_id:
-        message = edit_discord_message(
+        edit_discord_message(
             webhook_url=webhook_url, message_id=message_id, content=content,
             tag=tag, release_url=release["html_url"],
         )
@@ -411,13 +501,15 @@ def announce_release(
         message = post_to_discord(
             webhook_url=webhook_url, content=content, embeds=release_embeds(repository, tag, release),
         )
-    message_id = str(message["id"])
+        message_id = str(message["id"])
     print(f"{'Updated' if editing else 'Posted'} {tag} on Discord as message {message_id}")
 
     # Re-fetch immediately before patching so an edit made while the Discord
     # request was in flight is not overwritten with the initially fetched body.
     try:
         latest_release = fetch_release(repository=repository, tag=tag, token=token)
+        if latest_release.get("id") != release.get("id"):
+            raise RuntimeError("Release changed during announcement")
         mark_release_announced(
             repository=repository, release=latest_release, tag=tag, token=token, message_id=message_id
         )
@@ -448,6 +540,15 @@ def main() -> int:
                 print(json.dumps({"embeds": embeds}, ensure_ascii=False, indent=2))
             return 0
         webhook_url = required(os.environ.get("DISCORD_RELEASE_WEBHOOK"), "DISCORD_RELEASE_WEBHOOK")
+        if args.refresh_gallery:
+            try:
+                changed = refresh_gallery(repository=repository, tag=tag, token=token, webhook_url=webhook_url)
+            except (OSError, http.client.HTTPException, ValueError) as error:
+                # A transport failure may include the webhook secret in its URL.
+                print(f"Gallery refresh failed ({type(error).__name__}).", file=sys.stderr)
+                return 1
+            print(f"Discord gallery for {tag}: {'updated' if changed else 'unchanged'}")
+            return 0
         announce_release(
             repository=repository,
             tag=tag,
