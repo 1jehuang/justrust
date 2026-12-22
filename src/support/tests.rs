@@ -172,18 +172,21 @@ fn unsupported_requests_never_turn_into_replays() {
 }
 
 #[test]
-fn apple_linker_notes_and_header_diagnostics_are_bounded() {
+fn apple_linker_notes_and_header_diagnostics_are_target_specific() {
     let note = "error: linking with rust-lld failed\n = note: rust-lld: error: framework not found for -framework CoreFoundation";
-    let cursor = std::io::Cursor::new(note);
-    assert!(build::sdk_note(cursor).unwrap());
+    assert_eq!(build::classify(note, Target::Apple), "sdk");
+    assert_eq!(build::classify(note, Target::Linux), "link");
     assert_eq!(
-        build::classify("'CoreFoundation/CoreFoundation.h' file not found"),
+        build::classify(
+            "'CoreFoundation/CoreFoundation.h' file not found",
+            Target::Intel
+        ),
         "sdk"
     );
-    assert_eq!(build::classify("error[E0425] src/my_framework.rs"), "rust");
-    let mut large = note.as_bytes().to_vec();
-    large.extend(vec![b' '; 256 * 1024]);
-    assert!(!build::sdk_note(std::io::Cursor::new(large)).unwrap());
+    assert_eq!(
+        build::classify("error[E0425] src/my_framework.rs", Target::Apple),
+        "rust"
+    );
 }
 
 #[test]
@@ -198,6 +201,6 @@ fn report_categories_do_not_include_diagnostic_content() {
         ),
         ("other customer message", "build"),
     ] {
-        assert_eq!(build::classify(text), category);
+        assert_eq!(build::classify(text, Target::Apple), category);
     }
 }

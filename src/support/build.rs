@@ -2,7 +2,6 @@ use super::Target;
 use crate::remote_artifacts::{build_target, test_no_run};
 use crate::remote_build;
 use anyhow::{Result, ensure};
-use std::io::{Read, Seek, SeekFrom};
 
 // Nothing here accepts a command or a path from the service. A watch holds
 // this exact invocation for its lifetime, including the customer's options.
@@ -163,42 +162,21 @@ fn reason(run: &str, target: Target) -> &'static str {
     // rustc's first line is often just 'linking ... failed'. The missing
     // framework or SDK header is identified in a later build-script note.
     if matches!(target, Target::Apple | Target::Intel)
-        && let Ok(file) = std::fs::File::open(dir.join("output.jsonl"))
-        && sdk_note(file).unwrap_or(false)
+        && (failure.is_some_and(|f| f.macos_sdk().is_some())
+            || crate::failure::macos::saved(&summary, &dir).is_some())
     {
         return "sdk";
     }
-    classify(&error)
+    classify(&error, target)
 }
 
-pub(super) fn sdk_note(mut file: impl Read + Seek) -> std::io::Result<bool> {
-    const LIMIT: u64 = 256 * 1024;
-    let size = file.seek(SeekFrom::End(0))?;
-    file.seek(SeekFrom::Start(size.saturating_sub(LIMIT)))?;
-    let mut data = Vec::new();
-    file.take(LIMIT).read_to_end(&mut data)?;
-    Ok(classify(&String::from_utf8_lossy(&data)) == "sdk")
-}
-
-pub(super) fn classify(text: &str) -> &'static str {
+pub(super) fn classify(text: &str, target: Target) -> &'static str {
     let text = text.to_ascii_lowercase();
     let any = |terms: &[&str]| terms.iter().any(|s| text.contains(s));
-    if any(&[
-        "framework not found",
-        "could not find framework",
-        "apple sdk",
-        "macosx.sdk",
-        "xcrun:",
-        "xcode-select:",
-        "requires xcode",
-    ]) || (text.contains("file not found")
-        && any(&[
-            "corefoundation/",
-            "foundation/",
-            "appkit/",
-            "security/security.h",
-            "objc/objc.h",
-        ]))
+    if matches!(target, Target::Apple | Target::Intel)
+        && text
+            .lines()
+            .any(|line| crate::failure::macos::line_issue(line).is_some())
     {
         "sdk"
     } else if any(&["linking with", "linker", "undefined symbol", "ld64"]) {

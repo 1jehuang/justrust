@@ -1601,17 +1601,20 @@ pub fn build(
             .map(|l| l.l.as_str())
             .collect();
         let unit_exits: Vec<i32> = units.iter().map(|u| u.exit).filter(|&c| c != 0).collect();
-        diagnostics.failure = crate::failure::classify(&crate::failure::Input {
-            exit,
-            subcommand: &meta.subcommand,
-            lines: &stderr,
-            compile_failed: diagnostics.compile_failed,
-            compile_errors: diagnostics.compile_errors,
-            environment_fault: diagnostics.environment_fault.as_deref(),
-            tests_failed: tests.failed,
-            unit_exits: &unit_exits,
-            units_ran: units.len(),
-        });
+        diagnostics.failure = crate::failure::classify_command(
+            &meta.args,
+            &crate::failure::Input {
+                exit,
+                subcommand: &meta.subcommand,
+                lines: &stderr,
+                compile_failed: diagnostics.compile_failed,
+                compile_errors: diagnostics.compile_errors,
+                environment_fault: diagnostics.environment_fault.as_deref(),
+                tests_failed: tests.failed,
+                unit_exits: &unit_exits,
+                units_ran: units.len(),
+            },
+        );
     }
 
     let rebuild_reasons = lines

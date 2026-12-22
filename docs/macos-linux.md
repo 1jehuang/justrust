@@ -52,6 +52,29 @@ To get help reproducing a failed cross-build, see [time-limited hosted
 testing](hosted-support.md). You can authorize retries of one frozen build
 without giving the maintainer your repository or credentials.
 
+## Diagnose an SDK failure without rerunning the build
+
+On the machine that launched the build, run `justrust show RUN_ID`. Starting
+in v0.1.131, the text view also checks the last 256 KiB of a retained log for
+older, generically classified failures with an explicit macOS target. It reads
+stderr records locally. It does not change the original result, upload the
+log, charge for a build or rerun build scripts. Share only the short SDK cause
+if you need help, not the full report or paths.
+
+- **Xcode tool or SDK not found:** on your Mac, check
+  `xcrun --sdk macosx --show-sdk-path`. A build script that calls Xcode tools
+  needs a native build on a Mac with those tools installed.
+- **SDK header not found:** if a dependency needs headers outside the hosted
+  subset, compile on a Mac with the required SDK. A link-only handoff is too late.
+- **Framework not found at link time:** check the framework name and search
+  paths. If only the final link needs the SDK, see
+  [finish on a trusted Mac](#compile-once-finish-only-what-needs-a-mac).
+
+A generic panic or exit 101 does not identify an SDK failure. A successful
+build without `--target` is not a retest of the Apple Silicon build. Optional
+usage reporting adds coarse target and failure labels, never SDK paths, raw
+compiler output or argument values. `justrust telemetry status` shows the setting.
+
 ## Set up hosted Linux
 
 `--remote` uses your configured backend. If you previously selected SSH or

@@ -10,6 +10,7 @@
 //! printed ordinary errors is still our bug, and a test run killed by the
 //! OOM killer is not a test failure.
 
+pub(crate) mod macos;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +206,9 @@ fn error_code(line: &str) -> Option<&str> {
 
 /// The bracketed attribution appended to the agent verdict.
 pub fn verdict_tag(f: &Failure) -> String {
+    if let Some(issue) = f.macos_sdk() {
+        return format!("{}. {}", issue.reason, issue.help);
+    }
     match f.class {
         Class::UserCode => format!("your code: {}", f.reason),
         Class::Toolchain if f.reason == RESIDENT_FAILURE => format!(
@@ -226,8 +230,14 @@ pub fn verdict_tag(f: &Failure) -> String {
     }
 }
 
-/// Classify a run. `None` when it succeeded.
-pub fn classify(i: &Input) -> Option<Failure> {
+/// Preserve the original failure priorities. Only refine generic failures for
+/// a known target, after ruling out signals, ICEs, test results and outages.
+pub fn classify_command(args: &[String], i: &Input) -> Option<Failure> {
+    let f = classify(i)?;
+    Some(macos::refine(args, i, &f).unwrap_or(f))
+}
+
+fn classify(i: &Input) -> Option<Failure> {
     if i.exit == 0 {
         return None;
     }
@@ -350,7 +360,19 @@ pub fn classify(i: &Input) -> Option<Failure> {
             Some(l.trim().to_owned()),
         );
     }
-    if let Some(l) = i.lines.iter().find(|l| l.contains("panicked at")) {
+    let panic = i.lines.iter().find(|l| l.contains("panicked at"));
+    if let Some(l) = i.lines.iter().find(|l| {
+        l.trim_start()
+            .starts_with("error: failed to run custom build command")
+    }) {
+        let why = if panic.is_some() {
+            "build script panicked"
+        } else {
+            "build script failed"
+        };
+        return mk(Class::UserCode, why, Some(l.trim().to_owned()));
+    }
+    if let Some(l) = panic {
         let why = match i.subcommand {
             "run" | "r" => "the program panicked",
             _ => "a test or build script panicked",
@@ -363,17 +385,6 @@ pub fn classify(i: &Input) -> Option<Failure> {
             .any(|l| l.contains("process didn't exit successfully"))
     {
         return mk(Class::UserCode, "the program exited non-zero", None);
-    }
-    if let Some(l) = i
-        .lines
-        .iter()
-        .find(|l| l.contains("failed to run custom build command"))
-    {
-        return mk(
-            Class::UserCode,
-            "build script failed",
-            Some(l.trim().to_owned()),
-        );
     }
     if i.lines.iter().any(|l| l.contains("error: test failed")) {
         return mk(

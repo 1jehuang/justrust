@@ -1359,7 +1359,7 @@ fn finish(
     if s.diagnostics
         .failure
         .as_ref()
-        .is_some_and(|f| f.class == crate::failure::Class::Toolchain)
+        .is_some_and(crate::failure::Failure::needs_stock_verification)
     {
         crate::stock_verify::maybe_spawn(&s.id);
     }
