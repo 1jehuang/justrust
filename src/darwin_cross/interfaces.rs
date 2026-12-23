@@ -14,6 +14,8 @@ const FRAMEWORKS: &str = "System/Library/Frameworks";
 // Each listed header is either the declared umbrella or a forwarding include
 // for a public subset. Don't let __has_include report an unrelated SDK header.
 const HEADERS: &[(&str, &str, &str)] = &[
+    ("AudioUnit", include_str!("include/AudioUnit.h"), ""),
+    ("CoreAudio", include_str!("include/CoreAudio.h"), ""),
     (
         "CoreFoundation",
         include_str!("include/CoreFoundation.h"),

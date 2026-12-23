@@ -11,6 +11,23 @@ This builds on Linux and returns native arm64 Mach-O binaries to
 `target/aarch64-apple-darwin/release/`. Use `x86_64-apple-darwin` for Intel.
 The output runs on a compatible Mac without Linux or emulation.
 
+### Rebuild a project that uses Core Audio
+
+Update to **v0.1.132 or newer** if `coreaudio-sys` could not find
+`AudioUnit/AudioUnit.h` or `aws-lc-sys` rejected the generic Arm CPU. From
+the [Jcode](https://github.com/1jehuang/jcode) workspace, for example:
+
+```sh
+justrust update
+justrust build --remote --locked --bin jcode --target aarch64-apple-darwin
+```
+
+On success, `target/aarch64-apple-darwin/debug/jcode` is the Apple Silicon
+executable. Keep the explicit target. Dropping it can produce a Linux build
+instead. No need to disable voice capture, remove the lockfile, install an
+SDK on Linux or request a hosted Mac. This builds the binary, not an app
+bundle or a notarized distribution.
+
 ## Hosted Mac access denied
 
 `403 macos_not_enabled` means your account cannot use the native Mac worker.
@@ -103,10 +120,13 @@ justrust test --remote --target "$target" --no-run
 ```
 
 The worker uses Rust's Mach-O linker, Zig's `libSystem` stub and a
-[list of supported imports](../src/darwin_cross/imports.txt) for 20 frameworks,
+[list of supported imports](../src/darwin_cross/imports.txt) for 26 frameworks,
 the Objective-C runtime and `libiconv`. Target C and Objective-C code built
 with `cc` can use [partial headers](../src/darwin_cross/include) for
-CoreFoundation, CoreGraphics, Foundation, IOKit, Security and SystemConfiguration.
+AudioUnit, CoreAudio, CoreFoundation, CoreGraphics, Foundation, IOKit, Security
+and SystemConfiguration. The `coreaudio-sys` build script can use the audio
+headers through `COREAUDIO_SDK_PATH`. This covers the `audio_unit` and
+`core_audio` features used by `cpal` 0.15.3, not every Core Audio API.
 No Apple SDK is bundled. Not every API in those frameworks is available and a
 successful link does not guarantee support on an older deployment OS.
 
