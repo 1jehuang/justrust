@@ -16,7 +16,7 @@
 //! ```
 //!
 //! `<base>` is `JUSTRUST_PREBUILT` (`https://...`, `http://...`, `file:///dir`
-//! or an absolute path), or `default`/unset for justrust's public store
+//! or an absolute path), or `default` for justrust's public store
 //! ([`DEFAULT_STORE`], CloudFront + S3). `0`/`off` means off. Lookups happen after a
 //! local miss and before the account cache. The index, when the store has
 //! one, is fetched once per 10 minutes and answers most misses without a
@@ -75,7 +75,7 @@ pub(crate) fn note_success(root: &Path) {
 
 /// justrust's public prebuilt store: CloudFront in front of the S3 bucket
 /// (justrust-cloud `infra/prebuilt-store.yaml`, filled daily by the prebuild
-/// fleet). Used when `JUSTRUST_PREBUILT` is unset; `off` disables it.
+/// fleet). Used by default except on Mac hosts; `off` disables it.
 /// Only units whose download beats compiling them here are fetched
 /// (`worth_fetching`): fetching everything was 2-3x slower than compiling
 /// on a quiet laptop, fetching selectively 19-26 s vs 34-35 s (FINDINGS 43).
@@ -170,13 +170,26 @@ pub fn base() -> Option<String> {
     if !depcache::enabled() {
         return None;
     }
-    let Ok(v) = std::env::var("JUSTRUST_PREBUILT") else {
-        return Some(DEFAULT_STORE.to_owned());
+    select_base(
+        std::env::var("JUSTRUST_PREBUILT").ok().as_deref(),
+        cfg!(target_os = "macos"),
+    )
+}
+
+fn select_base(configured: Option<&str>, mac_host: bool) -> Option<String> {
+    let Some(v) = configured else {
+        // The public fleet uses Linux compilers. rustc -vV, including the
+        // host triple, is keyed even when the output target is Darwin. A
+        // Mac compiler cannot hit, but a cold index/costs refresh held up
+        // the first wave of rustc jobs for 38 s on Apple Silicon. Choose
+        // here, before starting a proxy or probing the network. Explicit
+        // stores, including a private Mac producer, still work everywhere.
+        return (!mac_host).then(|| DEFAULT_STORE.to_owned());
     };
     if matches!(v.trim(), "default" | "1" | "on" | "public") {
         return Some(DEFAULT_STORE.to_owned());
     }
-    parse_base(&v)
+    parse_base(v)
 }
 
 fn parse_base(v: &str) -> Option<String> {
@@ -971,6 +984,12 @@ fn write_index(v1: &Path) -> anyhow::Result<()> {
 /// One status line for `justrust cache`.
 pub fn status_line(root: &Path) -> String {
     match base() {
+        None if cfg!(target_os = "macos")
+            && depcache::enabled()
+            && std::env::var_os("JUSTRUST_PREBUILT").is_none() =>
+        {
+            "prebuilt  no public store for Mac compilers (local cache unchanged)".into()
+        }
         None => "prebuilt  off (JUSTRUST_PREBUILT=off or the depcache is off)".into(),
         Some(b) if fresh_file(&breaker(root), BREAKER_SECS) => format!(
             "prebuilt  {b}: paused after an error ({}), retrying within 10 min",
@@ -985,6 +1004,30 @@ pub fn status_line(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_mac_skips_only_the_implicit_linux_store() {
+        assert_eq!(select_base(None, true), None);
+        // A Linux compiler targeting Darwin is still a Linux host.
+        assert_eq!(select_base(None, false).as_deref(), Some(DEFAULT_STORE));
+        for mac in [true, false] {
+            for setting in ["public", "1", "default", "on", DEFAULT_STORE] {
+                assert_eq!(
+                    select_base(Some(setting), mac).as_deref(),
+                    Some(DEFAULT_STORE)
+                );
+            }
+            for setting in ["off", "0", "false", "", "unrecognized"] {
+                assert_eq!(select_base(Some(setting), mac), None);
+            }
+            assert_eq!(
+                select_base(Some("/private/published"), mac).as_deref(),
+                Some("file:///private/published")
+            );
+            let proxy = "http://127.0.0.1:18080";
+            assert_eq!(select_base(Some(proxy), mac).as_deref(), Some(proxy));
+        }
+    }
 
     #[test]
     fn proxy_reads_the_public_store_from_its_bucket_and_replicas() {
