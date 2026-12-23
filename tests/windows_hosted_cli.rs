@@ -120,6 +120,30 @@ fn removed_flags_fail_before_backend_changes_or_a_build() {
     assert!(!f.0.path().join("state/platform/config.json").exists());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_prebuild_checks_worker_options_but_not_test_arguments() {
+    let f = Fixture::hosted();
+    f.rejected(
+        &["daemon", "prebuild", "--", "test", "--platform", "windows"],
+        "--target x86_64-pc-windows-msvc",
+    );
+    f.rejected(
+        &[
+            "daemon",
+            "prebuild",
+            "--",
+            "test",
+            "--",
+            "--host-platform=macos",
+        ],
+        "Linux-only",
+    );
+    f.rejected(&["daemon", "start"], "Linux-only");
+    assert!(!f.0.path().join("state/buildd").exists());
+    assert!(!f.0.path().join("state/mac-warm/permit").exists());
+}
+
 #[test]
 fn old_preferences_cannot_override_the_target_or_block_setup() {
     let f = Fixture::new();
