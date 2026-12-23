@@ -71,6 +71,10 @@ opt-level = 3
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# A recursive FSEvents stream for in-place edits, not a descriptor per file.
+notify = { version = "9.0.1", default-features = false, features = ["macos_fsevent"] }
+
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1.2.1"
 windows-sys = { version = "0.61", features = [

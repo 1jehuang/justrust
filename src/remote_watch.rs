@@ -1,6 +1,6 @@
-//! Minimal directory watcher (libc only, no extra dependency): inotify on
-//! Linux, kqueue on macOS. Sends the directory of every changed file to a
-//! channel. Overflow sends every watched directory so a full rescan
+//! Directory watcher: inotify on Linux, kqueue plus FSEvents on macOS.
+//! Sends the directory of every changed file to a channel. Overflow
+//! sends every watched directory so a full rescan
 //! follows: the scan, not these events, decides what is pushed.
 //!
 //! A directory created (or moved in) under a watched one is watched at once,
@@ -8,9 +8,9 @@
 //! brand-new module directory are pushed without waiting for a build. The
 //! daemon also refreshes the watch set from the manifest after every push.
 //!
-//! kqueue watches a directory's entries, not its files' contents: a file
-//! rewritten in place (no rename) is pushed by the run's rescan instead of
-//! early. Editors that save atomically (write and rename) are seen at once.
+//! kqueue watches a directory's entries, not its files' contents. FSEvents
+//! also wakes the mirror for in-place rewrites. Neither is an authority for
+//! skipping a foreground rescan on macOS.
 //!
 //! Windows has no backend yet: nothing is watched, and every change is
 //! pushed by the run's rescan.
@@ -138,6 +138,8 @@ pub struct Watcher {
     events: Arc<AtomicU64>,
     dirty: Arc<Mutex<DirtyLog>>,
     watch_failed: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    writes: Option<Mutex<kqueue::Writes>>,
 }
 
 /// Directories never worth watching: build output and VCS internals churn
@@ -265,6 +267,8 @@ impl Watcher {
         let dirty2 = dirty.clone();
         let watch_failed = Arc::new(AtomicBool::new(false));
         let watch_failed2 = watch_failed.clone();
+        #[cfg(target_os = "macos")]
+        let writes = kqueue::Writes::new(tx.clone()).ok().map(Mutex::new);
         std::thread::spawn(move || sys::read_loop(fd, w2, tx, events2, dirty2, watch_failed2));
         Ok(Watcher {
             fd,
@@ -272,6 +276,8 @@ impl Watcher {
             events,
             dirty,
             watch_failed,
+            #[cfg(target_os = "macos")]
+            writes,
         })
     }
 
@@ -405,6 +411,14 @@ impl Watcher {
         // Build each chunk outside the lock: the caller's iterator can do
         // arbitrary work. Only bounded map lookups run under the reader's lock.
         const BATCH: usize = 16;
+        #[cfg(target_os = "macos")]
+        let dirs = {
+            let mut dirs: Vec<_> = dirs.into_iter().collect();
+            if let Some(writes) = &self.writes {
+                writes.lock().unwrap().watch_all(&mut dirs);
+            }
+            dirs
+        };
         let mut dirs = dirs.into_iter();
         // A new watcher (and the Windows fallback) has nothing to skip.
         if self.w.lock().unwrap().by_path.is_empty() {
@@ -753,6 +767,93 @@ mod inotify {
 #[cfg(target_os = "macos")]
 mod kqueue {
     use super::*;
+    use notify::{Config, EventKindMask, FsEventWatcher, RecursiveMode, Watcher as _};
+
+    /// FSEvents covers a whole tree without opening each source file. The
+    /// daemon still decides which directories to mirror. In particular, a
+    /// write below target/ must not trigger a scan of the whole checkout.
+    struct WritePaths {
+        real: PathBuf,
+        dirs: HashSet<PathBuf>,
+    }
+
+    pub(super) struct Writes {
+        stream: FsEventWatcher,
+        // FSEvents reports physical paths. Keep all the mirror spellings,
+        // including symlinked roots and macOS's /tmp -> /private/tmp.
+        roots: Arc<Mutex<HashMap<PathBuf, WritePaths>>>,
+    }
+
+    impl Writes {
+        pub(super) fn new(tx: Sender<PathBuf>) -> notify::Result<Self> {
+            let roots = Arc::new(Mutex::new(HashMap::<PathBuf, WritePaths>::new()));
+            let watched = roots.clone();
+            let stream = FsEventWatcher::new(
+                move |event: notify::Result<notify::Event>| {
+                    let Ok(event) = event else { return };
+                    let roots = watched.lock().unwrap();
+                    if event.need_rescan() {
+                        for root in roots.keys() {
+                            let _ = tx.send(root.clone());
+                        }
+                        return;
+                    }
+                    for file in event.paths {
+                        let Some(dir) = file.parent() else { continue };
+                        for (alias, paths) in roots.iter() {
+                            if let Ok(rel) = dir.strip_prefix(&paths.real)
+                                && paths.dirs.contains(rel)
+                            {
+                                let _ = tx.send(alias.join(rel));
+                            }
+                        }
+                    }
+                },
+                Config::default().with_event_kinds(EventKindMask::MODIFY_DATA),
+            )?;
+            Ok(Self { stream, roots })
+        }
+
+        pub(super) fn watch_all(&mut self, dirs: &mut [&PathBuf]) {
+            // A mirror supplies the root and every directory holding a file.
+            // Register only the top-level paths, but refresh the exact set of
+            // allowed parents each time. No file watches or polling.
+            dirs.sort_unstable();
+            let mut pending = &*dirs;
+            while let Some(&root) = pending.first() {
+                let (tree, rest) =
+                    pending.split_at(pending.partition_point(|p| p.starts_with(root)));
+                pending = rest;
+                // Rewatching checks the inode, including after replacement.
+                // watch/unwatch can drain callbacks. Never hold their lock.
+                let next = root
+                    .canonicalize()
+                    .ok()
+                    .filter(|p| p.is_dir())
+                    .and_then(|real| {
+                        self.stream.watch(&real, RecursiveMode::Recursive).ok()?;
+                        let dirs = tree
+                            .iter()
+                            .map(|p| p.strip_prefix(root).unwrap().to_owned())
+                            .collect();
+                        Some(WritePaths { real, dirs })
+                    });
+                let mut roots = self.roots.lock().unwrap();
+                let old = match next {
+                    Some(paths) => roots.insert(root.clone(), paths),
+                    // Retire the stale mapping. Keep kqueue and the full
+                    // foreground scan and retry on the next refresh.
+                    None => roots.remove(root),
+                };
+                if let Some(old) = old
+                    && !roots.values().any(|p| p.real == old.real)
+                {
+                    drop(roots);
+                    let _ = self.stream.unwatch(&old.real);
+                }
+            }
+        }
+    }
 
     const FFLAGS: u32 = libc::NOTE_WRITE
         | libc::NOTE_EXTEND
@@ -906,6 +1007,65 @@ mod kqueue {
             }
         }
     }
+
+    #[test]
+    fn writes_follow_mirror_aliases_but_only_in_registered_directories() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::time::{Duration, Instant};
+
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("real");
+        let src = root.join("src");
+        let alias = d.path().join("alias");
+        let alias_src = alias.join("src");
+        fs::create_dir_all(src.join("unlisted")).unwrap();
+        fs::write(src.join("unlisted/file"), "before").unwrap();
+        fs::write(src.join("lib.rs"), "before").unwrap();
+        symlink(&root, &alias).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut writes = Writes::new(tx).unwrap();
+        writes.watch_all(&mut [&src, &alias, &alias_src, &root]);
+
+        // A recursive kernel subscription does not make the mirror recursive.
+        // Coalescing a rapid series of writes must still wake both spellings.
+        fs::write(src.join("unlisted/file"), "ignored").unwrap();
+        for n in 0..16 {
+            fs::write(alias_src.join("lib.rs"), n.to_string()).unwrap();
+        }
+        let mut want = HashSet::from([src.clone(), alias_src.clone()]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !want.is_empty() {
+            let path = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            assert!(
+                path == src || path == alias_src,
+                "unexpected wake: {path:?}"
+            );
+            want.remove(&path);
+        }
+
+        // Failure to refresh one alias must not unregister its live sibling.
+        fs::remove_file(&alias).unwrap();
+        writes.watch_all(&mut [&alias, &alias_src]);
+        assert!(!writes.roots.lock().unwrap().contains_key(&alias));
+        assert!(writes.roots.lock().unwrap().contains_key(&root));
+        let second = d.path().join("second");
+        fs::create_dir_all(second.join("src")).unwrap();
+        symlink(&second, &alias).unwrap();
+        writes.watch_all(&mut [&alias, &alias_src]);
+        assert_eq!(
+            writes.roots.lock().unwrap()[&alias].real,
+            second.canonicalize().unwrap()
+        );
+        writes.watch_all(&mut [&root]);
+        assert!(
+            !writes.roots.lock().unwrap()[&root]
+                .dirs
+                .contains(Path::new("src"))
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -975,6 +1135,26 @@ mod tests {
         assert_eq!(w.watch_all(&dirs), 5);
         assert_eq!(w.watch_all(&dirs), 0);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn existing_file_rewrite_notifies_the_directory() {
+        let project = tempfile::tempdir().unwrap();
+        let src = project.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let file = src.join("main.rs");
+        std::fs::write(&file, "fn v0() {}").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watcher = Watcher::new(tx).unwrap();
+        assert_eq!(watcher.watch_all([&project.path().to_path_buf(), &src]), 2);
+
+        // Jcode's edit and patch tools overwrite existing files without
+        // replacing a directory entry. A foreground build must not be needed
+        // to discover these saves, even if the file size stays the same.
+        for contents in ["fn v1() {}", "fn v2() {}"] {
+            std::fs::write(&file, contents).unwrap();
+            recv_until(&rx, &src);
+        }
     }
 
     #[test]
