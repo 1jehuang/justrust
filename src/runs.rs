@@ -187,17 +187,20 @@ pub fn classify_saved(id: &str) -> Option<crate::failure::Failure> {
         .collect();
     let units = crate::summary::load_units(&dir);
     let unit_exits: Vec<i32> = units.iter().map(|u| u.exit).filter(|&c| c != 0).collect();
-    crate::failure::classify(&crate::failure::Input {
-        exit: s.exit,
-        subcommand: &s.subcommand,
-        lines: &stderr,
-        compile_failed: s.diagnostics.compile_failed,
-        compile_errors: s.diagnostics.compile_errors,
-        environment_fault: s.diagnostics.environment_fault.as_deref(),
-        tests_failed: s.tests.failed,
-        unit_exits: &unit_exits,
-        units_ran: units.len(),
-    })
+    crate::failure::classify_command(
+        &s.args,
+        &crate::failure::Input {
+            exit: s.exit,
+            subcommand: &s.subcommand,
+            lines: &stderr,
+            compile_failed: s.diagnostics.compile_failed,
+            compile_errors: s.diagnostics.compile_errors,
+            environment_fault: s.diagnostics.environment_fault.as_deref(),
+            tests_failed: s.tests.failed,
+            unit_exits: &unit_exits,
+            units_ran: units.len(),
+        },
+    )
 }
 
 pub fn list(limit: usize, here: bool, json: bool, filter: FailFilter) -> Result<()> {
@@ -432,6 +435,8 @@ pub fn show(id: Option<&str>, json: bool) -> Result<()> {
     // large logs and unit ledgers, neither of which changes this verdict.
     if s.exit != 0 && s.diagnostics.failure.is_none() {
         s.diagnostics.failure = classify_saved(&id);
+    } else if let Some(failure) = crate::failure::macos::saved(&s, &dir) {
+        s.diagnostics.failure = Some(failure);
     }
     print!("{}", render(&s, &dir));
     Ok(())
@@ -545,7 +550,9 @@ pub fn render(s: &Summary, dir: &std::path::Path) -> String {
         if let Some(e) = &f.evidence {
             let _ = writeln!(o, "         {e}");
         }
-        if let Some(v) = crate::stock_verify::load(dir) {
+        if let Some(issue) = f.macos_sdk() {
+            let _ = writeln!(o, "help     {}", issue.help);
+        } else if let Some(v) = crate::stock_verify::load(dir) {
             let _ = writeln!(o, "stock    {}", v.line());
         } else if f.class == crate::failure::Class::Toolchain {
             let _ = writeln!(o, "stock    not verified (or still running)");

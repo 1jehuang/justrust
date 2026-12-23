@@ -2,8 +2,9 @@
 //! auto-update (`update.rs`).
 //!
 //! What is sent: one event per recorded build (subcommand, flags without
-//! their values, exit code, timings, unit and cache counts, test counts,
-//! waste kinds, which coding agent ran it), one per other justrust command
+//! their values, coarse target, failure labels, exit code, timings, unit and
+//! cache counts, test counts, waste kinds, which coding agent ran it), one
+//! per other justrust command
 //! (its name, success, time), auto-update outcomes, and panic locations.
 //! Each carries a random install id (`~/.justrust/install_id`), the justrust
 //! version, OS, and CPU architecture. Never paths, crate or package names,
@@ -30,6 +31,9 @@ const FLUSH_BYTES: u64 = 64 * 1024;
 const MAX_QUEUE_BYTES: u64 = 4 * 1024 * 1024;
 /// Events per POST (the server takes at most 200).
 const BATCH: usize = 150;
+// Same hard body limit as justrust-cloud. A full queue of detailed run
+// summaries can exceed it even below the event-count limit.
+const MAX_BODY_BYTES: usize = 256 * 1024;
 pub const BG_ARG: &str = "__bg";
 
 // ------------------------------------------------------------- settings
@@ -242,6 +246,7 @@ fn lifecycle_data(
         | "forced"
         | "recent_remote_failure"
         | "non_linux"
+        | "artifact_target"
         | "not_configured"
         | "no_history"
         | "non_utf8_args"
@@ -602,9 +607,64 @@ fn valid_run_id(id: &str) -> bool {
 
 fn safe_subcommand(sub: &str) -> &str {
     match sub {
-        "check" | "build" | "test" | "clippy" | "run" | "bench" | "doc" | "rustc" => sub,
+        "check" | "build" | "zigbuild" | "test" | "clippy" | "run" | "bench" | "doc" | "rustc" => {
+            sub
+        }
         _ => "other",
     }
+}
+
+// This is command intent, not the effective platform: Cargo configuration may
+// select a target even when --target is absent. Never send custom target paths.
+fn target_kind(args: &[String]) -> &'static str {
+    match crate::remote_artifacts::build_target(args) {
+        None => "implicit",
+        Some(t) if t.is_empty() || t.starts_with('-') => "invalid_or_multiple",
+        Some("aarch64-apple-darwin") => "macos_arm64",
+        Some("x86_64-apple-darwin") => "macos_x86_64",
+        Some("aarch64-apple-ios" | "aarch64-apple-ios-sim" | "x86_64-apple-ios") => "ios",
+        Some(
+            "x86_64-unknown-linux-gnu"
+            | "x86_64-unknown-linux-musl"
+            | "aarch64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-musl",
+        ) => "linux",
+        Some(
+            "x86_64-pc-windows-msvc"
+            | "x86_64-pc-windows-gnu"
+            | "i686-pc-windows-gnu"
+            | "i686-pc-windows-msvc"
+            | "aarch64-pc-windows-msvc",
+        ) => "windows",
+        Some("wasm32-unknown-unknown" | "wasm32-wasip1" | "wasm32-wasip2") => "wasm",
+        Some(_) => "other",
+    }
+}
+
+// The diagnostic evidence and reason in a saved summary are untrusted text.
+// Label only recognized causes, not arbitrary errors or the text of a panic.
+fn failure_detail(f: &crate::failure::Failure) -> Option<&'static str> {
+    if let Some(issue) = f.macos_sdk() {
+        return Some(issue.detail);
+    }
+    Some(match f.reason.as_str() {
+        "build script failed" | "build script panicked" => "build_script",
+        "a test or build script panicked" | "the program panicked" => "panic",
+        "tests failed" | "test binary failed without a test result (crash or abort)" => "test",
+        "linker not runnable" => "link",
+        "cargo rejected the command" | "rustc rejected the build flags" => "cargo_args",
+        "rustc internal compiler error" | "rustc exited 101 (compiler panic)" => "compiler_ice",
+        "registry unreachable" | "download failed" | "dependency fetch failed" => "dependency",
+        "compile error in the code"
+            if f.evidence
+                .as_deref()
+                .is_some_and(|l| l.starts_with("error: linking with ")) =>
+        {
+            "link"
+        }
+        "compile error in the code" => "rust_compile",
+        _ => return None,
+    })
 }
 
 pub(crate) fn local_route_label() -> &'static str {
@@ -621,6 +681,7 @@ fn route_reason_label(reason: Option<&str>, remote: bool) -> &'static str {
         Some("JUSTRUST_REMOTE=force") => "forced",
         Some("remote failed in the last 10 minutes") => "recent_remote_failure",
         Some("remote machines build for Linux, this host is not Linux") => "non_linux",
+        Some("remote artifact return requires a compatible target") => "artifact_target",
         Some("no remote machine configured") => "not_configured",
         Some("no history for this command") => "no_history",
         Some("non-UTF-8 arguments") => "non_utf8_args",
@@ -690,6 +751,7 @@ pub fn run_data(s: &crate::summary::Summary, agent_mode: bool) -> Value {
         put("run_id", json!(s.id));
     }
     put("sub", json!(safe_subcommand(&s.subcommand)));
+    put("target_kind", json!(target_kind(&s.args)));
     put("flags", json!(flag_names(s.args.get(1..).unwrap_or(&[]))));
     put("agent_mode", json!(agent_mode));
     put("agent", json!(agent_name()));
@@ -754,15 +816,14 @@ pub fn run_data(s: &crate::summary::Summary, agent_mode: bool) -> Value {
         }),
     );
     put("startup_s", json!(r2(p.startup)));
-    put(
-        "failure_class",
-        json!(
-            s.diagnostics
-                .failure
-                .as_ref()
-                .map_or("none", |f| f.class.as_str())
-        ),
-    );
+    let failure = s.diagnostics.failure.as_ref().filter(|_| s.exit != 0);
+    let class = failure.map_or(if s.exit == 0 { "none" } else { "unknown" }, |f| {
+        f.class.as_str()
+    });
+    put("failure_class", json!(class));
+    if let Some(detail) = failure.and_then(failure_detail) {
+        put("failure_detail", json!(detail));
+    }
     put("lock_wait_s", json!(r2(p.lock_wait)));
     put("compile_s", json!(r2(p.compile)));
     put("test_run_s", json!(r2(p.test_run)));
@@ -986,6 +1047,35 @@ fn delivery_events(events: &[Value], authenticate: bool) -> Vec<&Value> {
         .collect()
 }
 
+/// Return the consumed *queue* prefix, not the number of wire events. That
+/// distinction matters for lifecycle events filtered after credential changes.
+/// Split before POST so a 413 cannot strand every event behind this batch.
+fn batch_body(id: &str, chunk: &[Value], authenticate: bool) -> (usize, Option<String>) {
+    let mut n = chunk.len();
+    loop {
+        let wire = delivery_events(&chunk[..n], authenticate);
+        if wire.is_empty() {
+            return (n, None);
+        }
+        let body = json!({
+            "install_id": id,
+            "client": concat!("justrust ", env!("CARGO_PKG_VERSION")),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "events": wire,
+        })
+        .to_string();
+        if body.len() <= MAX_BODY_BYTES {
+            return (n, Some(body));
+        }
+        if n == 1 {
+            // A single malformed queue entry cannot form a valid request.
+            return (1, None);
+        }
+        n /= 2;
+    }
+}
+
 struct PostOutcome {
     delivery: Delivery,
     http_status: Option<u16>,
@@ -1195,22 +1285,14 @@ pub(crate) fn flush() {
             discard();
             return;
         }
-        let wire = delivery_events(&chunk, authenticate);
-        if wire.is_empty() {
-            offset += chunk.len();
+        let (consumed, body) = batch_body(&id, &chunk, authenticate);
+        let Some(body) = body else {
+            offset += consumed;
             if checkpoint(&sending, &events[offset..]).is_err() {
                 return;
             }
             continue;
-        }
-        let body = json!({
-            "install_id": id,
-            "client": concat!("justrust ", env!("CARGO_PKG_VERSION")),
-            "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-            "events": wire,
-        })
-        .to_string();
+        };
         let outcome = post(&body, if authenticate { creds.as_ref() } else { None });
         if !enabled() {
             discard();
@@ -1238,7 +1320,7 @@ pub(crate) fn flush() {
         // Persist only the unsent suffix after every acknowledged batch.
         // A crash between the POST acknowledgement and this rename can still
         // duplicate that batch: exact-once requires server idempotency.
-        offset += chunk.len();
+        offset += consumed;
         let remaining = &events[offset..];
         if checkpoint(&sending, remaining).is_err() {
             return;
@@ -1406,7 +1488,7 @@ pub fn command(action: &str) -> anyhow::Result<()> {
             }
             println!("  endpoint: {}", telemetry_url());
             println!(
-                "  sends: per build the subcommand, flag names, exit code, timings, unit/cache/test \
+                "  sends: per build the subcommand, flag names, coarse target, failure labels, exit code, timings, unit/cache/test \
                  counts, waste kinds, agent name; per command its name and time; update outcomes; \
                  panic line numbers. With a random install id, version, OS, CPU arch."
             );
@@ -1628,6 +1710,104 @@ mod tests {
     }
 
     #[test]
+    fn only_known_explicit_targets_contribute_platform_labels() {
+        for (args, expected) in [
+            ("build --target=aarch64-apple-darwin", "macos_arm64"),
+            ("build --target x86_64-apple-darwin", "macos_x86_64"),
+            ("build --target aarch64-apple-ios-sim", "ios"),
+            ("build --target=x86_64-unknown-linux-musl", "linux"),
+            ("build --target=x86_64-pc-windows-msvc", "windows"),
+            ("build --target wasm32-unknown-unknown", "wasm"),
+            ("check --target-dir elsewhere", "implicit"),
+            ("test -- --target=aarch64-apple-darwin", "implicit"),
+            (
+                "build --target aarch64-apple-darwin --target=other",
+                "invalid_or_multiple",
+            ),
+            ("build --target", "invalid_or_multiple"),
+            ("build --target --release", "invalid_or_multiple"),
+            ("build --target=/private/apple-darwin.json", "other"),
+        ] {
+            let args = args
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            assert_eq!(target_kind(&args), expected, "{args:?}");
+        }
+        let route = route_reason_label(
+            Some("remote artifact return requires a compatible target"),
+            false,
+        );
+        assert_eq!(route, "artifact_target");
+        let e = lifecycle_data(
+            "20261116-185118312-1459018",
+            "build",
+            route,
+            "queued",
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(e["route"], route);
+    }
+
+    #[test]
+    fn complete_run_carries_fixed_evidence_within_worker_limits() {
+        let mut s = crate::summary::Summary {
+            id: "20261222-153741792-1234".into(),
+            subcommand: "build".into(),
+            args: vec![
+                "build".into(),
+                "--target=aarch64-apple-darwin".into(),
+                "--features=secret".into(),
+            ],
+            exit: 101,
+            toolchain: Some(format!("jr-{}", "a".repeat(40))),
+            remote: Some(Default::default()),
+            measurement_coverage: Some(Default::default()),
+            ..Default::default()
+        };
+        s.units.opt_level = Some("3".into());
+        s.diagnostics.first_error = Some("error[E0308]: /secret/path".into());
+        s.diagnostics.failure = crate::failure::classify_command(
+            &s.args,
+            &crate::failure::Input {
+                exit: 101,
+                subcommand: "build",
+                lines: &[
+                    "error: failed to run custom build command for secret",
+                    "thread 'main' panicked at build.rs",
+                    "failed to execute xcrun /secret/path",
+                ],
+                compile_failed: false,
+                compile_errors: 0,
+                environment_fault: None,
+                tests_failed: 0,
+                unit_exits: &[],
+                units_ran: 1,
+            },
+        );
+        let d = run_data(&s, true);
+        assert_eq!(d["target_kind"], "macos_arm64");
+        assert_eq!(d["failure_class"], "toolchain");
+        assert_eq!(d["failure_detail"], "macos_sdk_tool");
+        assert_eq!(d["error_code"], "E0308");
+        assert_eq!(d["flags"], json!(["--target", "--features"]));
+        assert!(!d.to_string().contains("secret"));
+        assert!(!d.to_string().contains("aarch64-apple-darwin"));
+        assert_eq!(d.as_object().unwrap().len(), 82);
+        s.exit = 0;
+        let d = run_data(&s, true);
+        assert_eq!(d["failure_class"], "none");
+        assert!(d.get("failure_detail").is_none());
+        s.exit = 101;
+        s.diagnostics.failure = None;
+        let d = run_data(&s, true);
+        assert_eq!(d["failure_class"], "unknown");
+        assert!(d.get("failure_detail").is_none());
+    }
+
+    #[test]
     fn hostile_summary_never_exports_text() {
         let secret = "PRIVATE-secret-path-token";
         let mut s = crate::summary::Summary {
@@ -1642,10 +1822,17 @@ mod tests {
                 "test".into(),
                 format!("--{secret}"),
                 "--features=PRIVATE-secret-path-token".into(),
+                format!("--target=/private/{secret}.json"),
             ],
+            exit: 101,
             ..Default::default()
         };
         s.diagnostics.first_error = Some(secret.into());
+        s.diagnostics.failure = Some(crate::failure::Failure {
+            class: crate::failure::Class::Unknown,
+            reason: secret.into(),
+            evidence: Some(secret.into()),
+        });
         s.units.opt_level = Some(secret.into());
         s.units.depcache_miss_env = vec![secret.into()];
         s.remote = Some(crate::summary::RemoteInfo {
@@ -1657,6 +1844,8 @@ mod tests {
         assert!(d.get("run_id").is_none());
         assert_eq!(d["route"], "other");
         assert_eq!(d["sub"], "other");
+        assert_eq!(d["target_kind"], "other");
+        assert!(d.get("failure_detail").is_none());
         assert_eq!(d["cpu_accounting"], "unknown_lower_bound");
     }
 
@@ -1724,6 +1913,46 @@ mod tests {
             .collect();
         assert_eq!(remaining, events[BATCH..]);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn detailed_batches_fit_the_wire_limit_and_preserve_order_after_scope_change() {
+        let mut events: Vec<_> = (0..BATCH)
+            .map(|n| {
+                json!({
+                    "kind": if n % 5 == 0 { "build_state" } else { "run" },
+                    "_auth_scope":"old", "n":n, "data":"x".repeat(2400),
+                })
+            })
+            .collect();
+        events.insert(
+            0,
+            json!({"_auth_scope":"old", "kind":"run", "data":"x".repeat(MAX_BODY_BYTES)}),
+        );
+        events.push(json!({"_auth_scope":"current", "kind":"build_state", "n":BATCH}));
+        let mut received = Vec::new();
+        let mut offset = 0;
+        while offset < events.len() {
+            let (chunk, auth) = scoped_batch(&events[offset..], Some("current"));
+            let (n, body) = batch_body("install", &chunk, auth);
+            assert!((1..=chunk.len()).contains(&n));
+            offset += n;
+            if let Some(body) = body {
+                assert!(body.len() <= MAX_BODY_BYTES);
+                assert!(!body.contains("_auth_scope"));
+                let batch: Value = serde_json::from_str(&body).unwrap();
+                for row in batch["events"].as_array().unwrap() {
+                    assert_eq!(row["kind"] == "build_state", auth);
+                    received.push(row["n"].as_u64().unwrap() as usize);
+                }
+            }
+        }
+        assert_eq!(
+            received,
+            (0..=BATCH)
+                .filter(|n| n % 5 != 0 || *n == BATCH)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
