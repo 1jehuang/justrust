@@ -45,7 +45,7 @@ use crate::remote_backend::{self, Backend};
 use crate::remote_checkpoint;
 use crate::remote_proto::{Msg, VERSION, read_frame, write_frame};
 use crate::remote_resume;
-use crate::remote_sync::{self, MAX_FILE, Manifest, Mirror, UNKNOWN};
+use crate::remote_sync::{self, MAX_FILE, Manifest, Mirror, UNKNOWN, large_files};
 use crate::remote_watch::Watcher;
 
 #[path = "remote_sync_queue.rs"]
@@ -981,6 +981,15 @@ impl Sync {
 
     fn needs_mirror(&self, root: &Path) -> bool {
         self.roots.get(root).is_none_or(|r| r.needs_full_sync)
+    }
+
+    // Git's info/exclude and global excludes can change outside our watches.
+    // Never use a quiet certificate instead of revalidating a large-file list.
+    fn recheck_large_files(&self, scope: &DaemonScope, root: &Path) -> bool {
+        self.roots
+            .get(root)
+            .is_some_and(|r| r.manifest.contains_key(Path::new(large_files::LIST)))
+            && large_files_enabled(scope, &self.backend)
     }
 
     /// A partial copy invalidates this workspace, not the shared SSH session.
@@ -2951,7 +2960,18 @@ fn mirror_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<us
     if d.scope.macos().is_none() && !st.roots.contains_key(root) {
         let t = Instant::now();
         match remote_resume::take(st.backend.kind(), &link.mirror, root) {
-            Ok((manifest, oversized)) => {
+            Ok((mut manifest, oversized)) => {
+                // Resume only proves sizes, not hashes. Reauthorize and resend
+                // any previous size exceptions, or delete them if revoked.
+                if large_files_enabled(&d.scope, &st.backend)
+                    && manifest.contains_key(Path::new(large_files::LIST))
+                {
+                    for stamp in manifest.values_mut().filter(|s| s.size > MAX_FILE) {
+                        // Preserve the old size for ignored-path cleanup in
+                        // finish_rsync, but never trust the prior change clock.
+                        stamp.mtime_ns = UNKNOWN.mtime_ns;
+                    }
+                }
                 st.roots.insert(
                     root.to_path_buf(),
                     Root {
@@ -3118,21 +3138,116 @@ fn prepare_observing<T>(
     })
 }
 
+fn large_files_enabled(scope: &DaemonScope, backend: &Backend) -> bool {
+    cfg!(unix)
+        && *scope == DaemonScope::Other("linux")
+        && *backend == Backend::Hosted
+        && !crate::support::active()
+}
+
+fn large_inputs(
+    scope: &DaemonScope,
+    backend: &Backend,
+    root: &Path,
+    scan: &mut remote_sync::Scan,
+) -> Result<large_files::Plan> {
+    if !large_files_enabled(scope, backend) {
+        return Ok(Default::default());
+    }
+    large_files::plan(root, scan)
+        .with_context(|| format!("checking {}", root.join(large_files::LIST).display()))
+}
+
+fn write_large(
+    scope: &DaemonScope,
+    link: &Link,
+    root: &Path,
+    rel: &Path,
+    input: &large_files::Input,
+    hashes: &mut BTreeMap<PathBuf, String>,
+) -> Result<()> {
+    let path = root.join(rel);
+    let data = input
+        .bytes(root, rel)
+        .with_context(|| format!("{}: cannot sync {}", large_files::LIST, path.display()))?;
+    scope.verify()?;
+    link.send(
+        &Msg::Write {
+            path: path.display().to_string(),
+            mode: input.stamp.mode,
+        },
+        &data,
+    )?;
+    if link.checkpoint {
+        hashes.insert(rel.to_owned(), remote_checkpoint::digest(&data));
+    }
+    Ok(())
+}
+
+/// The base rsync always keeps --max-size. Synced clears prior failures on
+/// the agent, so it must precede every supplemental Delete and Write.
+fn finish_rsync(
+    scope: &DaemonScope,
+    st: &Sync,
+    link: &Link,
+    root: &Path,
+    scan: &remote_sync::Scan,
+    large: &large_files::Plan,
+    hashes: &mut BTreeMap<PathBuf, String>,
+) -> Result<()> {
+    link.send(
+        &Msg::Synced {
+            path: root.display().to_string(),
+        },
+        &[],
+    )?;
+    let delete = |rel: &Path| {
+        link.send(
+            &Msg::Delete {
+                path: root.join(rel).display().to_string(),
+            },
+            &[],
+        )
+    };
+    for rel in &scan.oversized {
+        delete(rel)?;
+    }
+    // --delete protects ignored files. A previously authorized input that
+    // just became ignored appears in neither half of the new scan.
+    if st.recheck_large_files(scope, root) {
+        for (rel, stamp) in &st.roots[root].manifest {
+            if stamp.size > MAX_FILE
+                && *stamp != UNKNOWN
+                && !scan.files.contains_key(rel)
+                && !scan.oversized.contains(rel)
+                && large_files::still_regular(root, rel)?
+            {
+                delete(rel)?;
+            }
+        }
+    }
+    for (rel, input) in large {
+        write_large(scope, link, root, rel, input, hashes)?;
+    }
+    Ok(())
+}
+
 /// Start tracking a root: rsync it once, then remember its manifest.
 fn add_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<()> {
     let total = Instant::now();
     // Preparation touches only the receiver. Observe the sender concurrently,
     // but join both operations before seeding or copying any sources.
-    let ((scan, hashes), prepared, scanned) = prepare_observing(&link.mirror, root, || {
-        remote_sync::scan(root).map(|scan| {
+    let ((scan, large, mut hashes), prepared, scanned) =
+        prepare_observing(&link.mirror, root, || {
+            let mut scan = remote_sync::scan(root)?;
+            let large = large_inputs(&d.scope, &st.backend, root, &mut scan)?;
             let hashes = if link.checkpoint {
                 snapshot_hashes(root, &scan.files)
             } else {
                 Default::default()
             };
-            (scan, hashes)
-        })
-    })?;
+            Ok((scan, large, hashes))
+        })?;
     let t = Instant::now();
     // Keyed by backend, not address: hosted machines change addresses, and
     // a seed whose source is gone on the machine is simply skipped.
@@ -3182,26 +3297,12 @@ fn add_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<()> {
     if d.scope.macos().is_none() {
         remember_root(dest, root);
     }
-    link.send(
-        &Msg::Synced {
-            path: root.display().to_string(),
-        },
-        &[],
-    )?;
-    // rsync skips oversized files but leaves an older copy on the machine:
-    // remove it so nothing builds on a stale version.
-    for rel in &scan.oversized {
-        link.send(
-            &Msg::Delete {
-                path: root.join(rel).display().to_string(),
-            },
-            &[],
-        )?;
-    }
+    finish_rsync(&d.scope, st, link, root, &scan, &large, &mut hashes)?;
     log(&format!(
-        "mirrored {} ({} files sent) in {:.2}s",
+        "mirrored {} ({} files sent, {} large inputs) in {:.2}s",
         root.display(),
-        n,
+        n + large.len(),
+        large.len(),
         t.elapsed().as_secs_f64()
     ));
     let watch_dirs = d.watcher.as_ref().map(|watcher| {
@@ -3251,6 +3352,11 @@ fn add_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<()> {
 /// half-written under a stamp that later matches again, and never resent.
 fn read_settled(p: &Path, scanned: Option<remote_sync::Stamp>) -> Option<Vec<u8>> {
     let scanned = scanned?;
+    // Size exceptions are read and hashed only by write_large, never by a
+    // parallel snapshot task following an unchecked path.
+    if scanned.size > MAX_FILE {
+        return None;
+    }
     let data = std::fs::read(p).ok()?;
     let after = std::fs::symlink_metadata(p).ok()?;
     let (s, ns) = crate::sys::mtime(&after);
@@ -3326,6 +3432,8 @@ fn plan_dirty_paths(root: &Path, tracked: &Root, dirty_paths: &[PathBuf]) -> Opt
                 || n == ".gitattributes"
                 || n == ".gitmodules"
                 || n == ".justrustignore"
+                || n == large_files::LIST
+                || n == "CACHEDIR.TAG"
         }) {
             return None;
         }
@@ -3496,17 +3604,19 @@ fn push_scanned(
     d: &Daemon,
     st: &mut Sync,
     root: &Path,
-    scan: remote_sync::Scan,
+    mut scan: remote_sync::Scan,
     total: Instant,
     scanned: Duration,
     event_gen: u64,
 ) -> Result<usize> {
     let diff_started = Instant::now();
-    let mut new = scan.files;
+    // Includes watcher discovery done outside the lock: decide which inputs
+    // are authorized only under the current link's sync lock.
+    let large = large_inputs(&d.scope, &st.backend, root, &mut scan)?;
     let mut pending_repair = false;
     let diff = {
         let r = st.roots.get(root).context("unknown root")?;
-        remote_sync::diff(&r.manifest, &new)
+        remote_sync::diff(&r.manifest, &scan.files)
     };
     if !diff.is_empty()
         || diff.spelling_changed
@@ -3535,29 +3645,18 @@ fn push_scanned(
             // A branch switch or a big generated change: one rsync is cheaper.
             // It bypasses the agent, so drop saved mirror state here.
             remote_resume::invalidate(&link.mirror, root);
-            if link.checkpoint {
-                st.roots.get_mut(root).unwrap().mark.hashes = snapshot_hashes(root, &new);
-            }
+            let mut hashes = if link.checkpoint {
+                snapshot_hashes(root, &scan.files)
+            } else {
+                Default::default()
+            };
             let t = Instant::now();
             d.scope.verify()?;
             let n = link.mirror.rsync(root)?;
             bulk = true;
-            link.send(
-                &Msg::Synced {
-                    path: root.display().to_string(),
-                },
-                &[],
-            )?;
-            // `--max-size` skips oversized files without deleting an older
-            // copy on the machine.
-            for rel in &scan.oversized {
-                link.send(
-                    &Msg::Delete {
-                        path: root.join(rel).display().to_string(),
-                    },
-                    &[],
-                )?;
-            }
+            finish_rsync(&d.scope, st, &link, root, &scan, &large, &mut hashes)?;
+            st.roots.get_mut(root).unwrap().mark.hashes = hashes;
+            let n = n + large.len();
             log(&format!(
                 "rsynced {} ({} changed, {} deleted, {n} sent) in {:.2}s",
                 root.display(),
@@ -3567,8 +3666,19 @@ fn push_scanned(
             ));
         } else {
             for rel in &diff.changed {
+                if let Some(input) = large.get(rel) {
+                    write_large(
+                        &d.scope,
+                        &link,
+                        root,
+                        rel,
+                        input,
+                        &mut st.roots.get_mut(root).unwrap().mark.hashes,
+                    )?;
+                    continue;
+                }
                 let p = root.join(rel);
-                let scanned = new.get(rel).copied();
+                let scanned = scan.files.get(rel).copied();
                 match read_settled(&p, scanned) {
                     Some(data) if data.len() as u64 <= MAX_FILE => {
                         let mode = scanned.map_or(0o644, |s| s.mode);
@@ -3593,7 +3703,7 @@ fn push_scanned(
                     // next time.
                     _ => {
                         pending_repair = true;
-                        new.insert(rel.clone(), UNKNOWN);
+                        scan.files.insert(rel.clone(), UNKNOWN);
                     }
                 }
             }
@@ -3608,6 +3718,7 @@ fn push_scanned(
             }
         }
     }
+    let new = scan.files;
     let n = diff.changed.len() + diff.deleted.len();
     let sent = total.elapsed();
     let tracked = st.roots.get_mut(root).context("unknown root")?;
@@ -3639,9 +3750,11 @@ fn push_scanned(
     }
     // `Synced` after a bulk rsync dropped the agent's checkpoint.
     checkpoint(st, &link, root, bulk)?;
+    let recheck = st.recheck_large_files(&d.scope, root);
     if let Some(r) = st.roots.get_mut(root) {
         r.clean_event_gen = if let Some(watcher) = &d.watcher
             && !pending_repair
+            && !recheck
             && added_watches == 0
         {
             root_quiet_since(watcher, root, event_gen)
@@ -3818,61 +3931,65 @@ fn check_sync_failures(st: &mut Sync, ack: &SyncAck, run_roots: Option<&[PathBuf
 /// A build source too large to mirror would make the remote build differ
 /// from the local one: refuse with a clear message (the client builds
 /// locally). Other large files (assets) are only reported.
-fn oversized_note(st: &Sync, roots: &[PathBuf]) -> Result<String> {
-    let mut src = Vec::new();
-    let mut other: Vec<(String, f64)> = Vec::new();
-    let single_root = roots.len() == 1;
+fn oversized_note(scope: &DaemonScope, st: &Sync, roots: &[PathBuf]) -> Result<String> {
+    // Keep both the warning and the fatal source diagnostic bounded, including
+    // when a checkout has thousands of assets or unusual file names.
+    let mut examples = Vec::new();
+    let mut count = 0;
+    let mut source = false;
     for root in roots {
         let Some(r) = st.roots.get(root) else {
             continue;
         };
         for rel in &r.oversized {
-            let p = root.join(rel);
-            let mb = std::fs::metadata(&p).map_or(0.0, |m| m.len() as f64 / 1048576.0);
             if remote_sync::is_build_source(rel) {
-                src.push(format!("{} ({mb:.1} MB)", p.display()));
-            } else {
-                let shown = if single_root {
-                    rel.display().to_string()
-                } else {
-                    p.display().to_string()
-                };
-                other.push((format!("{shown} ({mb:.1} MB)"), mb));
+                if !source {
+                    source = true;
+                    count = 0;
+                    examples.clear();
+                }
+            } else if source {
+                continue;
             }
+            count += 1;
+            if examples.len() == 2 {
+                continue;
+            }
+            let path = root.join(rel);
+            let shown = if roots.len() == 1 && !source {
+                rel
+            } else {
+                &path
+            };
+            let mut name = shown
+                .to_string_lossy()
+                .escape_debug()
+                .take(240)
+                .collect::<String>();
+            if let Ok(md) = std::fs::symlink_metadata(path) {
+                name.push_str(&format!(" ({:.1} MiB)", md.len() as f64 / 1048576.0));
+            }
+            examples.push(name);
         }
     }
-    if !src.is_empty() {
-        bail!(
-            "{} over the {} MB remote sync limit, not mirrored: {}",
-            if src.len() == 1 {
-                "a source file is"
-            } else {
-                "source files are"
-            },
-            MAX_FILE >> 20,
-            src.join(", ")
-        );
+    if count == 0 {
+        return Ok(String::new());
     }
-    Ok(if other.is_empty() {
-        String::new()
-    } else if other.len() <= 2 {
-        let items: Vec<&str> = other.iter().map(|(s, _)| s.as_str()).collect();
-        format!(
-            "not mirrored (over {} MB): {}",
-            MAX_FILE >> 20,
-            items.join(", ")
-        )
-    } else {
-        let total_mb: f64 = other.iter().map(|(_, mb)| *mb).sum();
-        format!(
-            "not mirrored (over {} MB): {} files ({total_mb:.1} MB total; {}, {}, +{} more)",
-            MAX_FILE >> 20,
-            other.len(),
-            other[0].0,
-            other[1].0,
-            other.len() - 2,
-        )
-    })
+    if count > examples.len() {
+        examples.push(format!("+{} more", count - examples.len()));
+    }
+    let mut note = format!(
+        "not mirrored (over {} MiB): {}",
+        MAX_FILE >> 20,
+        examples.join(", ")
+    );
+    if large_files_enabled(scope, &st.backend) {
+        note.push_str(&format!(". For a required compile input, put its exact root-relative path on a line in the sync root's {} ({} MiB/file, {} MiB/root)", large_files::LIST, large_files::PER_FILE >> 20, large_files::PER_ROOT >> 20));
+    }
+    if source {
+        bail!("source files {note}");
+    }
+    Ok(note)
 }
 
 /// Bind a receipt to the same source manifests used for this submission.
@@ -4107,6 +4224,7 @@ fn run(
                 let result = if st.needs_mirror(root) {
                     mirror_root(d, &mut st, &link, root)
                 } else if let Some(s) = pre
+                    && !st.recheck_large_files(&d.scope, root)
                     && s.link_ptr == Arc::as_ptr(&link) as usize
                     && s.at.elapsed() < Duration::from_secs(5)
                     && let Some(watcher) = &d.watcher
@@ -4125,7 +4243,7 @@ fn run(
                 }
             }
             let mut pushed = t.elapsed();
-            let mut note = oversized_note(&st, &roots)?;
+            let mut note = oversized_note(&d.scope, &st, &roots)?;
             setup_phase(w, "applying sources")?;
             if !pipeline {
                 barrier(d, &mut st, &link, Some(&roots))?;
@@ -4215,7 +4333,7 @@ fn run(
                 }) {
                     return Err(error);
                 }
-                note = oversized_note(&st, &roots)?;
+                note = oversized_note(&d.scope, &st, &roots)?;
                 if durable {
                     bind_source(&mut st, &roots, env)?;
                 }
@@ -5722,21 +5840,16 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
-    #[test]
-    fn reconnect_keeps_a_confirmed_mirror_and_resends_only_unsettled_paths() {
-        let base = std::env::temp_dir().join(format!("jr-reverify-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let root = base.join("w");
-        std::fs::create_dir_all(&root).unwrap();
-        for name in ["a.rs", "b.rs", "c.rs"] {
-            std::fs::write(root.join(name), name).unwrap();
-        }
+    fn checkpoint_fixture(
+        root: &Path,
+        prefix: String,
+    ) -> (Daemon, Arc<Link>, BufReader<std::process::ChildStdout>) {
         let mut child = Command::new("cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut frames = BufReader::new(child.stdout.take().unwrap());
+        let frames = BufReader::new(child.stdout.take().unwrap());
         let link = Arc::new(Link {
             outage: Arc::default(),
             stdin: Arc::new(Mutex::new(BufWriter::new(child.stdin.take().unwrap()))),
@@ -5746,12 +5859,12 @@ mod tests {
             checkpoint: true,
             mirror: Mirror {
                 target: None,
-                prefix: String::new(),
+                prefix,
             },
         });
         let tracked = Root {
             pending_repair: false,
-            manifest: remote_sync::scan(&root).unwrap().files,
+            manifest: remote_sync::scan(root).unwrap().files,
             watch_dirs: None,
             oversized: Vec::new(),
             needs_full_sync: false,
@@ -5768,12 +5881,12 @@ mod tests {
                 receipt: None,
                 backend: Backend::Hosted,
                 link: Some(link.clone()),
-                roots: BTreeMap::from([(root.clone(), tracked)]),
+                roots: BTreeMap::from([(root.to_owned(), tracked)]),
             }),
             info: Mutex::default(),
             next_id: AtomicU64::new(1),
             watcher: Some(Watcher::new(channel().0).unwrap()),
-            sock: (base.join("unused.sock"), (0, 0)),
+            sock: (root.join("unused.sock"), (0, 0)),
             lock: Mutex::new(None),
             draining: AtomicBool::new(false),
             peer: Arc::default(),
@@ -5785,6 +5898,176 @@ mod tests {
             leases: Arc::default(),
             relink: None,
         };
+        (d, link, frames)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_files_policy_and_diagnostics_are_scoped_and_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        std::fs::write(root.join(large_files::LIST), "../unsafe").unwrap();
+        let mut scan = remote_sync::scan(&root).unwrap();
+        let linux = DaemonScope::Other("linux");
+        let mac = DaemonScope::Macos("not-a-linux-mirror".into());
+        let win = DaemonScope::Other("windows");
+        for (scope, backend) in [
+            (&linux, Backend::Aws),
+            (&mac, Backend::Hosted),
+            (&win, Backend::Hosted),
+        ] {
+            assert!(
+                large_inputs(scope, &backend, &root, &mut scan)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert!(large_inputs(&linux, &Backend::Hosted, &root, &mut scan).is_err());
+        let (d, link, _) = checkpoint_fixture(&root, String::new());
+        let mut st = d.sync.lock().unwrap();
+        let roots = std::slice::from_ref(&root);
+        st.roots.get_mut(&root).unwrap().oversized =
+            vec!["data/blob.bin".into(), "demo.mp4".into()];
+        let note = oversized_note(&linux, &st, roots).unwrap();
+        assert!(note.contains("data/blob.bin") && note.contains(large_files::LIST));
+        assert!(
+            !oversized_note(&mac, &st, roots)
+                .unwrap()
+                .contains(large_files::LIST)
+        );
+        st.roots.get_mut(&root).unwrap().oversized =
+            vec![PathBuf::from(format!("\n{}.rs", "x".repeat(1024))); 1000];
+        let message = oversized_note(&linux, &st, roots).unwrap_err().to_string();
+        assert!(message.len() < 1024 && !message.contains('\n'));
+        assert!(message.contains(large_files::LIST) && message.contains("+998 more"));
+        link.kill();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_files_resume_repair_bulk_and_revoke() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        let dst = temp.path().join("receiver");
+        std::fs::create_dir(&root).unwrap();
+        let list = root.join(".justrust-large-files");
+        let blob = root.join("blob.bin");
+        let rel = Path::new("blob.bin");
+        let video = root.join("demo.mp4");
+        for file in [&blob, &video] {
+            std::fs::File::create(file)
+                .unwrap()
+                .set_len(MAX_FILE + 1)
+                .unwrap();
+        }
+        std::fs::write(&list, "blob.bin\n").unwrap();
+        // Start with the previous daemon's ordinary 8 MiB manifest. Read
+        // concurrently so a real, multi-megabyte Write can drain the pipe.
+        let (d, link, mut frames) = checkpoint_fixture(&root, dst.display().to_string());
+        link.mirror.prepare(&root).unwrap();
+        let (tx, rx) = channel();
+        let reader = std::thread::spawn(move || {
+            while let Ok(Some((msg, data))) = read_frame(&mut frames) {
+                if tx.send((msg, data.len() as u64)).is_err() {
+                    break;
+                }
+            }
+        });
+        let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let write = |size| {
+            assert!(
+                matches!(next(), (Msg::Write {path, ..}, n) if Path::new(&path) == blob && n == size)
+            )
+        };
+        let mut st = d.sync.lock().unwrap();
+        let push = |st: &mut Sync| push_root(&d, st, &root).unwrap();
+        assert_eq!(push(&mut st), 1);
+        write(MAX_FILE + 1);
+        assert!(matches!(next().0, Msg::Checkpoint { .. }));
+        assert_eq!(st.roots[&root].oversized, [PathBuf::from("demo.mp4")]);
+        assert_eq!(
+            st.roots[&root].mark.hashes[rel],
+            remote_checkpoint::digest(&std::fs::read(&blob).unwrap())
+        );
+        assert_eq!(push(&mut st), 0);
+        assert!(st.roots[&root].clean_event_gen.is_none());
+        let modified = std::fs::metadata(&blob).unwrap().modified().unwrap();
+        let mut file = std::fs::File::options().write(true).open(&blob).unwrap();
+        std::io::Write::write_all(&mut file, b"changed").unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        drop(file);
+        assert_eq!(push(&mut st), 1);
+        write(MAX_FILE + 1);
+        let receipt = source_receipt(&mut st, std::slice::from_ref(&root)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&blob)
+            .unwrap()
+            .set_len(MAX_FILE + 2)
+            .unwrap();
+        assert_eq!(push(&mut st), 1);
+        write(MAX_FILE + 2);
+        assert_ne!(
+            source_receipt(&mut st, std::slice::from_ref(&root)).unwrap(),
+            receipt
+        );
+        let ack = SyncAck {
+            failed: vec![blob.display().to_string()],
+            ..Default::default()
+        };
+        assert!(check_sync_failures(&mut st, &ack, None).is_err());
+        assert_eq!(repair_sources(&d, &mut st, &link, &[]).unwrap(), 1);
+        write(MAX_FILE + 2);
+        for i in 0..=remote_sync::RSYNC_ABOVE {
+            std::fs::write(root.join(format!("small{i}")), b"small").unwrap();
+        }
+        push(&mut st);
+        assert!(
+            !Path::new(&link.mirror.remote(&blob)).exists(),
+            "base rsync must stay capped"
+        );
+        assert!(matches!(next().0, Msg::Synced { .. }));
+        assert!(matches!(next().0, Msg::Delete {path} if Path::new(&path) == video));
+        write(MAX_FILE + 2);
+        assert!(matches!(next().0, Msg::Checkpoint { .. }));
+        // Adding an ignore rule during a branch switch must not leave the
+        // previous authorized copy protected by rsync's receiver filters.
+        let ignore = root.join(".justrustignore");
+        std::fs::write(&ignore, "/blob.bin\n").unwrap();
+        for i in 0..=remote_sync::RSYNC_ABOVE {
+            std::fs::remove_file(root.join(format!("small{i}"))).unwrap();
+        }
+        push(&mut st);
+        assert!(matches!(next().0, Msg::Synced { .. }));
+        assert!(matches!(next().0, Msg::Delete {path} if Path::new(&path) == video));
+        assert!(matches!(next().0, Msg::Delete {path} if Path::new(&path) == blob));
+        assert!(matches!(next().0, Msg::Checkpoint { .. }));
+        std::fs::remove_file(&ignore).unwrap();
+        assert_eq!(push(&mut st), 2);
+        write(MAX_FILE + 2);
+        assert!(matches!(next().0, Msg::Delete {path} if Path::new(&path) == ignore));
+        std::fs::remove_file(&list).unwrap();
+        assert!(plan_dirty_paths(&root, &st.roots[&root], &[list]).is_none());
+        assert_eq!(push(&mut st), 2);
+        assert!(matches!(next().0, Msg::Delete { .. }));
+        assert!(matches!(next().0, Msg::Delete {path} if Path::new(&path) == blob));
+        assert!(!st.roots[&root].mark.hashes.contains_key(rel));
+        assert!(!st.roots[&root].manifest.contains_key(rel));
+        link.kill();
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn reconnect_keeps_a_confirmed_mirror_and_resends_only_unsettled_paths() {
+        let base = std::env::temp_dir().join(format!("jr-reverify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("w");
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let (d, link, mut frames) = checkpoint_fixture(&root, String::new());
         let mut st = d.sync.lock().unwrap();
         let name = root.display().to_string();
         let path = |rel: &str| root.join(rel).display().to_string();

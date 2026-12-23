@@ -272,7 +272,7 @@ hour without clients or when the backend changes.
    of Jcode) is compared with the manifest of what the machine has, and
    each changed file goes out as one `Write` frame. Above 300 changed files
    it uses rsync again. Skipped: `.git`, gitignored files, `target/`, and
-   files over 8 MB.
+   files over 8 MiB by default.
 4. **Push on save.** inotify on the roots triggers that scan as files are
    saved, so by the time a build asks there is usually nothing left to
    send. The scan, not inotify, decides what is pushed, so a missed or
@@ -287,6 +287,36 @@ hour without clients or when the backend changes.
 `justrust remote status` shows the daemon from its socket without touching
 the network: connected or idle, roots mirrored, files pushed. The log is
 `~/.justrust/remote/daemon.log`.
+
+### Compile-time inputs larger than 8 MiB
+
+For an ordinary hosted Linux build from Linux or macOS, put each required
+large input on its own line in **`.justrust-large-files` at the sync root**
+(usually the Git root). For example, if `src/lib.rs` in a root package uses
+`include_bytes!("../data/blob.bin")`, the list should contain:
+
+```text
+data/blob.bin
+```
+
+Paths are exact and relative to that root, not to the Rust file. No globs,
+absolute paths, `.` or `..` components. Use UTF-8, at most 16 KiB and 64
+unique paths. Blank lines and lines starting with `#` are ignored. The list
+only lifts the size limit: **32 MiB per file, 64 MiB total per root** for
+files over 8 MiB. Neither Rust macros nor file extensions opt anything in.
+
+Neither Git ignores nor `.justrustignore` can be overridden, even for tracked
+inputs. Keep the list itself visible to the scanner. If you have a `.gitignore`,
+use a Git checkout so Git can verify it. The large-file check refuses character
+classes and escapes in `.justrustignore`. Hidden paths, build caches, common
+credential names, symlinks and hard links are not eligible. Never list secrets.
+Malformed lists, unsafe links and exceeded limits stop the sync.
+
+Saving the list can trigger a sync immediately, just like editing source.
+Removing an entry or the list invalidates the exception and removes the
+still-oversized copy from the active mirror on the next sync. Files at or
+below 8 MiB follow the ordinary rules. Other backends, native macOS and
+Windows workers, and support snapshots do not use this list.
 
 ## Protocol
 
