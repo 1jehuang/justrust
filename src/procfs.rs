@@ -1431,13 +1431,15 @@ mod tests {
             let fd = f.as_raw_fd();
             let mut c = std::process::Command::new("sleep");
             c.arg("5");
-            // Inheritable in this child only, like the fd `flock(1)` hands
-            // its command (dup2 clears CLOEXEC on the copy). The parent's fd
-            // stays CLOEXEC, so other tests' children never get it.
+            // Clear CLOEXEC only in this child, like the fd passed by flock(1).
+            // dup2(fd, 50) is a no-op if we already have fd 50 and could
+            // otherwise overwrite a descriptor used by spawn.
             unsafe {
                 use std::os::unix::process::CommandExt;
                 c.pre_exec(move || {
-                    libc::dup2(fd, 50);
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                     Ok(())
                 });
             }
