@@ -22,8 +22,8 @@ class ReleaseMetricsTests(unittest.TestCase):
         recipe = self.recipe
         self.assertEqual(recipe["evidence"], "e608507e757457c7980f223b6ab5a4d9e9ad9130")
         self.assertEqual(recipe["title"], "Foreground wait after a Mac edit")
-        self.assertEqual(recipe["method"], "Local Apple Silicon · rustup · AC power")
-        self.assertEqual((recipe["before"], recipe["after"]), ("Warming off", "Warming on"))
+        self.assertEqual(recipe["method"], "Local Apple Silicon · rustup · AC power · opt-in")
+        self.assertEqual((recipe["before"], recipe["after"]), ("Cache warming off", "Cache warming on"))
         self.assertEqual((recipe["statistic"], recipe["runs"], recipe["unit"]), ("median", 5, "ms"))
         self.assertEqual([
             (row["label"], row["before"], row["after"], metrics.multiple(row, recipe["unit"]))
@@ -67,7 +67,7 @@ class ReleaseMetricsTests(unittest.TestCase):
             "evidence": [None, "abc123", "A" * 40, "g" * 40, "0" * 40, "https://example.org"],
             "unit": ["GiB", "ms/op", []], "graphic": ["pie", 1], "multiple": ["2×"],
             "title": ["", "x" * 37, " check"], "method": ["too short", "a " * 24 + "b"],
-            "before": ["b" * 21], "after": ["WARMING  OFF", "a" * 21],
+            "before": ["b" * 21], "after": ["CACHE WARMING  OFF", "a" * 21],
         }.items():
             for value in bad:
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):

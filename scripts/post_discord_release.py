@@ -34,6 +34,7 @@ PLATFORM_BLOCK = re.compile(
     r"<!-- jcode-platform-availability:end -->\n?",
     flags=re.DOTALL,
 )
+VISUAL_BLOCK = re.compile(r"<!-- justrust-visual:start -->.*?<!-- justrust-visual:end -->", re.DOTALL)
 
 
 def announcement_marker(tag: str) -> str:
@@ -113,6 +114,7 @@ def release_embeds(repository: str, tag: str, release: dict[str, Any]) -> list[d
 
 def release_notes_for_discord(body: str) -> str:
     body = PLATFORM_BLOCK.sub("\n", body)
+    body = VISUAL_BLOCK.sub("\n", body)
     body = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
     body = re.sub(
         r"(?im)^\s*(?:\*\*)?Full Changelog(?:\*\*)?:[^\n]*$", "", body
@@ -215,7 +217,8 @@ def build_release_highlights(
     return "## Highlights\n\n" + "\n".join(f"- {item}" for item in highlights)
 
 
-def release_message(*, repository: str, tag: str, release: dict[str, Any], token: str) -> str:
+def release_body(*, repository: str, tag: str, release: dict[str, Any], token: str) -> str:
+    """Choose the same highlights for the poster and the message, before any truncation."""
     body = release.get("body") or ""
     notes = release_notes_for_discord(body)
     substantive = [
@@ -224,7 +227,12 @@ def release_message(*, repository: str, tag: str, release: dict[str, Any], token
         and not re.fullmatch(r"\s*<?https?://\S+>?\s*", line)
     ]
     if not substantive:
-        body = build_release_highlights(repository=repository, tag=tag, release=release, token=token)
+        return build_release_highlights(repository=repository, tag=tag, release=release, token=token)
+    return body
+
+
+def release_message(*, repository: str, tag: str, release: dict[str, Any], token: str) -> str:
+    body = release_body(repository=repository, tag=tag, release=release, token=token)
     return format_message(
         tag=tag, name=release.get("name") or tag, body=body, url=release["html_url"]
     )
