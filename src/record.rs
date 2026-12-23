@@ -1951,6 +1951,9 @@ fn process_forest(
 fn git_info() -> GitInfo {
     let run = |args: &[&str]| -> Option<String> {
         let o = Command::new("git")
+            // Observing a build must not take an index lock or refresh
+            // the user's index while another command is editing it.
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .args(args)
             .stderr(Stdio::null())
             .output()
@@ -1959,13 +1962,33 @@ fn git_info() -> GitInfo {
             .success()
             .then(|| String::from_utf8_lossy(&o.stdout).trim().to_owned())
     };
-    let (root, head) = git_root_head(run);
+    git_info_with(run, cfg!(target_os = "macos"))
+}
+
+fn git_info_with(run: impl Fn(&[&str]) -> Option<String> + Sync, overlap: bool) -> GitInfo {
+    let files =
+        || run(&["status", "--porcelain", "--untracked-files=no"]).map(|s| s.lines().count());
+    let lines = || run(&["diff", "--numstat", "HEAD", "--", "*.rs"]).map(parse_numstat_lines);
+    // On Apple Silicon three serial git invocations took 25 ms, longer
+    // than a warm Cargo run. Overlap their independent reads (11 ms),
+    // still collecting every field. No cached status across source edits.
+    let ((root, head), dirty_files, dirty_rs_lines) = if overlap {
+        std::thread::scope(|scope| {
+            let a = std::thread::Builder::new().spawn_scoped(scope, files);
+            let b = std::thread::Builder::new().spawn_scoped(scope, lines);
+            let head = git_root_head(&run);
+            let dirty = a.map_or_else(|_| files(), |t| t.join().unwrap_or_default());
+            let count = b.map_or_else(|_| lines(), |t| t.join().unwrap_or_default());
+            (head, dirty, count)
+        })
+    } else {
+        (git_root_head(&run), files(), lines())
+    };
     GitInfo {
         root,
         head,
-        dirty_files: run(&["status", "--porcelain", "--untracked-files=no"])
-            .map(|s| s.lines().count()),
-        dirty_rs_lines: run(&["diff", "--numstat", "HEAD", "--", "*.rs"]).map(parse_numstat_lines),
+        dirty_files,
+        dirty_rs_lines,
     }
 }
 
@@ -2117,6 +2140,41 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn parallel_git_observations_keep_partial_results_and_counts() {
+        for parallel in [false, true] {
+            let info = super::git_info_with(
+                |args| match args {
+                    ["rev-parse", "--show-toplevel", "--short=12", "HEAD"] => {
+                        Some("/a\nb\nabcdef012345".into())
+                    }
+                    ["status", "--porcelain", "--untracked-files=no"] => {
+                        Some(" M src/a.rs\nA  foo".into())
+                    }
+                    ["diff", "--numstat", "HEAD", "--", "*.rs"] => {
+                        Some("3\t6\tsrc/a.rs\n-\t-\tbinary.rs".into())
+                    }
+                    _ => None,
+                },
+                parallel,
+            );
+            assert_eq!(info.root.as_deref(), Some("/a\nb"));
+            assert_eq!(info.head.as_deref(), Some("abcdef012345"));
+            assert_eq!((info.dirty_files, info.dirty_rs_lines), (Some(2), Some(9)));
+            let empty = super::git_info_with(
+                |args| match args {
+                    ["rev-parse", "--show-toplevel"] => Some("/unborn".into()),
+                    ["status", ..] => Some(String::new()),
+                    _ => None,
+                },
+                parallel,
+            );
+            assert_eq!(empty.root.as_deref(), Some("/unborn"));
+            assert!(empty.head.is_none());
+            assert_eq!((empty.dirty_files, empty.dirty_rs_lines), (Some(0), None));
+        }
+    }
+
     #[test]
     fn native_recording_omits_only_unused_shim_destinations_at_cargo_boundary() {
         use std::ffi::OsStr;
