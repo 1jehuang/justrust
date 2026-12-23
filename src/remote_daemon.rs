@@ -6467,6 +6467,15 @@ mod tests {
         );
         assert!(client_waiting(&reader));
         drop(client);
+        // A parallel process spawn can briefly hold another copy of the
+        // peer until exec. Wait for actual EOF, not a scheduler-dependent
+        // interval after dropping our copy. The probe itself must still
+        // detect EOF immediately and without consuming a frame.
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(reader.fill_buf().unwrap().is_empty());
         assert!(!client_waiting(&reader));
     }
 
