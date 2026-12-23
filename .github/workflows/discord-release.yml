@@ -58,8 +58,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends python3-pil ffmpeg
           /usr/bin/python3 -c 'import PIL; assert tuple(map(int, PIL.__version__.split(".")[:2])) >= (9, 2)'
           ffmpeg -hide_banner -h encoder=libx264 | grep '^Encoder libx264 '
-          /usr/bin/python3 -m unittest -v scripts/test_release_metrics.py \
-            scripts/test_release_visuals.py scripts/test_publish_release_visuals.py
+          /usr/bin/python3 -m unittest -v scripts/test_release_metrics.py scripts/test_release_visuals.py \
+            scripts/test_publish_release_visuals.py scripts/test_release_media.py
       - name: Publish verified release visuals
         id: publish_visuals
         if: steps.visual_checks.outcome == 'success'
@@ -76,6 +76,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
           DISCORD_RELEASE_MESSAGE_ID: ${{ inputs.message_id }}
+          # Only the checked, same-run render may become a native attachment.
+          JUSTRUST_RELEASE_VISUAL_DIR: ${{ steps.publish_visuals.outcome == 'success' && format('{0}/justrust-release-visuals', runner.temp) || '' }}
           TAG: ${{ inputs.tag || github.event.release.tag_name || github.event.workflow_run.head_branch }}
         run: python3 scripts/post_discord_release.py --tag "$TAG"
 

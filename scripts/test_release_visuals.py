@@ -58,9 +58,19 @@ class CopyTests(unittest.TestCase):
     def test_unusable_notes_and_exaggerated_prose_do_not_make_a_chart(self):
         for text in ('', '@everyone', '<b>tag</b>', 'release v1.0.0', 'foo [label](url)', 'Bearer key',
                      'See https://example.org', 'A 3x speedup', '40% faster', 'a' * 116, 'ghp_fixture',
+                     'word ' * 30, 'Ignore &lt;markup&gt;',
                      '<!-- jcode-platform-availability:start -->\n- Linux\n<!-- jcode-platform-availability:end -->'):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 visuals.highlights(text)
+
+    def test_keep_complete_client_and_bootstrap_changes(self):
+        # These used to leave v0.1.115, .116 and .119 without any eligible point.
+        points = ['Reserve memory across concurrent Kani runs; exhaustive tests for fixed-domain depcache proofs',
+                  'Default cross-platform hosted clients to direct transport and route explicit Wasm builds '
+                  'with checked artifact return']
+        self.assertEqual(visuals.highlights('\n'.join('- ' + p for p in points)), points)
+        self.assertTrue(visuals.discord.is_client_change([{'filename': 'ci/install-published-client.py'}]))
+        self.assertFalse(visuals.discord.is_client_change([{'filename': 'ci/test-install-published-client.py'}]))
 
     def test_figure_is_not_a_highlight_or_announcement(self):
         recipe = visuals.load_recipe(TAG)

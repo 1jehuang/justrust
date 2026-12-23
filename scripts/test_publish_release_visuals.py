@@ -29,7 +29,7 @@ BLOCK = "<!-- justrust-visual:start -->\n![Update](image)\n<!-- justrust-visual:
 
 def asset(name, data):
     return {
-        "name": name, "state": "uploaded", "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+        "name": name, "state": "uploaded", "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
         "browser_download_url": f"{WEB}/download/{TAG}/{name}",
     }
 

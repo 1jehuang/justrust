@@ -3,6 +3,11 @@
 Routine client releases should use the same executable users receive, not a
 private source build installed on the developer's PATH.
 
+Every stable release can have an [illustrated update](../changelog/visuals/README.md).
+Ordinary releases use client highlights automatically. For a measured comparison,
+review the evidence and preview the exact-tag recipe **before tagging**. Rendering
+and delivery run after publication, outside the client build.
+
 ## One command from committed source
 
 After committing and pushing the client and its Cargo version on `stable`:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import io
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,12 +11,12 @@ import unittest
 import urllib.error
 from unittest import mock
 
+if __package__:
+    from . import post_discord_release as MODULE
+else:
+    import post_discord_release as MODULE
 
 SCRIPT = Path(__file__).with_name("post_discord_release.py")
-SPEC = importlib.util.spec_from_file_location("post_discord_release", SCRIPT)
-assert SPEC and SPEC.loader
-MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
 
 
 class WebhookHandler(BaseHTTPRequestHandler):
