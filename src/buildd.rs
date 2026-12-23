@@ -61,6 +61,8 @@ use std::time::{Duration, Instant};
 mod warm;
 
 pub const DAEMON_ARG: &str = "__buildd";
+const ENABLE_ENV: &str = "JUSTRUST_BUILDD";
+const PREBUILD_ENV: &str = "JUSTRUST_BUILDD_PREBUILD";
 /// Set on the builds the daemon runs: they never go back to the daemon.
 const CHILD_ENV: &str = "JUSTRUST_BUILDD_CHILD";
 /// Set on a prebuild: a guess nobody waits for. It routes like the request
@@ -242,13 +244,25 @@ fn returns_tests(guess: Option<&std::ffi::OsStr>) -> bool {
 /// rustc shim still refuses every local compile.
 pub fn enabled() -> bool {
     // CI runs and test harnesses would leave a daemon behind per job.
-    if std::env::var_os("CI").is_some() && std::env::var_os("JUSTRUST_BUILDD").is_none() {
+    if std::env::var_os("CI").is_some() && std::env::var_os(ENABLE_ENV).is_none() {
         return false;
     }
-    !matches!(
-        std::env::var("JUSTRUST_BUILDD").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    !std::env::var(ENABLE_ENV).as_deref().is_ok_and(off)
+}
+
+fn off(value: &str) -> bool {
+    matches!(value, "0" | "off" | "false")
+}
+
+/// A client without its own build daemon can still reach one on the worker.
+/// Never force that daemon on or off, or override a worker's own opt-out.
+pub(crate) fn worker_opt_out(
+    mut lookup: impl FnMut(&str) -> Option<String>,
+) -> Option<(String, String)> {
+    [ENABLE_ENV, PREBUILD_ENV]
+        .into_iter()
+        .any(|name| lookup(name).as_deref().is_some_and(off))
+        .then(|| (PREBUILD_ENV.into(), "0".into()))
 }
 
 fn dir() -> Result<PathBuf> {
@@ -1694,20 +1708,29 @@ fn wrong_guess_candidate(build_key: &str, b: &Build, key: &str, session: &str) -
 }
 
 fn remember_request(st: &mut State, req: &Request, key: &str, roots: &[PathBuf]) {
-    if !req.prebuild && wants_prebuild(req) {
-        let seen = st.recent.get(key).map_or(1, |r| r.seen.saturating_add(1));
-        st.recent.insert(
-            key.to_owned(),
-            Recent {
-                req: req.clone(),
-                roots: roots.to_vec(),
-                used: Instant::now(),
-                seen,
-                budget: PREBUILDS_PER_REQUEST,
-            },
-        );
-        prune_recent(&mut st.recent);
+    if req.prebuild {
+        return;
     }
+    if !wants_prebuild(req) {
+        // The opt-out changes the key. Merely skipping the new request would
+        // still let the watcher predict the previous one after the next edit.
+        let session = session_of(req);
+        st.recent
+            .retain(|_, r| r.req.cwd != req.cwd || session_of(&r.req) != session);
+        return;
+    }
+    let seen = st.recent.get(key).map_or(1, |r| r.seen.saturating_add(1));
+    st.recent.insert(
+        key.to_owned(),
+        Recent {
+            req: req.clone(),
+            roots: roots.to_vec(),
+            used: Instant::now(),
+            seen,
+            budget: PREBUILDS_PER_REQUEST,
+        },
+    );
+    prune_recent(&mut st.recent);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2140,9 +2163,9 @@ fn cancel_stale_prebuild(dm: &Daemon, key: &str, stamp: &str) {
 
 /// On by default; `JUSTRUST_BUILDD_PREBUILD=0` turns it off.
 fn wants_prebuild(req: &Request) -> bool {
-    !req.env.iter().any(|(k, v)| {
-        k == "JUSTRUST_BUILDD_PREBUILD" && matches!(v.as_str(), "0" | "off" | "false")
-    })
+    !req.env
+        .iter()
+        .any(|(k, v)| matches!(k.as_str(), ENABLE_ENV | PREBUILD_ENV) && off(v))
 }
 
 fn backoff_duration(misses: u32) -> Duration {
@@ -2571,6 +2594,11 @@ fn prebuild_loop(dm: &Arc<Daemon>, rx: std::sync::mpsc::Receiver<PathBuf>) {
             // An unclaimed prebuild of older sources is useless now.
             cancel_stale_prebuild(dm, &key, &stamp);
             let mut st = dm.state.lock().unwrap();
+            // A newer request (including an opt-out) may have retired the
+            // prediction while we scanned. Don't start from that snapshot.
+            if st.recent.get(&key).is_none_or(|r| r.req != req) {
+                continue;
+            }
             if let Some(b) = st.builds.get(&key) {
                 if b.stamp.as_deref() != Some(&*stamp) {
                     retry.push(key);
@@ -4147,6 +4175,52 @@ mod tests {
         assert_eq!(resolve_live_exe(&deleted), deleted);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prebuild_opt_out_retires_only_this_sessions_prediction_here() {
+        let mut st = State::default();
+        let root = PathBuf::from("/w");
+        let remember = |st: &mut State, r: &Request| {
+            remember_request(st, r, &request_key(r), std::slice::from_ref(&root));
+        };
+        let ours = req(
+            &[
+                (crate::route::ON_AGENT, "1"),
+                ("JUSTRUST_SLOT_SESSION", "one"),
+            ],
+            &[
+                "build",
+                "--locked",
+                "--bin",
+                "jcode",
+                "--target",
+                "aarch64-apple-darwin",
+            ],
+        );
+        let other = req(
+            &[
+                (crate::route::ON_AGENT, "1"),
+                ("JUSTRUST_SLOT_SESSION", "two"),
+            ],
+            &["build", "--locked", "--bin", "jcode"],
+        );
+        for _ in 0..2 {
+            remember(&mut st, &ours);
+            remember(&mut st, &other);
+        }
+        let mut off = ours.clone();
+        off.env
+            .push(("JUSTRUST_BUILDD_PREBUILD".into(), "0".into()));
+        off.cwd = "/elsewhere".into();
+        remember(&mut st, &off);
+        assert_eq!(st.recent.len(), 2);
+        off.cwd.clone_from(&ours.cwd);
+        remember(&mut st, &off);
+        assert_eq!(st.recent.len(), 1);
+        assert!(st.recent.contains_key(&request_key(&other)));
+        remember(&mut st, &ours);
+        assert_eq!(st.recent[&request_key(&ours)].seen, 1);
     }
 
     #[test]
