@@ -26,9 +26,13 @@ update to v0.1.127 or later and remove any worker flags. The client ignores
 saved host preferences. `--local`, `--remote`, `--auto` and custom SSH backends
 still work as before.
 
-Pass one `--target` when requesting a different platform. Hosted commands
-do not forward `CARGO_BUILD_TARGET`. With no target, the hosted default is
-Linux. For `x86_64-pc-windows-msvc`, explicit remote `check`, `clippy` and
+Pass one `--target` to select the output platform. On macOS, clients newer
+than v0.1.132 infer and print the client's Darwin target for hosted `build`,
+`check`, `clippy` and `test --no-run` when no target is set. The worker is
+still Linux. See [macOS target selection](macos-linux.md#automatic-target-on-a-mac).
+Other untargeted hosted commands, including test execution, default to Linux.
+Hosted commands do not forward `CARGO_BUILD_TARGET`. For
+`x86_64-pc-windows-msvc`, explicit remote `check`, `clippy` and
 `test` requests need Windows access. A `build --remote --release` for that
 target cross-compiles on Linux and still requires Microsoft SDK license
 consent. Hosted MSVC debug builds are not supported.

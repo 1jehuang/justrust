@@ -806,14 +806,17 @@ impl RemoteArgs {
     // Resolve the backend only after a pending login has had a chance to
     // finish. Nested commands bypass the ordinary local/remote router.
     fn run(self, sub: &str) -> anyhow::Result<()> {
-        let mut full = vec![OsString::from(sub)];
-        full.extend(self.args.iter().map(OsString::from));
+        let mut command = self.args;
+        command.insert(0, sub.to_owned());
+        let inferred = route::hosted_darwin_default(&mut command, remote_backend::load().as_ref())?;
+        let full: Vec<_> = command.iter().map(OsString::from).collect();
         if !hosted_worker::bind_request(sub, &full[1..])?
             && remote_backend::load() == Some(remote_backend::Backend::Hosted)
         {
             route::validate_hosted_request(&full)?;
         }
-        remote_build::run(sub, self.args)
+        route::report_darwin_default(inferred);
+        remote_build::run(sub, command.split_off(1))
     }
 }
 

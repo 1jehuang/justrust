@@ -28,6 +28,9 @@ impl Fixture {
             .env("JUSTRUST_NO_UPDATE", "1")
             .env("JUSTRUST_NO_TELEMETRY", "1")
             .env("JUSTRUST_BUILDD", "0")
+            // This is a source-only fixture. An installed /usr/bin/cargo would
+            // otherwise reject the missing manifest before Windows admission.
+            .env("JUSTRUST_REAL_CARGO", root.join("absent-cargo"))
             .env("JUSTRUST_REQUIRE_LOCAL_REASON", "0")
             .current_dir(root);
         command
@@ -345,7 +348,8 @@ fn legacy_native_preference_warns_only_without_a_target() {
     let f = Fixture::hosted();
     let saved = f.0.path().join("state/remote/hosted-platform.json");
     fs::write(&saved, r#""macos""#).unwrap();
-    let out = f.command().args(["remote", "check"]).output().unwrap();
+    // Untargeted test execution still uses Linux, including on a Mac.
+    let out = f.command().args(["remote", "test"]).output().unwrap();
     assert!(
         stderr(&out).contains("Without --target, hosted builds default to Linux"),
         "{out:?}"
@@ -357,6 +361,79 @@ fn legacy_native_preference_warns_only_without_a_target() {
         .unwrap();
     assert!(!stderr(&with_target).contains("legacy hosted worker"));
     assert_eq!(fs::read_to_string(saved).unwrap(), r#""macos""#);
+}
+
+#[test]
+fn only_macos_clients_default_hosted_compile_commands_to_darwin() {
+    let f = Fixture::hosted();
+    let run = |args: &[&str]| {
+        // No Cargo project or real account: stop after routing, before sync.
+        let out = f
+            .command()
+            .env("JUSTRUST_REAL_CARGO", "/usr/bin/false")
+            .env("JCODE_API_KEY", "offline-fixture")
+            .env("JCODE_API_BASE", "http://127.0.0.1:1/v1")
+            .env("JUSTRUST_BUILD_BASE", "http://127.0.0.1:1/v1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        stderr(&out)
+    };
+    let target = format!("inferred --target {}-apple-darwin", std::env::consts::ARCH);
+    for args in [
+        vec!["build", "--locked", "--bin", "jcode"],
+        vec!["build", "--remote", "--locked", "--bin", "jcode"],
+        vec!["remote", "build", "--locked", "--bin", "jcode"],
+        vec!["remote", "check"],
+        vec!["clippy", "--remote", "--", "-Dwarnings"],
+        vec!["test", "--remote", "--no-run"],
+        vec!["remote", "test", "--no-run", "--", "--target=ignored"],
+    ] {
+        let text = run(&args);
+        if cfg!(target_os = "macos") {
+            assert!(text.contains(&target), "{args:?}: {text}");
+        } else {
+            assert!(!text.contains("inferred --target"), "{args:?}: {text}");
+        }
+    }
+    for args in [
+        vec!["remote", "build", "--target", "x86_64-unknown-linux-gnu"],
+        vec!["build", "--remote", "--target=x86_64-unknown-linux-gnu"],
+        vec!["remote", "build", "--target=aarch64-apple-darwin"],
+        vec!["check", "--remote", "--target", "x86_64-apple-darwin"],
+        vec!["remote", "test", "--", "--no-run"],
+        vec!["build", "--local=isolated fixture"],
+    ] {
+        let text = run(&args);
+        assert!(!text.contains("inferred --target"), "{args:?}: {text}");
+    }
+    assert!(!f.0.path().join("target").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_defaults_keep_output_and_cargo_config_safeguards() {
+    let f = Fixture::hosted();
+    f.rejected(
+        &["build", "--remote", "--target-dir=out"],
+        "--target-dir requires build --release",
+    );
+    let config = f.0.path().join(".cargo");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "build.target = 'custom'").unwrap();
+    for args in [["build", "--remote"], ["remote", "check"]] {
+        f.rejected(&args, "pass an explicit --target");
+    }
+    f.rejected(
+        &[
+            "build",
+            "--remote",
+            "--target=x86_64-apple-darwin",
+            "--target-dir=out",
+        ],
+        "--target-dir requires build --release",
+    );
 }
 
 #[test]

@@ -193,20 +193,126 @@ fn darwin_route(
     }
 }
 
-fn portable_darwin_command(args: &[String]) -> bool {
-    (matches!(
+fn darwin_compile_only(args: &[String]) -> bool {
+    matches!(
         args.first().map(String::as_str),
         Some("build" | "check" | "clippy")
-    ) || crate::remote_artifacts::test_no_run(args))
-        && !custom_target_dir(args)
-        && !args
-            .iter()
-            .take_while(|arg| arg.as_str() != "--")
-            .any(|arg| arg == "--config" || arg.starts_with("--config="))
+    ) || crate::remote_artifacts::test_no_run(args)
+}
+
+fn has_cargo_config(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--config" || arg.starts_with("--config="))
+}
+
+fn portable_darwin_command(args: &[String]) -> bool {
+    darwin_compile_only(args) && !custom_target_dir(args) && !has_cargo_config(args)
+}
+
+/// An inferred CLI flag would override Cargo's project or user target. Do not
+/// guess through included or unreadable configuration, or echo config values.
+fn cargo_target_unset(cwd: &Path, cargo_home: Option<&Path>) -> bool {
+    let dirs = cwd
+        .ancestors()
+        .map(|dir| dir.join(".cargo"))
+        .chain(cargo_home.map(Path::to_owned));
+    for dir in dirs {
+        // Cargo prefers the extensionless file when both exist.
+        for name in ["config", "config.toml"] {
+            let text = match std::fs::read_to_string(dir.join(name)) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+            };
+            let Ok(config) = toml::from_str::<toml::Table>(&text) else {
+                return false;
+            };
+            if config.contains_key("include")
+                || config.get("build").and_then(|b| b.get("target")).is_some()
+                || config
+                    .get("env")
+                    .and_then(|e| e.get("CARGO_BUILD_TARGET"))
+                    .is_some()
+            {
+                return false;
+            }
+            break;
+        }
+    }
+    true
+}
+
+/// Only change the hosted copy. Local selection or fallback must still run
+/// Cargo's original argv and use its ordinary native output directory.
+pub(crate) fn hosted_darwin_default(
+    args: &mut Vec<String>,
+    backend: Option<&Backend>,
+) -> anyhow::Result<Option<&'static str>> {
+    if !cfg!(target_os = "macos")
+        || std::env::var_os(ON_AGENT).is_some()
+        || crate::support::active()
+        || crate::hosted_worker::platform()? != "linux"
+    {
+        return Ok(None);
+    }
+    infer_darwin_target(
+        args,
+        backend,
+        std::env::consts::ARCH,
+        std::env::var_os("CARGO_BUILD_TARGET"),
+        || {
+            let home = std::env::var_os("CARGO_HOME")
+                .filter(|h| !h.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|h| h.join(".cargo")));
+            std::env::current_dir().is_ok_and(|cwd| cargo_target_unset(&cwd, home.as_deref()))
+        },
+    )
+}
+
+fn infer_darwin_target(
+    args: &mut Vec<String>,
+    backend: Option<&Backend>,
+    arch: &str,
+    env_target: Option<OsString>,
+    config_allows_default: impl FnOnce() -> bool,
+) -> anyhow::Result<Option<&'static str>> {
+    if backend != Some(&Backend::Hosted)
+        || !darwin_compile_only(args)
+        || crate::remote_artifacts::build_target(args).is_some()
+        || env_target.is_some_and(|t| !t.is_empty())
+    {
+        return Ok(None);
+    }
+    let target = match arch {
+        "aarch64" => "aarch64-apple-darwin",
+        "x86_64" => "x86_64-apple-darwin",
+        _ => anyhow::bail!("unknown macOS client architecture, pass an explicit --target"),
+    };
+    anyhow::ensure!(
+        !has_cargo_config(args)
+            && !args
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| a.starts_with("-C"))
+            && config_allows_default(),
+        "cannot infer a hosted macOS target with this Cargo configuration. Check build.target, remove --config or -C and pass an explicit --target"
+    );
+    args.insert(1, format!("--target={target}"));
+    Ok(Some(target))
+}
+
+pub(crate) fn report_darwin_default(target: Option<&str>) {
+    if let Some(target) = target {
+        eprintln!(
+            "justrust: hosted Linux, inferred --target {target} from this macOS client (pass --target to override)"
+        );
+    }
 }
 
 /// Also used by nested `remote` commands, which bypass the router. Native
-/// execution has its own preflight. No implicit target is forwarded to Linux.
+/// execution has its own preflight. No environment target is forwarded to Linux.
 pub(crate) fn validate_hosted_request(full: &[OsString]) -> anyhow::Result<()> {
     let command: Vec<_> = full
         .iter()
@@ -494,6 +600,7 @@ pub(crate) fn explicit_darwin_output(full: &[OsString]) -> anyhow::Result<Option
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    let inferred = hosted_darwin_default(&mut args, Some(&Backend::Hosted))?;
     if !crate::remote_artifacts::build_target(&args).is_some_and(crate::darwin_tools::supported) {
         return Ok(None);
     }
@@ -511,6 +618,7 @@ pub(crate) fn explicit_darwin_output(full: &[OsString]) -> anyhow::Result<Option
         .position(|arg| arg == "--")
         .unwrap_or(args.len());
     args.insert(end, output.worker_flag());
+    report_darwin_default(inferred);
     eprintln!("justrust: remote (hosted Linux, macOS release with client --target-dir)");
     match remote_build::run_remote_with_output("build", &args[1..], true, Some(&output))? {
         Ok(outcome) => Ok(Some(outcome.code)),
@@ -894,6 +1002,14 @@ fn reportable(why: &str) -> bool {
 /// Set by the remote agent on the builds it runs: they never route again.
 pub const ON_AGENT: &str = "JUSTRUST_ON_REMOTE_AGENT";
 
+fn target_unavailable(mode: Mode, error: anyhow::Error) {
+    if mode == Mode::Force {
+        eprintln!("justrust: {error}");
+        std::process::exit(1);
+    }
+    say_local(&error.to_string());
+}
+
 /// Route one agent-mode build. Returns when the build should run locally;
 /// otherwise runs it remotely and exits with its code.
 pub fn maybe_remote(full: &[OsString]) {
@@ -947,15 +1063,19 @@ pub fn maybe_remote(full: &[OsString]) {
         warm_if_up(full);
         return say_local(&why);
     }
-    let Some(args) = full
+    let Some(mut args) = full
         .iter()
         .map(|a| a.to_str().map(str::to_string))
         .collect::<Option<Vec<String>>>()
     else {
         return say_local("non-UTF-8 arguments");
     };
-    let Some(sub) = args.first() else { return };
     let backend = remote_backend::load();
+    let inferred = match hosted_darwin_default(&mut args, backend.as_ref()) {
+        Ok(target) => target,
+        Err(e) => return target_unavailable(m, e),
+    };
+    let Some(sub) = args.first() else { return };
     let is_ssh_backend = matches!(backend, Some(Backend::Ssh { .. }));
     let darwin = darwin_route(&args, backend.as_ref(), darwin_worker);
     if backend == Some(Backend::Hosted)
@@ -963,11 +1083,7 @@ pub fn maybe_remote(full: &[OsString]) {
         && let Err(e) =
             validate_hosted_target(&args, std::env::var_os("CARGO_BUILD_TARGET"), darwin)
     {
-        if m == Mode::Force {
-            eprintln!("justrust: {e}");
-            std::process::exit(1);
-        }
-        return say_local(&e.to_string());
+        return target_unavailable(m, e);
     }
     let forced_cross = m == Mode::Force
         && backend == Some(Backend::Hosted)
@@ -1098,6 +1214,7 @@ pub fn maybe_remote(full: &[OsString]) {
             }
         }
     };
+    report_darwin_default(inferred);
     eprintln!("justrust: remote ({reason})");
     let start = m == Mode::Force || matches!(backend, Backend::Hosted | Backend::Ssh { .. });
     match remote_build::run_remote(sub, &args[1..], start) {
@@ -1311,6 +1428,135 @@ mod tests {
     }
 
     #[test]
+    fn macos_hosted_defaults_send_compile_only_work_to_linux() {
+        for (arch, target) in [
+            ("aarch64", "aarch64-apple-darwin"),
+            ("x86_64", "x86_64-apple-darwin"),
+        ] {
+            for cmd in [
+                vec!["build", "--locked", "--bin", "jcode"],
+                vec!["build", "--release"],
+                vec!["check"],
+                vec!["clippy", "--", "-Dwarnings", "--target=ignored"],
+                vec!["test", "--locked", "--bin", "jcode", "--no-run"],
+                vec!["test", "--no-run", "--", "--config", "x", "--target", "y"],
+            ] {
+                let mut args = a(&cmd);
+                let inferred =
+                    infer_darwin_target(&mut args, Some(&Backend::Hosted), arch, None, || true)
+                        .unwrap();
+                assert_eq!(inferred, Some(target), "{cmd:?}");
+                assert_eq!(crate::remote_artifacts::build_target(&args), inferred);
+                let darwin = linux_darwin_route(&args);
+                assert_eq!(darwin, DarwinRoute::LinuxCross);
+                validate_hosted_target(&args, None, darwin).unwrap();
+                assert_eq!(routable_build_on(&args, darwin), cmd[0] == "build");
+                let os: Vec<_> = args.iter().map(OsString::from).collect();
+                let profile = if cmd.contains(&"--release") {
+                    "release"
+                } else {
+                    "debug"
+                };
+                assert_eq!(
+                    crate::slots::profile_dir(&os),
+                    Path::new(target).join(profile)
+                );
+                assert_eq!(args.remove(1), format!("--target={target}"));
+                assert_eq!(args, cmd);
+            }
+        }
+    }
+
+    #[test]
+    fn macos_defaults_never_replace_explicit_targets_or_request_native_tests() {
+        let hosted = Some(&Backend::Hosted);
+        let ssh = Backend::Ssh {
+            host: "unused".into(),
+            opts: vec![],
+        };
+        let unchanged = |cmd: &[&str], backend: Option<&Backend>, env: Option<OsString>| {
+            let mut args = a(cmd);
+            let inferred = infer_darwin_target(&mut args, backend, "aarch64", env, || {
+                panic!("unnecessary config lookup")
+            })
+            .unwrap();
+            assert_eq!(inferred, None);
+            assert_eq!(args, cmd);
+        };
+        for cmd in [
+            vec!["test"],
+            vec!["test", "--", "--no-run"],
+            vec!["run"],
+            vec!["zigbuild", "--release"],
+            vec!["build", "--target", "x86_64-unknown-linux-gnu"],
+            vec!["check", "--target=x86_64-apple-darwin"],
+            vec!["build", "--target=wasm32-unknown-unknown"],
+            vec!["test", "--no-run", "--target"],
+            vec!["build", "--target="],
+            vec!["check", "--target=a", "--target=b"],
+        ] {
+            unchanged(&cmd, hosted, None);
+        }
+        for backend in [None, Some(&Backend::Aws), Some(&ssh)] {
+            unchanged(&["build"], backend, None);
+        }
+        unchanged(&["build"], hosted, Some("x86_64-unknown-linux-gnu".into()));
+        unchanged(
+            &["check", "--target=aarch64-apple-darwin"],
+            hosted,
+            Some("wasm32-unknown-unknown".into()),
+        );
+    }
+
+    #[test]
+    fn macos_defaults_reject_uncertain_architecture_or_cargo_configuration() {
+        for (cmd, arch, clear) in [
+            (vec!["build"], "unknown", true),
+            (vec!["build"], "aarch64", false),
+            (
+                vec!["check", "--config=build.target='foo'"],
+                "aarch64",
+                true,
+            ),
+            (
+                vec!["test", "--no-run", "--config", "cfg.toml"],
+                "x86_64",
+                true,
+            ),
+            (vec!["clippy", "-C", "other"], "x86_64", true),
+        ] {
+            let mut args = a(&cmd);
+            let error =
+                infer_darwin_target(&mut args, Some(&Backend::Hosted), arch, None, || clear)
+                    .unwrap_err();
+            assert!(error.to_string().contains("explicit --target"));
+            assert_eq!(args, cmd);
+        }
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join(".cargo");
+        let home = root.path().join("cargo-home");
+        let cwd = root.path().join("member/subdir");
+        for dir in [&project, &home, &cwd] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let config = project.join("config.toml");
+        for text in [
+            "[build]\ntarget = 'x86_64-unknown-linux-gnu'",
+            "build.target = ['aarch64-apple-darwin']",
+            "env.CARGO_BUILD_TARGET = 'custom'",
+            "include = ['other.toml']",
+            "not valid TOML",
+        ] {
+            std::fs::write(&config, text).unwrap();
+            assert!(!cargo_target_unset(&cwd, Some(&home)), "{text}");
+        }
+        std::fs::write(&config, "[target.some-triple]\nlinker = 'cc'").unwrap();
+        assert!(cargo_target_unset(&cwd, Some(&home)));
+        std::fs::write(home.join("config"), "build.target = 'custom'").unwrap();
+        assert!(!cargo_target_unset(&cwd, Some(&home)));
+    }
+
+    #[test]
     fn linux_hosted_darwin_is_portable_for_compile_only_commands() {
         for target in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
             let flag = format!("--target={target}");
@@ -1431,7 +1677,7 @@ mod tests {
     }
 
     #[test]
-    fn hosted_routes_never_infer_or_merge_targets() {
+    fn hosted_routes_reject_environment_only_or_multiple_targets() {
         for target in [
             "x86_64-pc-windows-msvc",
             "aarch64-unknown-linux-gnu",
