@@ -12,8 +12,8 @@
 //!
 //! Recording costs one appended line (`~/.justrust/telemetry/queue.jsonl`).
 //! A detached background process (`justrust __bg`) sends the queue in
-//! batches to `{build}/telemetry` at most every few minutes and never delays
-//! or fails a build.
+//! batches to `{build}/telemetry` every few minutes or on authenticated build
+//! lifecycle changes, and never delays or fails a build.
 //!
 //! Off: `justrust telemetry off`, `JUSTRUST_NO_TELEMETRY=1`, or
 //! `DO_NOT_TRACK=1`. Turning it off deletes anything not yet sent.
@@ -1386,21 +1386,44 @@ fn retry_lifecycle_delivery(lifecycle: bool, attempt: usize, status: Option<&str
     lifecycle && attempt < 3 && status == Some("retry")
 }
 
+fn background_lock(lifecycle: bool) -> Option<std::fs::File> {
+    let h = paths::home().ok()?;
+    std::fs::create_dir_all(&h).ok()?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(h.join("bg.lock"))
+        .ok()?;
+    match f.try_lock() {
+        Ok(()) => return Some(f),
+        Err(std::fs::TryLockError::WouldBlock) if lifecycle => {}
+        Err(_) => return None,
+    }
+    // The owner can be finishing its last batch as a fast build exits. Only
+    // the detached lifecycle sender waits, and only while a new queue remains.
+    let d = dir()?;
+    for ms in [10, 20, 40, 80, 160, 320, 640] {
+        if !d.join("queue.jsonl").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        match f.try_lock() {
+            // Don't amplify retries or retry rejected credentials if the
+            // outgoing sender stopped with an unacknowledged batch.
+            Ok(()) => return (!d.join("sending.jsonl").exists()).then_some(f),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(_) => break,
+        }
+    }
+    None
+}
+
 /// `justrust __bg`: one at a time, lowest priority.
 pub fn background_main() -> ! {
     crate::sys::lower_priority();
-    let lock = paths::home().ok().and_then(|h| {
-        std::fs::create_dir_all(&h).ok()?;
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(h.join("bg.lock"))
-            .ok()?;
-        f.try_lock().is_ok().then_some(f)
-    });
-    if lock.is_some() {
-        let lifecycle = std::env::args().any(|a| a == "--telemetry-now");
+    let lifecycle = std::env::args().any(|a| a == "--telemetry-now");
+    if let Some(_lock) = background_lock(lifecycle) {
         if enabled() && (flush_due() || lifecycle) {
             // Drain events appended during the first POST too. Otherwise a short
             // build's terminal event can be stranded behind the active sender.
