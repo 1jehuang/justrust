@@ -37,7 +37,9 @@ The restricted macOS compatibility surface in src/darwin_cross/ uses public
 interface names and ABI facts checked against independent Rust consumers,
 including core-foundation-sys 0.8.7, core-graphics 0.24.0, core-graphics-types
 0.2.0, core-text 21.0.0, security-framework-sys 2.17.0 and
-system-configuration-sys 0.6.0 (MIT option). No Apple SDK is bundled.
+system-configuration-sys 0.6.0 (MIT option). Audio ABI facts checked against
+objc2-core-audio, objc2-core-audio-types and objc2-audio-toolbox 0.3.2 and
+their use by coreaudio-rs 0.11.3 and cpal 0.15.3. No Apple SDK is bundled.
 
 Copyright (c) 2012-2013 Mozilla Foundation
 Copyright 2013-2015 The Servo Project Developers

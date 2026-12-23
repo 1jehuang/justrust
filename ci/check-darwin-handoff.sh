@@ -84,6 +84,9 @@ case $1 in
       x86_64) cpu=x86_64 ;;
       *) exit 1 ;;
     esac
+    # Check the same ABI assertions and function signatures against Apple's SDK.
+    xcrun --sdk macosx clang -fsyntax-only -Werror=incompatible-function-pointer-types \
+      -mmacosx-version-min=12.3 -D"EXPECTED_CPU=__${cpu}__" -DCHECK_FRAMEWORK_HEADERS "$fixture/answer.c"
     path="$handoff/$cpu.jrlink"
     "$bin" macos-link inspect "$path"
     if JUSTRUST_LOCAL=off "$bin" macos-link finish "$path" --out blocked; then exit 1; fi
@@ -104,7 +107,7 @@ case $1 in
       xcrun vtool -show-build "$file" | grep -F 'minos 12.3'
     done
     otool -L "$handoff/$cpu.framework" | tee imports.txt
-    for name in CoreFoundation Security IOKit SystemConfiguration CoreGraphics Foundation; do
+    for name in CoreFoundation Security IOKit SystemConfiguration CoreGraphics CoreAudio AudioUnit Foundation; do
       grep -F "/$name.framework/" imports.txt
     done
     grep -F '/usr/lib/libobjc.A.dylib' imports.txt

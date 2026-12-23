@@ -19,7 +19,14 @@ fn main() {
     if cfg!(feature = "headers") {
         c.define("CHECK_FRAMEWORK_HEADERS", None);
         // CoreFoundation is already linked by the Rust framework feature.
-        for name in ["Security", "IOKit", "SystemConfiguration", "CoreGraphics"] {
+        for name in [
+            "Security",
+            "IOKit",
+            "SystemConfiguration",
+            "CoreGraphics",
+            "CoreAudio",
+            "AudioUnit",
+        ] {
             println!("cargo:rustc-link-lib=framework={name}");
         }
     }

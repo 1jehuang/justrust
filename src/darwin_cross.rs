@@ -53,6 +53,10 @@ fn configure(cmd: &mut Command, target: &str, root: &Path) {
     let key = target.replace('-', "_").to_ascii_uppercase();
     cmd.env(format!("CARGO_TARGET_{key}_LINKER"), root.join("rust-lld"))
         .env("SDKROOT", root)
+        // coreaudio-sys asks xcrun instead of reading SDKROOT. Give its
+        // bindgen invocation the same verified -isysroot as the linker,
+        // without changing global clang flags for other build scripts.
+        .env("COREAUDIO_SDK_PATH", root)
         .env("JUSTRUST_LINKER", "off");
 }
 
@@ -198,7 +202,16 @@ mod tests {
             vars[std::ffi::OsStr::new("CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER")],
             Some(root.join("rust-lld").as_os_str())
         );
-        assert_eq!(vars.len(), 3);
+        assert_eq!(vars.len(), 4);
+        assert_eq!(
+            vars[std::ffi::OsStr::new("COREAUDIO_SDK_PATH")],
+            Some(root.as_os_str())
+        );
+        for name in ["AudioUnit", "CoreAudio"] {
+            let dir = root.join(format!("System/Library/Frameworks/{name}.framework"));
+            assert!(dir.join(format!("Headers/{name}.h")).is_file());
+            assert!(dir.join(format!("{name}.tbd")).is_file());
+        }
         let fw = root.join("System/Library/Frameworks/CoreFoundation.framework");
         let tbd = fw.join("CoreFoundation.tbd");
         let api = fs::read_to_string(&tbd)?;
