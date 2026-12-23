@@ -71,18 +71,19 @@ without giving the maintainer your repository or credentials.
 
 ## Diagnose an SDK failure without rerunning the build
 
-On the machine that launched the build, run `justrust show RUN_ID`. Starting
-in v0.1.131, the text view also checks the last 256 KiB of a retained log for
-older, generically classified failures with an explicit macOS target. It reads
-stderr records locally. It does not change the original result, upload the
+On the machine that launched the build, run `justrust show RUN_ID`. For a
+generic failure with an explicit macOS target, the text view reads stderr
+from the end of the retained log locally (up to 512 KiB since v0.1.132,
+256 KiB in v0.1.131). It does not change the original result, upload the
 log, charge for a build or rerun build scripts. Share only the short SDK cause
 if you need help, not the full report or paths.
 
 - **Xcode tool or SDK not found:** on your Mac, check
   `xcrun --sdk macosx --show-sdk-path`. A build script that calls Xcode tools
   needs a native build on a Mac with those tools installed.
-- **SDK header not found:** if a dependency needs headers outside the hosted
-  subset, compile on a Mac with the required SDK. A link-only handoff is too late.
+- **SDK header not found:** for older AudioUnit failures, [update and rebuild](#rebuild-a-project-that-uses-core-audio).
+  If a dependency needs headers outside the hosted subset, compile on a Mac
+  with the required SDK. A link-only handoff is too late.
 - **Framework not found at link time:** check the framework name and search
   paths. If only the final link needs the SDK, see
   [finish on a trusted Mac](#compile-once-finish-only-what-needs-a-mac).

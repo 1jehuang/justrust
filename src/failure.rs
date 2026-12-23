@@ -337,7 +337,13 @@ fn classify(i: &Input) -> Option<Failure> {
     if i.tests_failed > 0 {
         return mk(Class::UserCode, "tests failed", None);
     }
-    if let Some(l) = i.lines.iter().find(|l| USAGE.iter().any(|u| l.contains(u))) {
+    // A stale profile override also says "did not match any packages".
+    // Cargo continued building, so don't let it hide a later script failure.
+    if let Some(l) = i
+        .lines
+        .iter()
+        .find(|l| !l.trim_start().starts_with("warning:") && USAGE.iter().any(|u| l.contains(u)))
+    {
         return mk(
             Class::UserCode,
             "cargo rejected the command",
@@ -439,6 +445,22 @@ mod tests {
     #[test]
     fn success_is_unclassified() {
         assert_eq!(run(0, "test", &["error: whatever"]), None);
+    }
+
+    #[test]
+    fn profile_warning_is_not_a_command_rejection() {
+        let warning =
+            "warning: profile package spec `unused` in profile `dev` did not match any packages";
+        let build = "error: failed to run custom build command for `dep`";
+        let usage = "error: package ID specification `missing` did not match any packages";
+        for (error, reason) in [
+            (build, "build script failed"),
+            (usage, "cargo rejected the command"),
+        ] {
+            let f = run(101, "build", &[warning, error]).unwrap();
+            assert_eq!(f.reason, reason);
+            assert_eq!(f.evidence.as_deref(), Some(error));
+        }
     }
 
     #[test]
