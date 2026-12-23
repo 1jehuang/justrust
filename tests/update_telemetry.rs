@@ -219,6 +219,49 @@ fn wait_for(f: impl Fn() -> bool) -> bool {
 }
 
 #[test]
+fn lifecycle_sender_hands_off_a_queued_run_after_lock_contention() {
+    let d = scratch("telemetry-handoff");
+    let (base, s) = serve();
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_justrust"));
+    for disable in [false, true] {
+        let home = d.join(if disable { "off" } else { "on" });
+        let queue = home.join("telemetry/queue.jsonl");
+        std::fs::create_dir_all(queue.parent().unwrap()).unwrap();
+        // The active sender already took its last queue snapshot. A fast build
+        // appends its summary before that sender drops the background lock.
+        let lock = std::fs::File::create(home.join("bg.lock")).unwrap();
+        lock.lock().unwrap();
+        std::fs::write(
+            &queue,
+            r#"{"kind":"run","data":{"exit":0,"target_kind":"macos_arm64"}}"#,
+        )
+        .unwrap();
+        let mut child = cmd(&bin, &home, &base)
+            .env("JUSTRUST_NO_UPDATE", "1")
+            .args(["__bg", "--telemetry-now"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "sender dropped the wakeup"
+        );
+        if disable {
+            std::fs::write(home.join("settings.json"), r#"{"telemetry":false}"#).unwrap();
+        }
+        drop(lock);
+        assert!(child.wait().unwrap().success());
+        let posts = s.posts.lock().unwrap();
+        assert_eq!(posts.len(), 1, "one delivery and none after opt-out");
+        assert!(posts[0].1.contains("macos_arm64"));
+        if !disable {
+            assert!(!queue.exists());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn telemetry_is_sent_in_the_background_and_stops_when_off() {
     let d = scratch("telemetry");
     let (base, s) = serve();
