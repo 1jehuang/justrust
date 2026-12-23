@@ -41,7 +41,36 @@ jobs:
       # Always use trusted default-branch code, never the triggering run's code.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      # Visuals are optional. Never backfill on manual posts, edits or reruns.
+      - name: Check release visuals
+        id: visual_checks
+        if: >-
+          github.run_attempt == '1' &&
+          ((github.event_name == 'release' && !github.event.release.draft &&
+            !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v')) ||
+           (github.event_name == 'workflow_run' && github.event.workflow_run.run_attempt == 1))
+        continue-on-error: true
+        timeout-minutes: 4
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-pil ffmpeg
+          /usr/bin/python3 -c 'import PIL; assert tuple(map(int, PIL.__version__.split(".")[:2])) >= (9, 2)'
+          ffmpeg -hide_banner -h encoder=libx264 | grep '^Encoder libx264 '
+          /usr/bin/python3 -m unittest -v scripts/test_release_metrics.py \
+            scripts/test_release_visuals.py scripts/test_publish_release_visuals.py
+      - name: Publish verified release visuals
+        id: publish_visuals
+        if: steps.visual_checks.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || github.event.workflow_run.head_branch }}
+        run: |
+          /usr/bin/python3 scripts/publish_release_visuals.py --tag "$TAG" \
+            --output "$RUNNER_TEMP/justrust-release-visuals" --publish
       - name: Post release notes if not already announced
         env:
           GH_TOKEN: ${{ github.token }}
@@ -57,5 +86,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          persist-credentials: false
       - run: python3 -m unittest -v scripts/test_post_discord_release.py
