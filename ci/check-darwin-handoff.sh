@@ -46,7 +46,7 @@ case $1 in
       cp "target/$target/release/darwin-smoke" "$handoff/$cpu.portable"
       "$bin" build "${args[@]}" --release --features=framework,headers,objc
       cp "target/$target/release/darwin-smoke" "$handoff/$cpu.framework"
-      "$bin" test "${args[@]}" --no-run --message-format=json > tests.jsonl
+      "$bin" test "${args[@]}" --features=framework,headers,objc --no-run --message-format=json > tests.jsonl
       harness=$(jq -ers '[.[] | select(.reason == "compiler-artifact" and .profile.test
         and .target.name == "darwin-smoke") | .executable] |
         if length == 1 then .[0] else error("expected one test executable") end' tests.jsonl)

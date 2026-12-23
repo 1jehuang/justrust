@@ -5,8 +5,11 @@ edition = "2021"
 
 [features]
 framework = []
-headers = ["framework"]
+headers = ["framework", "dep:ring"]
 objc = ["framework"]
+
+[dependencies]
+ring = { version = "0.17.14", optional = true }
 
 [build-dependencies]
 cc = "1"
