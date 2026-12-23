@@ -12,11 +12,17 @@ import argparse
 import json
 import os
 import re
+import secrets
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
+
+if __package__:
+    from . import release_assets as assets
+else:
+    import release_assets as assets
 
 
 DISCORD_LIMIT = 2_000
@@ -28,7 +34,6 @@ PLATFORM_BLOCK = re.compile(
     r"<!-- jcode-platform-availability:end -->\n?",
     flags=re.DOTALL,
 )
-VISUAL_BLOCK = re.compile(r"<!-- justrust-visual:start -->.*?<!-- justrust-visual:end -->", re.DOTALL)
 
 
 def announcement_marker(tag: str) -> str:
@@ -41,7 +46,7 @@ def already_announced(body: str, tag: str) -> bool:
 
 def release_notes_for_discord(body: str) -> str:
     body = PLATFORM_BLOCK.sub("\n", body)
-    body = VISUAL_BLOCK.sub("\n", body)
+    body = assets.BLOCK.sub("\n", body)
     body = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
     body = re.sub(
         r"(?im)^\s*(?:\*\*)?Full Changelog(?:\*\*)?:[^\n]*$", "", body
@@ -99,7 +104,7 @@ def is_client_change(files: list[dict[str, Any]]) -> bool:
     def shipped(path: str) -> bool:
         return (
             path.startswith("src/") and path.endswith(".rs")
-            or path in {"install.sh", "install.ps1", ".github/workflows/release.yml"}
+            or path in {"install.sh", "install.ps1", "ci/install-published-client.py", ".github/workflows/release.yml"}
             or path.startswith("scripts/install")
         )
     return any(
@@ -212,9 +217,10 @@ def fetch_release(*, repository: str, tag: str, token: str) -> dict[str, Any]:
 
 def discord_webhook_url(webhook_url: str) -> str:
     parts = urllib.parse.urlsplit(webhook_url)
-    query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
-    if not any(key == "wait" for key, _ in query):
-        query.append(("wait", "true"))
+    # Both multipart and text posts need a message ID to record delivery.
+    query = [(key, value) for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+             if key.lower() != "wait"]
+    query.append(("wait", "true"))
     return urllib.parse.urlunsplit(
         (
             parts.scheme,
@@ -226,24 +232,55 @@ def discord_webhook_url(webhook_url: str) -> str:
     )
 
 
-def post_to_discord(*, webhook_url: str, content: str) -> dict[str, Any]:
+def announcement_media(repository: str, tag: str, release: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return assets.discord_media(repository, tag, release, os.environ.get("JUSTRUST_RELEASE_VISUAL_DIR"))
+    except (OSError, RuntimeError, ValueError):
+        print("Release visual verification failed. Using text only.", file=sys.stderr)
+        return {}
+
+
+def multipart(payload: dict[str, Any], attachment: assets.Attachment) -> tuple[bytes, str]:
+    boundary = "----justrust-" + secrets.token_hex(16)
+    mime = {assets.PNG: "image/png", assets.MP4: "video/mp4"}[attachment.name]
+    payload["attachments"] = [attachment.metadata()]
+    data = b"".join([
+        f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\n'
+        'Content-Type: application/json\r\n\r\n'.encode(), json.dumps(payload).encode(),
+        f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="files[0]"; '
+        f'filename="{attachment.name}"\r\nContent-Type: {mime}\r\n\r\n'.encode(),
+        attachment.data, f'\r\n--{boundary}--\r\n'.encode(),
+    ])
+    return data, f"multipart/form-data; boundary={boundary}"
+
+
+def post_to_discord(
+    *, webhook_url: str, content: str, embeds: list[dict[str, Any]] | None = None,
+    attachment: assets.Attachment | None = None,
+) -> dict[str, Any]:
+    # Never allow release copy or commit subjects to ping channel members.
+    payload: dict[str, Any] = {"content": content, "allowed_mentions": {"parse": []}}
+    if embeds:
+        payload["embeds"] = embeds
+    if attachment:
+        data, mime = multipart(payload, attachment)
+    else:
+        data, mime = json.dumps(payload).encode("utf-8"), "application/json"
     request = urllib.request.Request(
-        discord_webhook_url(webhook_url),
-        data=json.dumps(
-            {
-                "content": content,
-                # Release notes are generated from commit subjects. Never let
-                # them turn @everyone or user-looking text into real mentions.
-                "allowed_mentions": {"parse": []},
-            }
-        ).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "justrust-release-bot/1.0",
-        },
+        discord_webhook_url(webhook_url), data=data,
+        headers={"Content-Type": mime, "User-Agent": "justrust-release-bot/1.0"},
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        result = json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as error:
+        # Only an explicit rejection permits a fresh request. A timeout or
+        # server error might follow a successful post. Never replay those.
+        if not (attachment or embeds) or error.code not in (400, 403, 413):
+            raise
+        error.close()
+        print("Discord rejected the release media. Sending text only.", file=sys.stderr)
+        return post_to_discord(webhook_url=webhook_url, content=content)
     if not result.get("id"):
         raise RuntimeError("Discord accepted the webhook but returned no message id")
     return result
@@ -289,6 +326,9 @@ def mark_release_announced(
 ) -> None:
     body = release.get("body") or ""
     marker = announcement_marker(tag)
+    if message_id and not re.fullmatch(r"[0-9]{1,22}", message_id):
+        # Still deduplicate the public post, but never insert arbitrary response text.
+        message_id = None
     message_marker = f"<!-- {MESSAGE_MARKER_PREFIX}:{tag}:{message_id} -->" if message_id else ""
     if marker in body and (not message_marker or message_marker in body):
         return
@@ -341,7 +381,9 @@ def announce_release(
             tag=tag, release_url=release["html_url"],
         )
     else:
-        message = post_to_discord(webhook_url=webhook_url, content=content)
+        message = post_to_discord(
+            webhook_url=webhook_url, content=content, **announcement_media(repository, tag, release),
+        )
     message_id = str(message["id"])
     print(f"{'Updated' if editing else 'Posted'} {tag} on Discord as message {message_id}")
 
@@ -349,6 +391,8 @@ def announce_release(
     # request was in flight is not overwritten with the initially fetched body.
     try:
         latest_release = fetch_release(repository=repository, tag=tag, token=token)
+        if latest_release.get("id") != release.get("id"):
+            raise RuntimeError("Release changed during announcement")
         mark_release_announced(
             repository=repository, release=latest_release, tag=tag, token=token, message_id=message_id
         )
@@ -375,6 +419,10 @@ def main() -> int:
         if args.preview:
             release = fetch_release(repository=repository, tag=tag, token=token)
             print(release_message(repository=repository, tag=tag, release=release, token=token))
+            if not args.edit_message_id and (media := announcement_media(repository, tag, release)):
+                if "attachment" in media:
+                    media = {"attachments": [media["attachment"].metadata()]}
+                print(json.dumps(media, ensure_ascii=False, indent=2))
             return 0
         webhook_url = required(os.environ.get("DISCORD_RELEASE_WEBHOOK"), "DISCORD_RELEASE_WEBHOOK")
         announce_release(

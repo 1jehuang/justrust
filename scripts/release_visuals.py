@@ -10,15 +10,12 @@ import tempfile
 
 if __package__:
     from . import post_discord_release as discord
-    from .release_metrics import load_recipe, multiple, value
+    from .release_assets import REPOSITORY as REPO, PNG as POSTER, MP4 as MOVIE
+    from .release_metrics import load_recipe, multiple, sample, value
 else:
     import post_discord_release as discord
-    from release_metrics import load_recipe, multiple, value
-
-
-REPO = '1jehuang/justrust'
-POSTER = 'justrust-update.png'
-MOVIE = 'justrust-update.mp4'
+    from release_assets import REPOSITORY as REPO, PNG as POSTER, MP4 as MOVIE
+    from release_metrics import load_recipe, multiple, sample, value
 
 
 def highlights(notes: str) -> list[str]:
@@ -44,9 +41,9 @@ def highlights(notes: str) -> list[str]:
         # GitHub's generated PR attribution is not part of the change itself.
         point = re.sub(rf' by @[\w-]+ in https://github\.com/{REPO}/pull/[0-9]+$', '', line)
         point = ' '.join(point.replace('`', '').split())
-        if (not 1 <= len(point) <= 115 or point in items
-                or not re.fullmatch(r"(?:--)?[a-zA-Z0-9][a-zA-Z0-9 ',.:_+()&%?!·’/\-]*", point)
-                or re.search(r'\b(?:sk-|Bearer |www\.|gh[pousr]_|github_pat_)|://|\.\./|\S{38,}', point, re.I)
+        if (not 1 <= len(point) <= 140 or point in items
+                or not re.fullmatch(r"(?:--)?[a-zA-Z0-9][a-zA-Z0-9 ',.:;_+()&%?!·’/\-]*", point)
+                or re.search(r'\b(?:sk-|Bearer |www\.|gh[pousr]_|github_pat_)|://|\.\./|\S{38,}|&\w+;', point, re.I)
                 or re.search(r'\d *(?:x\b|times\b|%)', point, re.I)
                 or re.match(r'release (?:justrust )?v?\d+\.', point, re.I)):
             continue
@@ -62,10 +59,8 @@ def caption(recipe: dict) -> str:
     unit = recipe['unit']
     rows = [f"{row['label']}: {value(row['before'], unit)} to {value(row['after'], unit)} "
             f"({multiple(row, unit)})." for row in recipe['metrics']]
-    runs = recipe['runs']
-    sample = '1 run' if runs == 1 else f"{recipe['statistic']} of {runs} runs"
     return (f"{recipe['title']}. {recipe['before']} vs {recipe['after']}. "
-            f"{' '.join(rows)} {recipe['method']} · {sample} per side.")
+            f"{' '.join(rows)} {recipe['method']} · {sample(recipe)}.")
 
 
 def markdown(tag: str, recipe: dict | None, items: list[str]) -> str:

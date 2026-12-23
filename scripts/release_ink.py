@@ -77,14 +77,27 @@ def _wheel(side):
     return paper.resize((side, side), Image.Resampling.LANCZOS).point(lambda p: 255 - 2.15 * (255-p))
 
 
+def _wrap(item, columns):
+    # Find the narrowest line length that retains the same line count. This
+    # keeps the last word from sitting alone with a large gap beside it.
+    wrap = textwrap.TextWrapper(width=columns, break_long_words=False, break_on_hyphens=False)
+    lines = wrap.wrap(item)
+    while len(lines) > 1 and wrap.width > len(item) // len(lines):
+        wrap.width -= 1
+        balanced = wrap.wrap(item)
+        if len(balanced) > len(lines):
+            break
+        lines = balanced
+    return lines
+
+
 def _layout(items, width):
     # Keep complete points in priority order. If three are unusually long,
     # give two enough room rather than clipping a sentence or shrinking the type.
     while items:
         for size in range(47 if len(items) == 1 else 39, 26, -1):
             columns = int(width * 2 / font(size, False).getlength('M'))
-            lines = [textwrap.wrap(item, columns, break_long_words=False, break_on_hyphens=False)
-                     for item in items]
+            lines = [_wrap(item, columns) for item in items]
             height = sum(map(len, lines)) * (size + 10) + (len(lines) - 1) * 32
             if height <= 428 and all(len(line) <= columns for point in lines for line in point):
                 return size, lines, height
@@ -136,10 +149,8 @@ def chart(tag, recipe, *, race=False):
     rows = recipe['metrics']
     unit = recipe['unit']
     count = len(rows)
-    runs = recipe['runs']
-    sample = '1 run per side' if runs == 1 else f"{recipe['statistic']} of {runs} runs per side"
     text(page, 200, 65, 'justrust ' + tag, 32, 485, color=MUTED)
-    text(page, RIGHT, 65, sample, 29, 515, anchor='rm', color=MUTED)
+    text(page, RIGHT, 65, metrics.sample(recipe), 29, 515, anchor='rm', color=MUTED)
     text(page, 200, 119, recipe['title'], 46, RIGHT-200, bold=True)
     for y in (170, 608):
         pen.line((46, 2*y, 2514, 2*y), RULE, 3)

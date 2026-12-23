@@ -8,6 +8,11 @@ from pathlib import Path
 import re
 import stat
 
+if __package__:
+    from .release_assets import STABLE_TAG
+else:
+    from release_assets import STABLE_TAG
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TIMES = ("ns", "µs", "ms", "s")
@@ -16,7 +21,6 @@ COSTS = ("B", "KB", "KiB", "MB", "MiB", "GB", "GiB", "requests", "allocations",
          "instructions", "cycles", "syscalls")
 _FIELDS = {"title", "method", "before", "after", "unit", "statistic", "runs", "graphic",
            "evidence", "metrics"}
-_TAG = re.compile(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 
 
 def _public_text(fields, key, maximum, minimum=1):
@@ -100,7 +104,7 @@ def _json_float(token):
 
 def load_recipe(tag: str) -> dict | None:
     """Only an absent recipe is optional. Never follow a link out of the checkout."""
-    if not isinstance(tag, str) or len(tag) > 250 or not _TAG.fullmatch(tag):
+    if not isinstance(tag, str) or len(tag) > 250 or not STABLE_TAG.fullmatch(tag):
         raise ValueError("Expected a canonical stable tag such as v0.1.133")
     path = ROOT / "changelog" / "visuals" / f"{tag}.json"
     try:
@@ -119,6 +123,11 @@ def load_recipe(tag: str) -> dict | None:
         raise ValueError("Invalid release measurement JSON") from exc
     validate(recipe)
     return recipe
+
+
+def sample(recipe: dict) -> str:
+    runs = recipe['runs']
+    return '1 run per side' if runs == 1 else f"{recipe['statistic']} of {runs} runs per side"
 
 
 def value(number, unit: str) -> str:
