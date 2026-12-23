@@ -1,4 +1,5 @@
 use super::*;
+use base64::prelude::*;
 use clap::Parser;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read};
@@ -235,6 +236,7 @@ fn artifact_is_verified_and_installed_once() {
 struct Request {
     line: String,
     body: Vec<u8>,
+    metadata: Option<Value>,
 }
 
 fn client(base: &str) -> Result<Client> {
@@ -273,7 +275,16 @@ fn fixture(replies: Vec<(u16, String)>) -> (Client, JoinHandle<Vec<Request>>) {
                 headers["x-justrust-client-version"],
                 env!("CARGO_PKG_VERSION")
             );
-            assert_eq!(headers["content-type"], "application/json");
+            let metadata = headers.get("x-justrust-mac-job").map(|h| {
+                assert_eq!(headers["content-type"], "application/octet-stream");
+                serde_json::from_slice(&BASE64_STANDARD.decode(h).unwrap()).unwrap()
+            });
+            if metadata.is_none() {
+                assert_eq!(headers["content-type"], "application/json");
+            }
+            if line.starts_with("GET /v1/build/macos/jobs ") {
+                assert_eq!(headers["x-justrust-mac-snapshot"], "2");
+            }
             let length = headers
                 .get("content-length")
                 .map_or(0, |s| s.parse().unwrap());
@@ -282,6 +293,7 @@ fn fixture(replies: Vec<(u16, String)>) -> (Client, JoinHandle<Vec<Request>>) {
             requests.push(Request {
                 line: line.trim().to_owned(),
                 body,
+                metadata,
             });
             if status != 0 {
                 write!(socket, "HTTP/1.1 {status} test\r\nContent-Type: application/json\r\nLocation: /never\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
@@ -294,8 +306,7 @@ fn fixture(replies: Vec<(u16, String)>) -> (Client, JoinHandle<Vec<Request>>) {
 
 #[test]
 fn authenticated_request_replay_and_recovery() {
-    let policy =
-        json!({"schema":1, "target":TARGET, "provider":"nomac", "policy_sha256":"b".repeat(64)});
+    let policy = json!({"schema":1, "snapshot":2, "target":TARGET, "provider":"nomac", "policy_sha256":"b".repeat(64)});
     let mut failed = state();
     failed["state"] = json!("failed");
     failed["exit_code"] = json!(101);
@@ -313,18 +324,19 @@ fn authenticated_request_replay_and_recovery() {
     ]);
     let policy = api.preflight().unwrap();
     assert_eq!(policy, "b".repeat(64));
+    let bytes = vec![0xfe; (3 << 20) + 1];
     let request = Submission {
-        schema: 1,
+        schema: 2,
         id: ID,
         operation: Operation::Test,
         package: None,
         bin: None,
         features: &["feat".into()],
         source_sha256: &"a".repeat(64),
-        source_base64: "dGVzdA==".into(),
+        source_size: bytes.len(),
         policy_sha256: &policy,
     };
-    let job = api.submit(&request).unwrap();
+    let job = api.submit(&request, &bytes).unwrap();
     job.validate(ID, Some((Operation::Test, request.source_sha256)))
         .unwrap();
     let status = api.job(ID, Action::Status).unwrap();
@@ -336,12 +348,13 @@ fn authenticated_request_replay_and_recovery() {
     }
     api.download(ID).unwrap();
     let requests = server.join().unwrap();
-    assert_eq!(requests[1].body, requests[2].body);
+    assert!(requests[1].body == bytes && requests[2].body == bytes);
+    assert_eq!(requests[1].metadata, requests[2].metadata);
     assert_eq!(
-        serde_json::from_slice::<Value>(&requests[1].body).unwrap(),
-        json!({
-            "schema":1,"id":ID,"operation":"test","package":null,"bin":null,"features":["feat"],
-            "source_sha256":"a".repeat(64),"source_base64":"dGVzdA==","policy_sha256":policy,
+        requests[1].metadata.as_ref().unwrap(),
+        &json!({
+            "schema":2,"id":ID,"operation":"test","package":null,"bin":null,"features":["feat"],
+            "source_sha256":"a".repeat(64),"source_size":bytes.len(),"policy_sha256":policy,
         })
     );
     for (req, (method, suffix)) in requests.iter().zip([
@@ -383,7 +396,8 @@ fn refuse_untrusted_endpoints_redirects_and_raw_error_bodies() {
     let error = json!({"error":{"code": "denied", "message":format!("{KEY} sensitive text")}});
     for (status, body) in [
         (307, error.to_string()), (403, error.to_string()), (200, error.to_string()),
-        (200, "x".repeat(4097)), (200, json!({"schema":1, "target":TARGET, "provider":"other", "policy_sha256":"b".repeat(64)}).to_string()),
+        (200, "x".repeat(4097)), (200, json!({"schema":1, "snapshot":2, "target":TARGET, "provider":"other", "policy_sha256":"b".repeat(64)}).to_string()),
+        (200, json!({"schema":1,"target":TARGET,"provider":"nomac","policy_sha256":"b".repeat(64)}).to_string()),
     ] {
         let (api, server) = fixture(vec![(status, body)]);
         let message = format!("{:#}", api.preflight().unwrap_err());

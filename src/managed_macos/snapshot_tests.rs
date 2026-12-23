@@ -1,7 +1,34 @@
 use super::*;
 use flate2::read::GzDecoder;
-use serde_json::json;
 use std::fs;
+
+fn unpack(snapshot: &Snapshot) -> Vec<(String, bool, Vec<u8>)> {
+    let mut decoder = GzDecoder::new(snapshot.gzip.as_slice());
+    let mut magic = [0; 4];
+    decoder.read_exact(&mut magic).unwrap();
+    assert_eq!(&magic, b"JRM2");
+    let mut entries = Vec::new();
+    loop {
+        let mut len = [0; 2];
+        decoder.read_exact(&mut len).unwrap();
+        let len = u16::from_be_bytes(len);
+        if len == 0 {
+            break;
+        }
+        let mut flags = [0];
+        let mut size = [0; 4];
+        decoder.read_exact(&mut flags).unwrap();
+        assert!(flags[0] <= 1);
+        decoder.read_exact(&mut size).unwrap();
+        let mut path = vec![0; len as usize];
+        let mut bytes = vec![0; u32::from_be_bytes(size) as usize];
+        decoder.read_exact(&mut path).unwrap();
+        decoder.read_exact(&mut bytes).unwrap();
+        entries.push((String::from_utf8(path).unwrap(), flags[0] == 1, bytes));
+    }
+    assert_eq!(decoder.read(&mut magic).unwrap(), 0);
+    entries
+}
 
 fn project() -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
@@ -45,22 +72,16 @@ fn current_regular_bytes_only_and_exact_digest() {
     let capture = || pack(root, Some("synthetic-key"), listing.as_bytes()).unwrap();
     let snapshot = capture();
     assert_eq!(snapshot.paths, ["Cargo.toml", "Cargo.lock", "ünicode file"]);
-    let mut json = Vec::new();
-    GzDecoder::new(snapshot.gzip.as_slice())
-        .read_to_end(&mut json)
-        .unwrap();
-    assert_eq!(snapshot.expanded, json.len());
+    assert_eq!(snapshot.expanded, 11);
     assert_eq!(snapshot.sha256, sha256(&snapshot.gzip));
     assert_eq!(snapshot.gzip, capture().gzip);
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&json).unwrap(),
-        json!({
-            "schema":1, "files":[
-                {"path":"Cargo.toml","executable":false,"data":"W3BhY2thZ2Vd"},
-                {"path":"Cargo.lock","executable":false,"data":""},
-                {"path":"ünicode file","executable":false,"data":"AP4="}
-            ]
-        })
+        unpack(&snapshot),
+        [
+            ("Cargo.toml".into(), false, b"[package]".to_vec()),
+            ("Cargo.lock".into(), false, vec![]),
+            ("ünicode file".into(), false, vec![0, 0xfe])
+        ]
     );
     fs::write(root.join("ünicode file"), "edited").unwrap();
     assert_ne!(snapshot.sha256, capture().sha256);
@@ -87,9 +108,7 @@ fn never_open_symlink_ancestors_or_send_hardlinks() {
     .unwrap();
     let snapshot = pack(dir.path(), Some("synthetic-key"), listing.as_bytes()).unwrap();
     assert_eq!(snapshot.paths, ["Cargo.toml", "Cargo.lock"]);
-    let payload: serde_json::Value =
-        serde_json::from_reader(GzDecoder::new(snapshot.gzip.as_slice())).unwrap();
-    assert_eq!(payload["files"][0]["executable"], true);
+    assert!(unpack(&snapshot)[0].1);
 }
 
 #[test]
@@ -118,12 +137,7 @@ fn path_collisions_unsafe_names_and_missing_lock_are_rejected() {
         ["foo", "foo/bar"],
         ["x", "x"],
     ] {
-        let names = pair.map(|path| Entry {
-            path,
-            executable: false,
-            data: String::new(),
-        });
-        assert!(check_names(&names).is_err());
+        assert!(check_paths(pair.into(), "Mac snapshot").is_err());
     }
     for unsafe_entry in ["100644 f 0\t../bad", "100644 f 2\tunmerged"] {
         assert!(
@@ -149,11 +163,72 @@ fn reject_embedded_credentials_and_oversize_snapshots() {
     }
     File::create(&path)
         .unwrap()
-        .set_len((MAX_JSON / 4 * 3) as u64)
+        .set_len(MAX_SOURCE as u64)
         .unwrap();
-    assert!(capture().err().unwrap().to_string().contains("16 MiB"));
+    assert!(capture().err().unwrap().to_string().contains("64 MiB"));
+    fs::write(dir.path().join(".justrustignore"), "/tracked\n").unwrap();
+    assert_eq!(capture().unwrap().paths, ["Cargo.toml", "Cargo.lock"]);
+    fs::write(dir.path().join(".justrustignore"), "/tracked\nCargo.lock\n").unwrap();
+    assert!(capture().err().unwrap().to_string().contains("Cargo.lock"));
+    fs::write(dir.path().join(".justrustignore"), [0xff]).unwrap();
+    assert!(capture().is_err());
+}
+
+#[test]
+fn inert_scanner_literals_never_mask_credentials() {
+    let (dir, mut listing) = project();
+    listing.push_str("100644 f 0\tscanner.rs\0");
+    let path = dir.path().join("scanner.rs");
+    let capture = || pack(dir.path(), Some("synthetic-key"), listing.as_bytes());
+    for fragment in [
+        r#"write("-----BEGIN PRIVATE KEY-----").unwrap()"#,
+        r#"format!("-----BEGIN {kind}PRIVATE KEY-----")"#,
+        r#""-----BEGIN PRIVATE KEY-----","#,
+        r"|-----BEGIN (RSA|EC|DSA) PRIVATE KEY-----|",
+        r"/-----BEGIN (?:RSA |EC )?PRIVATE KEY-----[\s\S]*?-----END /",
+    ] {
+        fs::write(&path, fragment).unwrap();
+        assert_eq!(unpack(&capture().unwrap())[2].2, fragment.as_bytes());
+    }
+    for suspect in [
+        r#"write("-----BEGIN PRIVATE KEY-----"); write("-----END PRIVATE KEY-----")"#.to_owned(),
+        format!(
+            r#"write("-----BEGIN PRIVATE KEY-----"); "{}""#,
+            "A".repeat(48)
+        ),
+    ] {
+        fs::write(&path, suspect).unwrap();
+        assert!(capture().is_err());
+    }
+    let scanner = r##"if text.contains("-----BEGIN ") {
+        let re = r"(?s)-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----.*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----";
+        let dummy = "-----BEGIN PRIVATE KEY-----\nnot-material\n-----END PRIVATE KEY-----\n";
+    }"##;
+    fs::write(&path, scanner).unwrap();
+    assert_eq!(unpack(&capture().unwrap())[2].2, scanner.as_bytes());
+    for key in [
+        "synthetic-key",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----\r\n",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        "\"-----BEGIN PRIVATE KEY-----\nnot-material\n-----END PRIVATE KEY-----\n\"",
+        r#""-----BEGIN PRIVATE KEY-----\nYWJjZA==\n-----END PRIVATE KEY-----\n""#,
+        r#""-----BEGIN PRIVATE KEY-----\nnot-material\n-----END RSA PRIVATE KEY-----\n""#,
+    ] {
+        for text in [format!("{scanner}\n{key}"), format!("{key}\n{scanner}")] {
+            fs::write(&path, text).unwrap();
+            assert!(capture().err().unwrap().to_string().contains("credential"));
+        }
+    }
+}
+
+#[test]
+fn large_incompressible_tracked_source_round_trips() {
+    let (dir, mut listing) = project();
+    listing.push_str("100644 f 0\ttracked\0");
     let mut word = 1_u32;
-    let random: Vec<_> = (0..MAX_GZIP + 65536)
+    let random: Vec<_> = (0..(3 << 20) + 1)
         .map(|_| {
             word ^= word << 13;
             word ^= word >> 17;
@@ -161,8 +236,11 @@ fn reject_embedded_credentials_and_oversize_snapshots() {
             word as u8
         })
         .collect();
-    fs::write(&path, random).unwrap();
-    assert!(capture().err().unwrap().to_string().contains("2 MiB"));
+    fs::write(dir.path().join("tracked"), &random).unwrap();
+    let snapshot = pack(dir.path(), None, listing.as_bytes()).unwrap();
+    assert!(snapshot.gzip.len() > 2 << 20);
+    assert!(unpack(&snapshot)[2].2 == random);
+    assert_eq!(snapshot.sha256, sha256(&snapshot.gzip));
 }
 
 const XCODE_PROJECT: &str = "Demo App.xcodeproj";
@@ -310,17 +388,7 @@ fn xcode_rejects_credentials_and_invalid_or_colliding_paths() {
         assert!(err.contains("credential") && !err.contains(data));
     }
     // Inject invalid index records portably, including on case-insensitive hosts.
-    let pack = |listing: &[u8]| {
-        pack_project(
-            root,
-            None,
-            listing,
-            Project::Xcode {
-                manifest: PBX,
-                rules: "",
-            },
-        )
-    };
+    let pack = |listing: &[u8]| pack_xcode(root, None, listing, PBX, "");
     let valid = format!("100644 a 0\t{PBX}\0");
     let mut invalid = valid.as_bytes().to_vec();
     invalid.extend_from_slice(b"100644 f 0\tbad\xff\0");
