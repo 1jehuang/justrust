@@ -142,12 +142,31 @@ pub(crate) fn forwarded_env(
     if lookup("CARGO_BUILD_RUSTC_WRAPPER").as_deref() == Some("") {
         env.push(("CARGO_BUILD_RUSTC_WRAPPER".into(), String::new()));
     }
+    env.extend(crate::buildd::worker_opt_out(lookup));
     env
 }
 
 #[cfg(test)]
 mod platform_env_tests {
     use super::forwarded_env;
+
+    #[test]
+    fn prebuild_opt_out_never_enables_or_disables_the_worker_daemon() {
+        let expected = [("JUSTRUST_BUILDD_PREBUILD".to_owned(), "0".to_owned())];
+        for key in ["JUSTRUST_BUILDD", "JUSTRUST_BUILDD_PREBUILD"] {
+            for value in ["0", "false", "off"] {
+                let env = forwarded_env(|name| (name == key).then(|| value.to_owned()));
+                assert_eq!(env, expected, "{key}={value}");
+            }
+            for value in ["1", "true", "on", "", "other"] {
+                assert!(forwarded_env(|name| (name == key).then(|| value.to_owned())).is_empty());
+            }
+        }
+        assert_eq!(
+            forwarded_env(|name| name.starts_with("JUSTRUST_BUILDD").then(|| "0".to_owned())),
+            expected
+        );
+    }
 
     #[test]
     fn llvm_provisioning_opt_in_is_not_sdk_license_consent() {
