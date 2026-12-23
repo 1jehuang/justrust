@@ -385,6 +385,12 @@ fn plan(real: &Path, args: &[OsString]) -> Option<Plan> {
         explain.push(format!("{name} {v}"));
     };
     field("scheme", SCHEME);
+    if local {
+        // Previous local entries could associate new rerun-if-changed
+        // bytes with stdout from a script that read the preceding version.
+        // Keep registry and shared prebuild keys unchanged.
+        field("admission", "local-script-stable-inputs-v1");
+    }
     if norm.split_target {
         field("layout", "cargo-split-target-v1");
     }
@@ -622,38 +628,80 @@ fn system_stamp() -> String {
     s
 }
 
+// A build script declares its inputs on stdout, after it may have read
+// them. Check after signing: a changed file cannot certify older output.
+// A mirror can restore the original mtime, so check inode change time too.
+fn predates_script(path: &Path, started: f64) -> Option<()> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    if m.file_type().is_symlink() || crate::sys::mtime_f64(&m) >= started {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let changed = m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9;
+        if changed >= started {
+            return None;
+        }
+    }
+    Some(())
+}
+
 /// Signature of a `rerun-if-changed` path. Files inside `CARGO_HOME`
 /// (extracted registry crates, git checkouts) are immutable once written, so
 /// size and mtime stand in for content. Directories cover every file below.
 fn input_sig(path: &Path, cargo_home: &Path) -> Option<String> {
+    input_sig_at(path, cargo_home, None)
+}
+
+fn input_sig_at(path: &Path, cargo_home: &Path, started: Option<f64>) -> Option<String> {
     // Follows symlinks: the target's content is what the script reads.
     let m = std::fs::metadata(path).ok()?;
     if m.is_dir() {
+        // Directory symlinks could recurse into their own ancestor.
+        if std::fs::symlink_metadata(path).ok()?.is_symlink() {
+            return None;
+        }
         let mut h = H128::new();
         h.field(b"dir");
         let mut stack = vec![path.to_path_buf()];
         let mut files = Vec::new();
         while let Some(d) = stack.pop() {
-            for e in std::fs::read_dir(&d).ok()?.flatten() {
+            for e in std::fs::read_dir(&d).ok()? {
+                let e = e.ok()?;
                 let p = e.path();
                 match e.file_type().ok()? {
                     t if t.is_dir() => stack.push(p),
                     _ => files.push(p),
                 }
             }
+            // Check additions and removals as well as the files that
+            // remain. A new empty directory must not certify an old run.
+            if let Some(start) = started {
+                predates_script(&d, start)?;
+            }
         }
         files.sort();
         for f in files {
             h.field(f.strip_prefix(path).ok()?.to_str()?.as_bytes());
-            h.field(input_sig(&f, cargo_home)?.as_bytes());
+            h.field(input_sig_at(&f, cargo_home, started)?.as_bytes());
         }
         return Some(h.hex());
     }
-    if in_cargo_home(path, cargo_home) && !std::fs::symlink_metadata(path).ok()?.is_symlink() {
-        let (s, ns) = crate::sys::mtime(&m);
-        return Some(format!("m:{}:{s}.{ns}", m.len()));
+    if !m.is_file() {
+        return None;
     }
-    depcache::file_hash(path, false)
+    let sig =
+        if in_cargo_home(path, cargo_home) && !std::fs::symlink_metadata(path).ok()?.is_symlink() {
+            let (s, ns) = crate::sys::mtime(&m);
+            format!("m:{}:{s}.{ns}", m.len())
+        } else {
+            depcache::file_hash(path, false)?
+        };
+    if let Some(start) = started {
+        predates_script(path, start)?;
+    }
+    Some(sig)
 }
 
 /// Inside the cargo home, including its `registry`/`git` dirs by their
@@ -731,7 +779,12 @@ impl Plan {
         Some(meta)
     }
 
+    #[cfg(test)]
     fn store(&self, stdout: &[u8], stderr: &[u8], wall: f64) -> Option<()> {
+        self.store_since(stdout, stderr, wall, paths::now())
+    }
+
+    fn store_since(&self, stdout: &[u8], stderr: &[u8], wall: f64, started: f64) -> Option<()> {
         let stdout = std::str::from_utf8(stdout).ok()?;
         let stderr = std::str::from_utf8(stderr).ok()?;
         let (changed, env_names) = directives(stdout);
@@ -761,7 +814,7 @@ impl Plan {
             if abs.starts_with(&self.norm.target) {
                 return None;
             }
-            let sig = input_sig(&abs, &self.cargo_home)?;
+            let sig = input_sig_at(&abs, &self.cargo_home, self.local.then_some(started))?;
             let np = self.norm.norm(&p);
             h.field(np.as_bytes());
             h.field(sig.as_bytes());
@@ -1201,7 +1254,7 @@ pub fn main(real: PathBuf, args: Vec<OsString>) -> ! {
         Err(_) => std::process::exit(1),
     };
     if status.success() {
-        let _ = plan.store(&out, &err, wall);
+        let _ = plan.store_since(&out, &err, wall, start);
     }
     if let Some(code) = status.code() {
         std::process::exit(code);
@@ -1509,6 +1562,68 @@ mod tests {
         p.store(ok, b"", 1.0).unwrap();
         assert!(p.restore().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_script_must_not_sign_a_newer_input_with_an_older_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("pkg");
+        let profile = root.join("t/debug");
+        let out_dir = profile.join("build/pkg-1/out");
+        let input = src.join("data/sub/in.txt");
+        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let plan = Plan {
+            real: root.join("real"),
+            base: "e".repeat(32),
+            root: root.join("cache"),
+            norm: Norm::new(&profile).unwrap(),
+            out_dir,
+            cwd: src,
+            cargo_home: root.join("no-cargo-home"),
+            hermetic: false,
+            local: true,
+            private: Vec::new(),
+        };
+        let output = b"cargo:rerun-if-changed=data/sub/in.txt\ncargo:rustc-env=VERSION=1\n";
+        let tree = b"cargo:rerun-if-changed=data\ncargo:rustc-env=VERSION=1\n";
+        std::fs::write(&input, "1").unwrap();
+        #[cfg(unix)]
+        let original = std::fs::metadata(&input).unwrap().modified().unwrap();
+        let started = paths::now();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&input, "2").unwrap();
+        let stale = |out: &[u8]| plan.store_since(out, b"", 7.0, started);
+        assert!(stale(output).is_none());
+        assert!(stale(tree).is_none());
+        #[cfg(unix)]
+        {
+            // rsync can restore mtime and a same-size write can keep the inode.
+            std::fs::File::options()
+                .write(true)
+                .open(&input)
+                .unwrap()
+                .set_modified(original)
+                .unwrap();
+            assert!(stale(output).is_none());
+            assert!(stale(tree).is_none());
+        }
+        assert!(!plan.manifest().exists());
+        assert!(plan.restore().is_none());
+        let fresh = b"cargo:rerun-if-changed=data\ncargo:rustc-env=VERSION=2\n";
+        let stable = paths::now();
+        plan.store_since(fresh, b"", 7.0, stable).unwrap();
+        assert!(plan.restore().is_some());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::remove_file(&input).unwrap();
+        assert!(plan.store_since(fresh, b"", 7.0, stable).is_none());
+        assert!(plan.restore().is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("..", &input).unwrap();
+            assert!(input_sig(&plan.cwd.join("data"), &plan.cargo_home).is_none());
+        }
     }
 
     #[test]
