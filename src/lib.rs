@@ -45,6 +45,8 @@ mod linker;
 mod live;
 mod localcache;
 mod log_journal;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod mac_warm;
 mod macos_link;
 mod managed_macos;
 mod mcp;
@@ -947,6 +949,8 @@ fn agent(sub: &str, args: Vec<OsString>) -> ! {
     }
     let mut full = vec![OsString::from(sub)];
     full.extend(args);
+    #[cfg(target_os = "macos")]
+    mac_warm::request(&full);
     // Only a direct foreground request can participate. Resolve the approval
     // before reusing an old test verdict or asking a speculative daemon.
     if route_mode != Some("auto") {
@@ -1072,6 +1076,11 @@ pub fn main() -> anyhow::Result<()> {
                 .unwrap_or_default(),
         ),
         Some(buildd::DAEMON_ARG) => buildd::daemon_main(),
+        #[cfg(target_os = "macos")]
+        Some(mac_warm::ARG) => {
+            mac_warm::watch();
+            return Ok(());
+        }
         Some(telemetry::BG_ARG) => telemetry::background_main(),
         Some(remote_hosted::EVENT_SENDER_ARG) => remote_hosted::event_sender_main(),
         Some(records_queue::ARG) => records_queue::sender_main(),
@@ -1136,6 +1145,8 @@ pub fn main() -> anyhow::Result<()> {
     }
     telemetry::install_panic_hook();
     if name == "cargo" {
+        #[cfg(target_os = "macos")]
+        mac_warm::request(&[]);
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
         // Agents reach justrust through the `cargo` shim too (wrapper
         // scripts such as jcode's dev_cargo.sh). Give their builds the same
@@ -1168,12 +1179,16 @@ pub fn main() -> anyhow::Result<()> {
         }
         account::poll_pending();
         if sub == "cargo" {
+            #[cfg(target_os = "macos")]
+            mac_warm::request(&[]);
             record::main(rest);
         }
         agent(sub, rest);
     }
 
     if let Some(sub) = remote_cargo_sub(&argv) {
+        #[cfg(target_os = "macos")]
+        mac_warm::request(&[]);
         check_cargo_args(sub, &argv[3..])?;
     }
     let cli = Cli::parse_from(remote_cli_args(argv)?);
@@ -1458,7 +1473,15 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Uninstall { dir } => install::uninstall(dir)?,
         Command::Login { no_wait } => account::login(no_wait)?,
         Command::Logout => account::logout()?,
-        Command::Local { action, reason } => nolocal::command(&action, reason)?,
+        Command::Local { action, reason } => {
+            nolocal::command(&action, reason)?;
+            // Do not revive an old permission even if the user enables
+            // local builds again before the watcher next wakes up.
+            #[cfg(target_os = "macos")]
+            if matches!(action.as_str(), "off" | "disable") {
+                mac_warm::revoke();
+            }
+        }
         Command::Mcp => mcp::serve()?,
         Command::Agents {
             remove,

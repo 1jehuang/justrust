@@ -1199,6 +1199,10 @@ fn record(
     }
     lifecycle.done(code, logs_complete);
     trace.mark("finish");
+    #[cfg(target_os = "macos")]
+    if opts.agent && code == 0 && pinned.is_none() {
+        let _ = crate::mac_warm::arm(args, start, &real_cargo, &real_rustc);
+    }
     // Early diagnostics, auto mode: warm a daemon for busy workspaces,
     // in the background, after the build.
     if opts.agent {

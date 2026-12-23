@@ -684,6 +684,23 @@ fn info_request(kind: u8) -> Result<Info> {
 
 /// `justrust daemon status|stop|prebuild ARGS...`.
 pub fn command(action: &str, args: Vec<OsString>) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        match action {
+            "stop" => {
+                #[cfg(target_os = "macos")]
+                crate::mac_warm::revoke();
+                println!("withdrew local prebuild permission");
+                return Ok(());
+            }
+            "status" => {
+                println!("no build daemon on macOS; local prebuilds are one-shot");
+                return Ok(());
+            }
+            _ => bail!(
+                "the build daemon is Linux-only; for a trusted local Mac package, use JUSTRUST_BUILDD_PREBUILD=1 justrust build --local=<why>"
+            ),
+        }
+    }
     match action {
         "status" => match info_request(b'P') {
             Ok(i) => println!(
@@ -1374,6 +1391,10 @@ fn log(msg: &str) {
 }
 
 pub fn daemon_main() -> ! {
+    if cfg!(target_os = "macos") {
+        eprintln!("justrust: the build daemon is Linux-only");
+        std::process::exit(1);
+    }
     let code = match daemon() {
         Ok(()) => 0,
         Err(e) => {
