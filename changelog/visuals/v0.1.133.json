@@ -1,0 +1,16 @@
+{
+  "title": "Foreground wait after a Mac edit",
+  "method": "Local Apple Silicon · rustup · AC power · opt-in",
+  "before": "Cache warming off",
+  "after": "Cache warming on",
+  "unit": "ms",
+  "statistic": "median",
+  "runs": 5,
+  "graphic": "race",
+  "evidence": "e608507e757457c7980f223b6ab5a4d9e9ad9130",
+  "metrics": [
+    {"label": "check", "before": 149, "after": 102},
+    {"label": "build", "before": 204, "after": 164},
+    {"label": "test --release", "before": 467, "after": 322}
+  ]
+}
