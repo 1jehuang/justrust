@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use crate::remote_backend::Target;
 use crate::remote_build::shell_quote;
 
-/// Files larger than this are not mirrored (demo videos, datasets).
+/// Ordinary files larger than this are not mirrored (demo videos, datasets).
 pub const MAX_FILE: u64 = 8 << 20;
 /// Above this many changed files, rsync is cheaper than single frames.
 pub const RSYNC_ABOVE: usize = 300;
@@ -115,6 +115,8 @@ pub(crate) fn executable_output(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
+    /// The source change clock. Explicit large inputs use Unix ctime so
+    /// generators restoring the original mtime still invalidate a snapshot.
     pub mtime_ns: i128,
     pub size: u64,
     pub mode: u32,
@@ -127,7 +129,7 @@ pub type Manifest = BTreeMap<PathBuf, Stamp>;
 #[derive(Debug, Default)]
 pub struct Scan {
     pub files: Manifest,
-    /// Files over `MAX_FILE`. Never mirrored, and removed from the machine
+    /// Files still excluded by size. Never mirrored, and removed from the machine
     /// if an older, smaller version was, so the machine never builds a
     /// stale copy.
     pub oversized: Vec<PathBuf>,
@@ -273,6 +275,307 @@ pub fn scan(root: &Path) -> Result<Scan> {
     }
     out.files = manifest_from_observed_files(files);
     Ok(out)
+}
+
+/// An exception to the size filter, never a second source discovery mechanism.
+/// Only the ordinary hosted Linux daemon may apply it to a completed scan.
+pub(crate) mod large_files {
+    use super::*;
+    use anyhow::ensure;
+    use std::fs::{File, Metadata};
+    use std::io::Read;
+
+    pub(crate) const LIST: &str = ".justrust-large-files";
+    // One Write at a time, well below remote_session's 80 MiB packet limit.
+    pub(crate) const PER_FILE: u64 = 32 << 20;
+    pub(crate) const PER_ROOT: u64 = 64 << 20;
+    const LIST_LIMIT: u64 = 16 << 10;
+
+    pub(crate) type Plan = BTreeMap<PathBuf, Input>;
+    pub(crate) struct Input {
+        observed: Metadata,
+        pub(crate) stamp: Stamp,
+    }
+
+    fn safe_path(path: &str) -> bool {
+        !path.is_empty()
+            && path.len() <= 1024
+            && !path.contains(['\\', ':', '*', '?', '[', ']', '{', '}'])
+            && !path.starts_with(['!', '#'])
+            && !path.chars().any(char::is_control)
+            && path.split('/').count() <= 32
+            && path.split('/').all(|part| {
+                let name = part.to_ascii_lowercase();
+                !part.is_empty()
+                    && part.trim() == part
+                    && !part.starts_with('.')
+                    && !matches!(name.as_str(), "target" | "cachedir.tag" | "node_modules")
+                    && !name.starts_with("id_")
+                    && !["credential", "secret", "password"]
+                        .iter()
+                        .any(|s| name.contains(s))
+                    && !name.split(['.', '-', '_']).any(|s| s == "token")
+                    && ![
+                        ".env",
+                        ".key",
+                        ".pem",
+                        ".p12",
+                        ".pfx",
+                        ".p8",
+                        ".ppk",
+                        ".der",
+                        ".jks",
+                        ".keystore",
+                        ".kdbx",
+                        ".keychain",
+                        ".keychain-db",
+                        ".mobileconfig",
+                        ".provisionprofile",
+                        ".mobileprovision",
+                    ]
+                    .iter()
+                    .any(|s| name.ends_with(s))
+            })
+    }
+
+    // Open one component at a time. A check followed by fs::read(root.join(rel))
+    // would follow an ancestor swapped for a symlink after the check.
+    #[cfg(unix)]
+    fn open(root: &Path, rel: &Path) -> Result<Option<File>> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let mut dir = File::options()
+            .read(true)
+            .custom_flags(flags | libc::O_DIRECTORY)
+            .open(root)?;
+        let mut components = rel.components().peekable();
+        while let Some(component) = components.next() {
+            let std::path::Component::Normal(name) = component else {
+                bail!("invalid relative path")
+            };
+            let name = std::ffi::CString::new(name.as_encoded_bytes())?;
+            let last = components.peek().is_none();
+            let flags = if last {
+                flags
+            } else {
+                flags | libc::O_DIRECTORY
+            };
+            // SAFETY: a borrowed directory fd, a live NUL-terminated name and no O_CREAT.
+            let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+            if fd < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                return Err(e).with_context(|| format!("cannot safely open {}", rel.display()));
+            }
+            // SAFETY: successful openat returned a new, owned descriptor.
+            dir = unsafe { File::from_raw_fd(fd) };
+        }
+        let md = dir.metadata()?;
+        ensure!(
+            md.is_file() && md.nlink() == 1,
+            "{} must be a regular file with a single link",
+            rel.display()
+        );
+        Ok(Some(dir))
+    }
+
+    #[cfg(not(unix))]
+    fn open(_: &Path, _: &Path) -> Result<Option<File>> {
+        bail!("large file sync requires no-follow directory handles")
+    }
+
+    // A newly ignored path may now be under a symlink. Do not send a
+    // supplemental Delete through it after rsync copied the symlink.
+    pub(crate) fn still_regular(root: &Path, rel: &Path) -> Result<bool> {
+        Ok(open(root, rel)?.is_some())
+    }
+
+    fn read(file: File, before: &Metadata, limit: u64) -> Result<Vec<u8>> {
+        ensure!(before.len() <= limit, "file exceeds {limit} bytes");
+        let mut bytes = Vec::with_capacity(before.len() as usize);
+        (&file).take(before.len() + 1).read_to_end(&mut bytes)?;
+        let after = file.metadata()?;
+        ensure!(
+            bytes.len() as u64 == before.len()
+                && after.len() == before.len()
+                && before.modified()? == after.modified()?,
+            "file changed during sync"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                before.dev() == after.dev()
+                    && before.ino() == after.ino()
+                    && before.ctime() == after.ctime()
+                    && before.ctime_nsec() == after.ctime_nsec()
+                    && after.nlink() == 1,
+                "file replaced during sync"
+            );
+        }
+        Ok(bytes)
+    }
+
+    fn list(root: &Path) -> Result<BTreeSet<PathBuf>> {
+        let mut paths = BTreeSet::new();
+        if let Some(file) = open(root, Path::new(LIST))? {
+            let md = file.metadata()?;
+            let text = String::from_utf8(read(file, &md, LIST_LIMIT)?)?;
+            for (i, line) in text.lines().enumerate() {
+                if line.trim().is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                ensure!(
+                    safe_path(line) && paths.insert(PathBuf::from(line)),
+                    "line {}: expected a unique, safe root-relative file path (no globs, hidden paths, caches or credentials)",
+                    i + 1
+                );
+                ensure!(paths.len() <= 64, "at most 64 file paths are allowed");
+            }
+        }
+        Ok(paths)
+    }
+
+    fn ignored(text: &str, rel: &Path) -> Result<bool> {
+        let mut ignore = JustrustIgnore::parse(text);
+        // Also match rsync's per-directory exclude semantics. An unrooted
+        // `private/data` matches `a/private/data`, and `**/data` matches
+        // `data` itself. Never guess about syntax our matcher cannot parse.
+        for rule in text.lines().map(str::trim) {
+            if rule.starts_with(['#', '!']) {
+                continue;
+            }
+            ensure!(
+                !rule.contains(['[', '\\']),
+                "cannot verify character classes or escapes in .justrustignore for large inputs"
+            );
+            if !rule.starts_with('/') && rule.trim_end_matches('/').contains('/') {
+                let extra = rule
+                    .strip_prefix("**/")
+                    .map_or_else(|| format!("*/{rule}"), str::to_owned);
+                ignore.rules.extend(JustrustIgnore::parse(&extra).rules);
+            }
+        }
+        Ok(rel.ancestors().any(|p| ignore.matches(p)))
+    }
+
+    fn allowed(root: &Path, rel: &Path) -> Result<bool> {
+        let mut git_ignore = false;
+        for dir in rel.ancestors().skip(1) {
+            if open(root, &dir.join("CACHEDIR.TAG"))?.is_some() {
+                return Ok(false);
+            }
+            git_ignore |= open(root, &dir.join(".gitignore"))?.is_some();
+            if let Some(file) = open(root, &dir.join(".justrustignore"))? {
+                let md = file.metadata()?;
+                let text = String::from_utf8(read(file, &md, 256 << 10)?)?;
+                if ignored(&text, rel.strip_prefix(dir)?)? {
+                    return Ok(false);
+                }
+            }
+        }
+        // ls-files includes tracked paths even after they are ignored. Never
+        // take a failed Git query as permission to transfer such a path.
+        if git_ignore
+            || root
+                .ancestors()
+                .any(|p| p.join(".git").try_exists().unwrap_or(true))
+        {
+            let status = Command::new("git")
+                .args(["check-ignore", "--no-index", "-q", "--"])
+                .arg(rel)
+                .current_dir(root)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            match status.code() {
+                Some(0) => return Ok(false),
+                Some(1) => (),
+                _ => bail!("could not verify Git ignores for {}", rel.display()),
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn plan(root: &Path, scan: &mut Scan) -> Result<Plan> {
+        let mut plan = Plan::new();
+        if std::fs::symlink_metadata(root.join(LIST))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(plan);
+        }
+        let paths = list(root)?;
+        if !scan.files.contains_key(Path::new(LIST))
+            || paths.is_empty()
+            || !allowed(root, Path::new(LIST))?
+        {
+            return Ok(plan);
+        }
+        let mut total = 0;
+        for rel in paths {
+            let Some(file) = open(root, &rel)? else {
+                continue;
+            };
+            if !scan.oversized.contains(&rel) || !allowed(root, &rel)? {
+                continue;
+            }
+            let observed = file.metadata()?;
+            let size = observed.len();
+            ensure!(
+                (MAX_FILE + 1..=PER_FILE).contains(&size),
+                "{} changed size or exceeds {} MiB",
+                rel.display(),
+                PER_FILE >> 20
+            );
+            total += size;
+            ensure!(
+                total <= PER_ROOT,
+                "large inputs exceed {} MiB per root",
+                PER_ROOT >> 20
+            );
+            #[cfg(unix)]
+            let (s, ns) = {
+                use std::os::unix::fs::MetadataExt;
+                (observed.ctime(), observed.ctime_nsec())
+            };
+            #[cfg(not(unix))]
+            let (s, ns) = crate::sys::mtime(&observed);
+            let stamp = Stamp {
+                mtime_ns: s as i128 * 1_000_000_000 + ns as i128,
+                size,
+                mode: crate::sys::mode(&observed, &root.join(&rel)) & 0o777,
+            };
+            plan.insert(rel, Input { observed, stamp });
+        }
+        // No partial promotion on a bad entry or aggregate overflow.
+        scan.oversized.retain(|rel| !plan.contains_key(rel));
+        scan.files
+            .extend(plan.iter().map(|(p, input)| (p.clone(), input.stamp)));
+        Ok(plan)
+    }
+
+    impl Input {
+        /// The scan may have preceded a long seed or bulk rsync. Reopen
+        /// safely and revalidate consent and exclusions before sending bytes.
+        pub(crate) fn bytes(&self, root: &Path, rel: &Path) -> Result<Vec<u8>> {
+            let file = open(root, rel)?.context("large input disappeared")?;
+            let data = read(file, &self.observed, PER_FILE)?;
+            let contains = |s: &[u8]| memchr::memmem::find(&data, s).is_some();
+            ensure!(
+                !(contains(b"-----BEGIN ")
+                    && (contains(b"PRIVATE KEY-----") || contains(b"PGP PRIVATE KEY BLOCK-----"))),
+                "refusing private key material"
+            );
+            ensure!(
+                allowed(root, rel)? && allowed(root, Path::new(LIST))? && list(root)?.contains(rel),
+                "large input no longer authorized"
+            );
+            Ok(data)
+        }
+    }
 }
 
 fn discover_source_entries(
@@ -1395,6 +1698,192 @@ fn rsync_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn sparse(root: &Path, name: &str, size: u64) {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(path).unwrap().set_len(size).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_files_only_promote_exact_nonignored_oversized_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            )
+        };
+        git(&["init", "-q"]);
+        for name in [
+            "data/a b.bin",
+            "data/a.bin",
+            "demo.mp4",
+            "big.rs",
+            "ignored.bin",
+            "tracked.bin",
+            "excluded.bin",
+            "nested/hidden.bin",
+            "other/private/x.bin",
+            "root-only.bin",
+            "cache/data",
+        ] {
+            sparse(root, name, MAX_FILE + 1);
+        }
+        sparse(root, "ordinary", MAX_FILE);
+        git(&["add", "big.rs", "tracked.bin"]);
+        std::fs::write(root.join(".gitignore"), "ignored.bin\ntracked.bin\n").unwrap();
+        let ignore = root.join(".justrustignore");
+        std::fs::write(&ignore, "/excluded.bin\nprivate/x.bin\n**/root-only.bin\n").unwrap();
+        std::fs::write(root.join("nested/.justrustignore"), "*.bin\n").unwrap();
+        std::fs::write(root.join("cache/CACHEDIR.TAG"), b"").unwrap();
+        std::fs::write(
+            root.join(large_files::LIST),
+            "# explicit only\r\n\r\ndata/a b.bin\r\nignored.bin\ntracked.bin\nexcluded.bin\n\
+             nested/hidden.bin\nother/private/x.bin\nroot-only.bin\ncache/data\nordinary\nmissing\n",
+        ).unwrap();
+        let mut scan = scan(root).unwrap();
+        let blob = Path::new("data/a b.bin");
+        assert!(!scan.files.contains_key(blob));
+        assert!(scan.oversized.contains(&blob.to_owned()));
+        let plan = large_files::plan(root, &mut scan).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(scan.files[blob].size, MAX_FILE + 1);
+        assert_eq!(scan.files[Path::new("ordinary")].size, MAX_FILE);
+        assert!(!scan.oversized.contains(&blob.to_owned()));
+        assert!(scan.oversized.contains(&PathBuf::from("demo.mp4")));
+        assert!(scan.oversized.contains(&PathBuf::from("big.rs")));
+        assert_eq!(
+            plan[blob].bytes(root, blob).unwrap().len() as u64,
+            MAX_FILE + 1
+        );
+        std::fs::write(root.join(".gitignore"), "data/\n").unwrap();
+        assert!(plan[blob].bytes(root, blob).is_err());
+        std::fs::write(root.join(".gitignore"), "").unwrap();
+        std::fs::write(ignore, "data/[ab]*\n").unwrap();
+        assert!(plan[blob].bytes(root, blob).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_files_bound_the_whole_plan_before_transfer() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let list = root.join(large_files::LIST);
+        for name in ["a", "b"] {
+            sparse(root, name, 32 << 20);
+        }
+        sparse(root, "c", MAX_FILE + 1);
+        std::fs::write(&list, "a\nb\n").unwrap();
+        let mut observed = scan(root).unwrap();
+        assert_eq!(large_files::plan(root, &mut observed).unwrap().len(), 2);
+        for bad in [
+            "c",
+            "a",
+            "../x",
+            "a/../x",
+            "a//x",
+            "a/./x",
+            "/x",
+            "C:/x",
+            "a\\x",
+            "*.bin",
+            "a?",
+            "[a]",
+            "target/x",
+            ".git/x",
+            ".justrust/x",
+            ".env",
+            ".ssh/id_rsa",
+            "id_ed25519",
+            "Credentials.toml",
+            "signing.P12",
+            "certs/Distribution.P8",
+            "files/identity.ppk",
+            "backup/login.keychain-db",
+            "data/user.mobileconfig",
+            "data/key.pem",
+            "a\0x",
+        ] {
+            std::fs::write(&list, format!("a\nb\n{bad}\n")).unwrap();
+            let mut observed = scan(root).unwrap();
+            assert!(large_files::plan(root, &mut observed).is_err(), "{bad:?}");
+            assert!(
+                !observed.files.contains_key(Path::new("a")),
+                "no partial promotion"
+            );
+        }
+        sparse(root, "a", (32 << 20) + 1);
+        for invalid in [
+            b"a\n".to_vec(),
+            vec![0xff],
+            vec![b'#'; (16 << 10) + 1],
+            (0..65)
+                .map(|i| format!("file{i}\n"))
+                .collect::<String>()
+                .into_bytes(),
+        ] {
+            std::fs::write(&list, invalid).unwrap();
+            assert!(large_files::plan(root, &mut scan(root).unwrap()).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_files_reject_links_replacements_revocation_and_private_keys() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let rel = Path::new("data/blob.bin");
+        let blob = root.join(rel);
+        let list = root.join(large_files::LIST);
+        let approve = || std::fs::write(&list, "data/blob.bin\n").unwrap();
+        let plan = || large_files::plan(root, &mut scan(root).unwrap());
+        sparse(root, "data/blob.bin", MAX_FILE + 1);
+        approve();
+        let old = plan().unwrap();
+        std::fs::remove_file(&list).unwrap();
+        assert!(old[rel].bytes(root, rel).is_err());
+        symlink(&blob, &list).unwrap();
+        assert!(plan().is_err());
+        std::fs::remove_file(&list).unwrap();
+        approve();
+        std::fs::rename(root.join("data"), root.join("real")).unwrap();
+        symlink("real", root.join("data")).unwrap();
+        assert!(plan().is_err());
+        assert!(large_files::still_regular(root, rel).is_err());
+        assert!(old[rel].bytes(root, rel).is_err());
+        std::fs::remove_file(root.join("data")).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        symlink(root.join("real/blob.bin"), &blob).unwrap();
+        assert!(plan().is_err());
+        std::fs::remove_file(&blob).unwrap();
+        std::fs::hard_link(root.join("real/blob.bin"), &blob).unwrap();
+        assert!(plan().is_err());
+        std::fs::remove_file(&blob).unwrap();
+        std::fs::write(&blob, "-----BEGIN OPENSSH PRIVATE KEY-----").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&blob)
+            .unwrap()
+            .set_len(MAX_FILE + 1)
+            .unwrap();
+        assert!(old[rel].bytes(root, rel).is_err());
+        assert!(
+            plan().unwrap()[rel]
+                .bytes(root, rel)
+                .unwrap_err()
+                .to_string()
+                .contains("private key")
+        );
+    }
 
     #[cfg(unix)]
     #[test]
