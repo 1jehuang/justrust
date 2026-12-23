@@ -684,6 +684,15 @@ fn info_request(kind: u8) -> Result<Info> {
 
 /// `justrust daemon status|stop|prebuild ARGS...`.
 pub fn command(action: &str, args: Vec<OsString>) -> Result<()> {
+    let mut args = args.as_slice();
+    if action == "prebuild" {
+        // Diagnose retired worker selectors even on hosts without a daemon.
+        // Only skip leading separators, not the test harness's own `--`.
+        while args.first().is_some_and(|arg| arg == "--") {
+            args = &args[1..];
+        }
+        crate::hosted_worker::reject_overrides(args)?;
+    }
     if cfg!(target_os = "macos") {
         match action {
             "stop" => {
@@ -728,9 +737,7 @@ pub fn command(action: &str, args: Vec<OsString>) -> Result<()> {
             println!("build daemon running");
         }
         "prebuild" => {
-            let args: Vec<OsString> = args.into_iter().skip_while(|a| a == "--").collect();
-            crate::hosted_worker::reject_overrides(&args)?;
-            let req = request_for(&args, true)
+            let req = request_for(args, true)
                 .context("prebuild takes `check|test|build|clippy ARGS...`")?;
             let mut s = connect()?;
             write_msg(&mut s, b'R', &serde_json::to_vec(&req)?)?;
