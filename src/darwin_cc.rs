@@ -36,9 +36,11 @@ fn publish(dir: &Path, name: &str, script: &str) -> Result<PathBuf> {
 /// Only the two target-specific cc-rs spellings are set. Host build dependencies
 /// and rustc keep their own compiler, linker and SDK settings.
 pub(crate) fn apply(cmd: &mut Command, target: &str, root: &Path) -> Result<()> {
-    let (arch, major, minor) = match target {
-        "aarch64-apple-darwin" => ("aarch64", 11, 0),
-        "x86_64-apple-darwin" => ("x86_64", 10, 12),
+    // Zig otherwise selects generic Armv8, unlike clang and rustc on macOS.
+    // Match their Apple Silicon baseline, but let explicit -mcpu flags win.
+    let (arch, cpu, major, minor) = match target {
+        "aarch64-apple-darwin" => ("aarch64", " -mcpu=apple_m1", 11, 0),
+        "x86_64-apple-darwin" => ("x86_64", "", 10, 12),
         _ => bail!("unsupported pinned Darwin C target: {target}"),
     };
     let dir = std::path::absolute(root)?.join(format!("cc-{target}"));
@@ -73,7 +75,7 @@ rest=${{version#*.}}
 if [ "$major" -lt {major} ] || {{ [ "$major" -eq {major} ] && [ "${{rest%%.*}}" -lt {minor} ]; }}; then
     version={major}.{minor}
 fi
-exec "${{0%/*}}/../../../zig" cc "$@" -F"${{0%/*}}/../System/Library/Frameworks" -target "{arch}-macos.$version"
+exec "${{0%/*}}/../../../zig" cc{cpu} "$@" -F"${{0%/*}}/../System/Library/Frameworks" -target "{arch}-macos.$version"
 "#
     );
     let cxx = publish(&dir, "c++", &cc.replace(" cc ", " c++ "))?;
@@ -147,6 +149,11 @@ mod tests {
                 );
             }
             let flag = format!("--target={clang}-apple-macosx");
+            let cpu = if arch == "aarch64" {
+                "-mcpu=apple_m1\n"
+            } else {
+                ""
+            };
             let mut cc = Command::new(vars[&format!("CC_{target}")]);
             cc.env("SDKROOT", "/link/sdk")
                 .env_remove("MACOSX_DEPLOYMENT_TARGET")
@@ -163,11 +170,14 @@ mod tests {
                 assert_eq!(
                     run(&mut cc),
                     format!(
-                        "unset\ncc\n{flag}\n-c\ninput file.c\n-F{}/cc-{target}/../System/Library/Frameworks\n-target\n{arch}-macos.{expected}\n",
+                        "unset\ncc\n{cpu}{flag}\n-c\ninput file.c\n-F{}/cc-{target}/../System/Library/Frameworks\n-target\n{arch}-macos.{expected}\n",
                         dir.display()
                     )
                 );
             }
+            let mut cxx = Command::new(vars[&format!("CXX_{target}")]);
+            cxx.arg("-mcpu=baseline");
+            assert!(run(&mut cxx).starts_with(&format!("unset\nc++\n{cpu}-mcpu=baseline\n")));
             let mut ar = Command::new(vars[&format!("AR_{target}")]);
             ar.env("SDKROOT", "/link/sdk")
                 .args(["cq", "lib name.a", "input file.o"]);

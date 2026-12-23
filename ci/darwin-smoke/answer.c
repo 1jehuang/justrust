@@ -2,6 +2,10 @@
 #error Expected the requested Darwin CPU, not the build host
 #endif
 
+#if defined(__aarch64__) && (!defined(__ARM_NEON) || !defined(__ARM_FEATURE_AES) || !defined(__ARM_FEATURE_SHA2))
+#error Expected the Apple Silicon C baseline, not generic Armv8
+#endif
+
 int answer(void) { return 42; }
 
 #ifdef CHECK_FRAMEWORK_HEADERS
