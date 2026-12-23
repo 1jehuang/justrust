@@ -980,9 +980,13 @@ pub(crate) fn plan_with(
     h.field(norm.norm(cwd.to_str()?).as_bytes());
     key_args(&args, &norm, &cwd, &mut h)?;
     if let Some(l) = &local {
-        // Older local entries could pair generated inputs changed during
-        // rustc with stale outputs. Do not restore their admission namespace.
-        h.field(b"local-generated-input-admission-v2");
+        // Do not restore units signed after a mid-compile edit. Unix v2
+        // missed writes with restored mtimes. Registry keys are unchanged.
+        if cfg!(unix) {
+            h.field(b"local-input-admission-v3");
+        } else {
+            h.field(b"local-generated-input-admission-v2");
+        }
         if l.portable {
             h.field(b"local-portable-v1");
         }

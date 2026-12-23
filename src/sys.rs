@@ -296,6 +296,21 @@ pub fn mtime_f64(m: &Metadata) -> f64 {
     s as f64 + ns as f64 / 1e9
 }
 
+/// An input discovered after a tool exits must predate the invocation.
+/// A sync can restore its old mtime, even on a same-size in-place edit.
+pub(crate) fn predates_build(m: &Metadata, started: f64) -> bool {
+    if m.file_type().is_symlink() || mtime_f64(m) >= started {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9) < started
+    }
+    #[cfg(not(unix))]
+    true
+}
+
 /// Identity of the file a path names now: (device, inode) on Unix. Windows
 /// has no stable equivalent in std, so size, last write and creation time
 /// stand in. Creation time alone does not tell a replaced file from the
