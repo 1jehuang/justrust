@@ -176,10 +176,15 @@ struct Staged {
 /// staging dir, and leave the rest to a background finisher. Returns the
 /// result key.
 pub fn stage(plan: &Plan, start: f64, wall: f64, stderr: &[Vec<u8>]) -> Option<String> {
+    // A Mac guess owns a disposable target. Keep any hashing in its
+    // cancellable process group rather than leaving a detached finisher.
+    if cfg!(target_os = "macos") && crate::buildd::is_guess() {
+        return stage_commit(plan, start, wall, stderr, false, &finish_admitted);
+    }
     stage_with(plan, start, wall, stderr, false, target_bound_enabled())
 }
 
-/// `stage`; `sync` commits in this process instead of a finisher (tests).
+/// `sync` commits in this process instead of a detached finisher.
 fn stage_with(
     plan: &Plan,
     start: f64,
@@ -509,15 +514,22 @@ fn append_once(manifest: &Path, line: &str) -> Option<()> {
 
 /// `justrust __localcache-finish <staged dir>`: background commit.
 pub fn finish_main(dir: PathBuf) -> ! {
+    finish_admitted(&dir);
+    std::process::exit(0);
+}
+
+/// Same non-blocking writer limit and cache eviction for a detached
+/// finisher and a cancellable Mac cache warm.
+fn finish_admitted(dir: &Path) -> bool {
     // Idle I/O priority alone does not bound dirty page pressure: dozens of
     // copies on ext4 can stall foreground compilers in balance_dirty_pages.
     // Cache publication is optional. Drop a contending stage instead of
     // queueing another writer or retaining its potentially huge outputs.
     let Some(root) = dir.parent().and_then(Path::parent) else {
-        std::process::exit(0);
+        return false;
     };
     let Some(_admission) = finisher_admission(root) else {
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
         // A dropped stage is a later miss. Count it where refusals are
         // counted, and never create a cache root that is not there.
         if root.is_dir() {
@@ -527,7 +539,7 @@ pub fn finish_main(dir: PathBuf) -> ! {
             });
             let _ = paths::append_line(&root.join("finish.jsonl"), &line.to_string());
         }
-        std::process::exit(0);
+        return false;
     };
     crate::sys::lower_priority();
     // IOPRIO_WHO_PROCESS, class idle.
@@ -537,11 +549,11 @@ pub fn finish_main(dir: PathBuf) -> ! {
         libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
     }
     let t0 = paths::now();
-    let result = finish_why(&dir);
+    let result = finish_why(dir);
     let outcome = result.ok();
     let ok = outcome.is_some();
     if !ok {
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
     if let Some(root) = dir.parent().and_then(Path::parent) {
         let cpu = crate::sys::self_cpu();
@@ -554,7 +566,7 @@ pub fn finish_main(dir: PathBuf) -> ! {
         let _ = paths::append_line(&root.join("finish.jsonl"), &line.to_string());
         maybe_gc(root);
     }
-    std::process::exit(0);
+    ok
 }
 
 fn finisher_admission(root: &Path) -> Option<std::fs::File> {

@@ -13,7 +13,7 @@ The output runs on a compatible Mac without Linux or emulation.
 
 ### Automatic target on a Mac
 
-With clients newer than **v0.1.132**, a hosted `build`, `check`, `clippy` or
+With **v0.1.133 or newer**, a hosted `build`, `check`, `clippy` or
 `test --no-run` from macOS defaults to the JustRust client's architecture.
 This applies to automatic routing, `--remote` and `justrust remote build`.
 The client prints the inferred `--target` before dispatch to Linux:
@@ -30,6 +30,39 @@ on inference. Omit `--config` and `-C`. Hosted commands do not forward
 This never requests native test execution. An untargeted `test --remote`
 still runs Linux tests. Use `test --remote --target aarch64-apple-darwin`
 to request execution on a hosted Mac, which requires native Mac access.
+
+### Optional local cache warming on a Mac
+
+This is separate from hosted prediction. For a **trusted standalone package**
+on AC power, v0.1.133 can prepare one edit after a successful local request:
+
+```sh
+JUSTRUST_BUILDD_PREBUILD=1 justrust check --local="checking native edits"
+JUSTRUST_BUILDD_PREBUILD=1 justrust build --local="iterating on my Mac library"
+JUSTRUST_BUILDD_PREBUILD=1 justrust test --release --lib --local="native test loop"
+```
+
+Pick the command that matches your loop and repeat it after each edit. Each
+new build request replaces the previous permission. Omit the variable or
+set it to 0 on the next build to
+opt out. Use `justrust daemon stop` to cancel without building. There is no
+resident build daemon on macOS. `justrust local off` prohibits local work.
+
+The watcher waits up to 90 seconds for a Rust edit under `src/`, including
+edits made during the build. It starts at most one low-priority, two-job
+`cargo --frozen` invocation in a private target, with a 60-second limit.
+It requires a positive AC reading before launch and checks again while
+compiling. It never requests a hosted build, runs tests, or supplies a
+test verdict. Your next request still goes through normal Cargo and cache
+validation. A miss is just a normal build.
+
+Use a standard rustup installation, an existing lockfile and default Cargo
+settings. The supported cases are `check`, library work in debug builds,
+release builds and release test compilation (`--no-run`). Debug test and
+binary links can contain private target paths, so they aren't predicted.
+Workspaces with members, path or Git dependencies, custom Cargo config,
+compiler wrappers, build scripts, procedural macros and cold dependencies
+can all prevent warming. This is not a sandbox for untrusted code.
 
 ### Rebuild a project that uses Core Audio
 

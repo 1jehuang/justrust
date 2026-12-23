@@ -263,6 +263,18 @@ fn share_slot_incremental_in(args: &mut [OsString], base: Option<&std::ffi::OsSt
     }
 }
 
+/// Do not try a second cache plan when any other flag changed or the
+/// original incremental root was not Cargo's own private slot.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn only_slot_redirect(original: &[OsString], actual: &[OsString]) -> bool {
+    if original == actual {
+        return false;
+    }
+    let mut redirected = original.to_vec();
+    share_slot_incremental_in(&mut redirected, None);
+    redirected == actual
+}
+
 /// Redirect `-C incremental=...` to a shared incremental directory:
 /// 1. If `base` (`JUSTRUST_SHARED_INCREMENTAL_DIR`, e.g. hosted canonical repo
 ///    guard) is set, map `<anything>/<profile>/incremental` to
@@ -675,6 +687,20 @@ fn run_unit(
     stages.mark("args");
     let hit_started = std::time::Instant::now();
     let described = describe(args);
+    // Local Mac guesses may read existing dependency entries, never query
+    // another tier or publish a new shared dependency / peer offer.
+    let private_guess = cfg!(target_os = "macos") && crate::buildd::is_guess();
+    #[cfg(target_os = "macos")]
+    if private_guess
+        && crate::mac_warm::unsafe_unit(
+            args,
+            std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some(),
+            &described.crate_name,
+            &described.crate_types,
+        )
+    {
+        return Some(crate::buildd::GUESS_DROPPED);
+    }
     let plan = (!described.local && crate::depcache::enabled())
         .then(|| {
             let env: Vec<(String, String)> = std::env::vars().collect();
@@ -715,7 +741,37 @@ fn run_unit(
     stages.mark("local-key");
     if let Some(lp) = &local_plan {
         let start = paths::now();
-        if let Some(hit) = crate::localcache::restore(lp, &mut std::io::stderr()) {
+        let hit = crate::localcache::restore(lp, &mut std::io::stderr());
+        #[cfg(target_os = "macos")]
+        let hit = hit.or_else(|| {
+            // A private check never touches the incremental state shared
+            // by foreground slots. Try Cargo's original, unredirected
+            // invocation only after a normal miss. Both plans retain all
+            // flags, content hashes and the usual input validation.
+            if private_guess
+                || !described.incremental
+                || described.emit != "dep-info,metadata"
+                || described.build_script
+                || std::env::var_os("JUSTRUST_BUILDD_PREBUILD").as_deref()
+                    != Some(std::ffi::OsStr::new("1"))
+                || crate::route::requested_mode() != crate::route::Mode::Off
+                || std::env::var_os(crate::route::ON_AGENT).is_some()
+            {
+                return None;
+            }
+            let original = std::env::args_os().skip(1).collect::<Vec<_>>();
+            if !only_slot_redirect(&original, args) {
+                return None;
+            }
+            let env = std::env::vars().collect::<Vec<_>>();
+            let salt = link_args
+                .iter()
+                .map(|v| v.to_string_lossy().into_owned())
+                .collect();
+            let plan = crate::localcache::plan(real, &original, &env, salt)?;
+            crate::localcache::restore(&plan, &mut std::io::stderr())
+        });
+        if let Some(hit) = hit {
             let end = paths::now();
             let mut unit = described;
             stages.apply(&mut unit);
@@ -750,6 +806,9 @@ fn run_unit(
             ("remote", "miss-remote"),
             ("peer", "miss-peer"),
         ] {
+            if private_guess && name != "hit" {
+                break;
+            }
             let start = paths::now();
             let got = match name {
                 "hit" => plan.restore(&mut err),
@@ -789,6 +848,11 @@ fn run_unit(
             }
             return Some(0);
         }
+    }
+    // Only compile cacheable workspace units. A cold dependency, an
+    // unsupported key or an unavailable cache is a reason not to guess.
+    if private_guess && local_plan.is_none() {
+        return Some(crate::buildd::GUESS_DROPPED);
     }
     let (passes_on, force_bootstrap) = want_passes(args, described.local);
     let mut cmd = Command::new(real);
@@ -1535,6 +1599,27 @@ mod tests {
         let t = std::fs::read_to_string(d.join(".jr-cost-x")).unwrap();
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(t, "2.500000 cpu\n", "a hit keeps the measured CPU");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_fallback_requires_only_the_known_slot_redirect() {
+        let original = [
+            "-C",
+            "incremental=/t/justrust-slots/3/debug/incremental",
+            "--cfg",
+            "correct",
+        ]
+        .map(OsString::from);
+        let mut changed = original.clone();
+        assert!(!only_slot_redirect(&original, &changed));
+        changed[1] = "incremental=/t/debug/incremental".into();
+        assert!(only_slot_redirect(&original, &changed));
+        changed[3] = "different".into();
+        assert!(!only_slot_redirect(&original, &changed));
+        changed[3] = original[3].clone();
+        changed[1] = "incremental=/other/debug/incremental".into();
+        assert!(!only_slot_redirect(&original, &changed));
     }
 
     #[test]
