@@ -1260,6 +1260,9 @@ struct Build {
     finished: Mutex<Option<Instant>>,
     pid: i32,
     prebuild: Mutex<bool>,
+    /// Started by the predictor, not a manual `daemon prebuild` or a
+    /// foreground request with a pinned run id.
+    predicted: bool,
     /// The daemon terminated it ([`stop`]): its exit is not a result.
     stopped: std::sync::atomic::AtomicBool,
     /// A prebuild's [`prebuild_claim`], held until it exits.
@@ -1293,6 +1296,7 @@ struct PrebuildBackoff {
 }
 
 /// A request to prebuild when its sources change (`JUSTRUST_BUILDD_PREBUILD=0` disables).
+#[derive(Clone)]
 struct Recent {
     req: Request,
     roots: Vec<PathBuf>,
@@ -1304,6 +1308,9 @@ struct Recent {
     /// build that writes into its own sources (snapshot tests, generated
     /// files): each of its writes would otherwise start another prebuild.
     budget: u8,
+    /// A worker saw a source event while building this stamp. Recheck once
+    /// the workspace is quiet. Not persisted or carried over to new requests.
+    deferred_stamp: Option<String>,
 }
 
 const PREBUILDS_PER_REQUEST: u8 = 3;
@@ -1728,6 +1735,7 @@ fn remember_request(st: &mut State, req: &Request, key: &str, roots: &[PathBuf])
             used: Instant::now(),
             seen,
             budget: PREBUILDS_PER_REQUEST,
+            deferred_stamp: None,
         },
     );
     prune_recent(&mut st.recent);
@@ -2063,6 +2071,7 @@ fn start(req: &Request, stamp: Option<String>, cwd: &Path) -> Result<Arc<Build>>
         finished: Mutex::default(),
         pid: child.id() as i32,
         prebuild: Mutex::new(req.prebuild),
+        predicted: req.prebuild && req.env.iter().any(|(k, _)| k == GUESS_ENV),
         stopped: Default::default(),
         claim: Mutex::default(),
         log: Mutex::default(),
@@ -2188,11 +2197,35 @@ fn record_prebuild_miss(st: &mut State, cwd: &str, now: Instant) {
     entry.cooldown_until = Some(now + backoff_duration(entry.misses));
 }
 
-fn in_prebuild_cooldown(st: &State, cwd: &str, now: Instant) -> bool {
-    st.prebuild_backoff
+fn in_prebuild_cooldown(
+    backoff: &HashMap<String, PrebuildBackoff>,
+    cwd: &str,
+    now: Instant,
+) -> bool {
+    backoff
         .get(cwd)
         .and_then(|b| b.cooldown_until)
         .is_some_and(|until| now < until)
+}
+
+/// Only the worker can retry without another hosted admission. A forwarded
+/// client guess or manual prebuild isn't an edit-build loop, and a native
+/// unstamped owner can't distinguish an edit from its own sync.
+fn busy_worker_stamp(req: &Request, owner: &Build) -> Option<String> {
+    if !req
+        .env
+        .iter()
+        .any(|(k, v)| k == crate::route::ON_AGENT && v == "1")
+        || req.env.iter().any(|(k, v)| {
+            k == GUESS_ENV || (k == "JUSTRUST_RUN_ID_OVERRIDE" && v.ends_with("-pre"))
+        })
+        || owner.session != session_of(req)
+        || stopped(owner)
+        || (*owner.prebuild.lock().unwrap() && !owner.predicted)
+    {
+        return None;
+    }
+    owner.stamp.clone()
 }
 
 /// Pick at most one eligible prebuild candidate per workspace (`cwd`),
@@ -2201,48 +2234,61 @@ fn in_prebuild_cooldown(st: &State, cwd: &str, now: Instant) -> bool {
 /// established a real edit-build loop yet (`seen < MIN_REQUESTS_TO_PREBUILD`,
 /// unless explicitly queued by `warm`).
 fn select_prebuild_candidates(
-    st: &State,
+    st: &mut State,
     dirty: &[PathBuf],
-    retry: &[String],
+    retry: &[(String, Instant)],
     queued: &[String],
     now: Instant,
-) -> Vec<(String, Request, Vec<PathBuf>)> {
-    let mut best_by_cwd: HashMap<&str, (&String, &Recent)> = HashMap::new();
-    for (k, r) in &st.recent {
-        if r.budget == 0 {
-            continue;
-        }
+) -> Vec<(String, Recent)> {
+    let mut best_by_cwd: HashMap<&str, (String, Recent)> = HashMap::new();
+    for (k, r) in &mut st.recent {
         let is_queued = queued.contains(k);
-        if !is_queued && r.seen < MIN_REQUESTS_TO_PREBUILD {
+        if r.budget == 0
+            || (!is_queued
+                && (r.seen < MIN_REQUESTS_TO_PREBUILD
+                    || in_prebuild_cooldown(&st.prebuild_backoff, &r.req.cwd, now)))
+        {
+            r.deferred_stamp = None;
             continue;
         }
-        if !is_queued && in_prebuild_cooldown(st, &r.req.cwd, now) {
-            continue;
-        }
+        let edited = dirty
+            .iter()
+            .any(|d| r.roots.iter().any(|x| d.starts_with(x)));
         if st.builds.values().any(|b| b.cwd == r.req.cwd) {
+            if edited
+                && !is_queued
+                && let Some(owner) = st.builds.get(k)
+            {
+                r.deferred_stamp = busy_worker_stamp(&r.req, owner);
+            }
             continue;
         }
-        let triggered = retry.contains(k)
-            || is_queued
-            || dirty
-                .iter()
-                .any(|d| r.roots.iter().any(|x| d.starts_with(x)));
-        if !triggered {
+        if is_queued {
+            // Toolchain changes are independent of source edits.
+            r.deferred_stamp = None;
+        } else if !edited
+            && r.deferred_stamp.is_none()
+            && !retry.iter().any(|(key, used)| key == k && *used == r.used)
+        {
             continue;
         }
-        best_by_cwd
-            .entry(r.req.cwd.as_str())
-            .and_modify(|cur| {
-                if r.used > cur.1.used {
-                    *cur = (k, r);
-                }
-            })
-            .or_insert((k, r));
+        if best_by_cwd
+            .get(r.req.cwd.as_str())
+            .is_none_or(|(_, best)| r.used > best.used)
+        {
+            best_by_cwd.insert(&r.req.cwd, (k.clone(), r.clone()));
+        }
+        // A burst is consumed once, even if a newer candidate won this cwd.
+        r.deferred_stamp = None;
     }
-    best_by_cwd
-        .into_values()
-        .map(|(k, r)| (k.clone(), r.req.clone(), r.roots.clone()))
-        .collect()
+    best_by_cwd.into_values().collect()
+}
+
+/// Check outside the state lock, after the burst and the original build.
+/// A delayed watch event for the sync that supplied that build isn't an edit.
+fn prebuild_stamp(r: &Recent) -> Option<String> {
+    let (stamp, _) = source_stamp(&r.roots, Path::new(&r.req.cwd), &r.req.env);
+    (r.deferred_stamp.as_ref() != Some(&stamp)).then_some(stamp)
 }
 
 fn is_test(argv: &[String]) -> bool {
@@ -2519,7 +2565,7 @@ fn watch_roots(dm: &Daemon, roots: &[PathBuf]) {
     }
 }
 
-/// Collect an edit burst. An empty path is a warm-queue control wake, not
+/// Collect an edit burst. An empty path is a prebuild-loop control wake, not
 /// a source edit: do not add a debounce delay or extend an existing burst.
 /// Source stamps and candidate checks still run before any prebuild starts.
 fn prebuild_events(
@@ -2553,17 +2599,18 @@ fn prebuild_events(
 
 /// The prebuild seam: when sources under a remembered request's roots
 /// change, start that request as a prebuild once the burst of events is
-/// over. A request whose previous build is still running is retried after
-/// it finishes (its sources are already stale).
+/// over. A stamped worker build can defer one edit burst until the workspace
+/// is quiet. The reaper wakes this loop, without polling the active build.
 fn prebuild_loop(dm: &Arc<Daemon>, rx: std::sync::mpsc::Receiver<PathBuf>) {
-    let mut retry: Vec<String> = Vec::new();
+    // A claim retry belongs to this request, not a later user of its key.
+    let mut retry = Vec::new();
     loop {
         let Some(dirty) = prebuild_events(&rx, !retry.is_empty(), DEBOUNCE) else {
             return;
         };
         // Queued by `warm`: prebuilt whatever the watcher saw.
         let queued = dm.warm.take_ready();
-        let wanted: Vec<(String, Request, Vec<PathBuf>)> = {
+        let wanted = {
             let mut st = dm.state.lock().unwrap();
             let now = Instant::now();
             prune_recent(&mut st.recent);
@@ -2578,31 +2625,47 @@ fn prebuild_loop(dm: &Arc<Daemon>, rx: std::sync::mpsc::Receiver<PathBuf>) {
             for cwd in expired_cwds {
                 record_prebuild_miss(&mut st, &cwd, now);
             }
-            select_prebuild_candidates(&st, &dirty, &retry, &queued, now)
+            select_prebuild_candidates(&mut st, &dirty, &retry, &queued, now)
         };
         retry.clear();
         if dm.draining.load(std::sync::atomic::Ordering::SeqCst) || dm.exe_replaced() {
             drain_and_exit(dm, "binary replaced on disk, stopping prebuilds");
             return;
         }
-        for (key, mut req, roots) in wanted {
-            let cwd = PathBuf::from(&req.cwd);
+        for (key, recent) in wanted {
+            let cwd = PathBuf::from(&recent.req.cwd);
             if forget_if_gone(&mut dm.state.lock().unwrap().recent, &key, &cwd) {
                 continue;
             }
-            let (stamp, _) = source_stamp(&roots, &cwd, &req.env);
-            // An unclaimed prebuild of older sources is useless now.
-            cancel_stale_prebuild(dm, &key, &stamp);
+            let Some(stamp) = prebuild_stamp(&recent) else {
+                continue;
+            };
+            let mut req = recent.req;
+            // A deferred wake is strictly opportunistic: it never stops a
+            // newer build that arrived while we scanned.
+            if recent.deferred_stamp.is_none() {
+                cancel_stale_prebuild(dm, &key, &stamp);
+            }
             let mut st = dm.state.lock().unwrap();
             // A newer request (including an opt-out) may have retired the
             // prediction while we scanned. Don't start from that snapshot.
-            if st.recent.get(&key).is_none_or(|r| r.req != req) {
+            if st
+                .recent
+                .get(&key)
+                .is_none_or(|r| r.used != recent.used || r.req != req)
+            {
                 continue;
             }
             if let Some(b) = st.builds.get(&key) {
-                if b.stamp.as_deref() != Some(&*stamp) {
-                    retry.push(key);
+                if recent.deferred_stamp.is_none() && b.stamp.as_deref() != Some(&*stamp) {
+                    retry.push((key, recent.used));
                 }
+                continue;
+            }
+            if st.builds.values().any(|b| b.cwd == req.cwd)
+                || (recent.deferred_stamp.is_some()
+                    && in_prebuild_cooldown(&st.prebuild_backoff, &req.cwd, Instant::now()))
+            {
                 continue;
             }
             if st
@@ -2629,7 +2692,11 @@ fn prebuild_loop(dm: &Arc<Daemon>, rx: std::sync::mpsc::Receiver<PathBuf>) {
             // all daemons: wait for the other one, then find its units Fresh.
             let claim = match dir().map(|d| prebuild_claim(&d.join("prebuild"), &req)) {
                 Ok(Err(Busy)) => {
-                    retry.push(key);
+                    // Keep the original stamp guard across a claim retry.
+                    if let Some(r) = st.recent.get_mut(&key) {
+                        r.deferred_stamp = recent.deferred_stamp;
+                    }
+                    retry.push((key, recent.used));
                     continue;
                 }
                 Ok(Ok(f)) => f,
@@ -2678,7 +2745,8 @@ fn reap(dm: &Daemon, key: &str, b: &Arc<Build>) {
     // The next prebuild of this command here may start.
     b.claim.lock().unwrap().take();
     let mut st = dm.state.lock().unwrap();
-    if st.builds.get(key).is_some_and(|x| Arc::ptr_eq(x, b)) {
+    let owned = st.builds.get(key).is_some_and(|x| Arc::ptr_eq(x, b));
+    if owned {
         st.builds.remove(key);
     }
     // Nobody saw it: keep it for the request it was started for.
@@ -2695,8 +2763,23 @@ fn reap(dm: &Daemon, key: &str, b: &Arc<Build>) {
     if b.stamp.is_some() && !dropped && ((!claimed && was_prebuild) || early_served) {
         st.finished.insert(key.to_owned(), b.clone());
     }
+    if owned
+        && dropped
+        && let Some(r) = st.recent.get_mut(key)
+    {
+        r.deferred_stamp = None;
+    }
+    let wake = owned
+        && st
+            .recent
+            .values()
+            .any(|r| r.deferred_stamp.is_some() && r.req.cwd == b.cwd)
+        && !st.builds.values().any(|other| other.cwd == b.cwd);
     st.last_request = Some(Instant::now());
     drop(st);
+    if wake {
+        dm.warm.wake();
+    }
     log(&format!(
         "pid {} exit {:?} after {:.2}s, shared by {}",
         b.pid,
@@ -3739,6 +3822,7 @@ mod tests {
             finished: Mutex::default(),
             pid: 0,
             prebuild: Mutex::new(false),
+            predicted: false,
             stopped: Default::default(),
             claim: Mutex::default(),
             log: Mutex::default(),
@@ -4177,14 +4261,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn prebuild_opt_out_retires_only_this_sessions_prediction_here() {
-        let mut st = State::default();
-        let root = PathBuf::from("/w");
-        let remember = |st: &mut State, r: &Request| {
-            remember_request(st, r, &request_key(r), std::slice::from_ref(&root));
-        };
-        let ours = req(
+    fn darwin_worker_request() -> Request {
+        req(
             &[
                 (crate::route::ON_AGENT, "1"),
                 ("JUSTRUST_SLOT_SESSION", "one"),
@@ -4197,7 +4275,17 @@ mod tests {
                 "--target",
                 "aarch64-apple-darwin",
             ],
-        );
+        )
+    }
+
+    #[test]
+    fn prebuild_opt_out_retires_only_this_sessions_prediction_here() {
+        let mut st = State::default();
+        let root = PathBuf::from("/w");
+        let remember = |st: &mut State, r: &Request| {
+            remember_request(st, r, &request_key(r), std::slice::from_ref(&root));
+        };
+        let ours = darwin_worker_request();
         let other = req(
             &[
                 (crate::route::ON_AGENT, "1"),
@@ -4224,6 +4312,160 @@ mod tests {
     }
 
     #[test]
+    fn busy_worker_edit_wakes_once_after_the_build_exits() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().to_owned();
+        let roots = [root.clone()];
+        let src = root.join("src");
+        std::fs::create_dir(&src).unwrap();
+        let file = src.join("main.rs");
+        std::fs::write(&file, "fn main() {}").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dm = Daemon {
+            warm: warm::Warm::new(tx),
+            ..bare_daemon()
+        };
+        let mut request = darwin_worker_request();
+        request.cwd = root.display().to_string();
+        let key = request_key(&request);
+        let dirty = [src];
+        for changed in [true, false] {
+            let before = source_stamp(&roots, &root, &request.env).0;
+            let b = Arc::new(Build {
+                cwd: request.cwd.clone(),
+                session: session_of(&request),
+                stamp: Some(before.clone()),
+                ..fake_build()
+            });
+            let mut st = dm.state.lock().unwrap();
+            for _ in 0..2 {
+                remember_request(&mut st, &request, &key, &roots);
+            }
+            st.builds.insert(key.clone(), b.clone());
+            if changed {
+                std::fs::write(&file, "fn main() { println!(\"new\"); }").unwrap();
+            }
+            let after = source_stamp(&roots, &root, &request.env).0;
+            assert_eq!(before != after, changed);
+            for _ in 0..2 {
+                assert!(
+                    select_prebuild_candidates(&mut st, &dirty, &[], &[], Instant::now())
+                        .is_empty()
+                );
+            }
+            assert!(rx.try_recv().is_err());
+            drop(st);
+            b.log.lock().unwrap().exit = Some(0);
+            reap(&dm, &key, &b);
+            assert_eq!(
+                rx.try_recv(),
+                Ok(PathBuf::new()),
+                "lost edit during worker build"
+            );
+            assert!(rx.try_recv().is_err());
+            let mut st = dm.state.lock().unwrap();
+            let candidates = select_prebuild_candidates(&mut st, &[], &[], &[], Instant::now());
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].0, key);
+            assert_eq!(candidates[0].1.req, request);
+            assert!(select_prebuild_candidates(&mut st, &[], &[], &[], Instant::now()).is_empty());
+            assert_eq!(st.recent[&key].budget, PREBUILDS_PER_REQUEST);
+            drop(st);
+            assert_eq!(prebuild_stamp(&candidates[0].1), changed.then_some(after));
+        }
+    }
+
+    #[test]
+    fn busy_edit_requires_a_real_same_session_worker_build() {
+        let worker = darwin_worker_request();
+        let mut owner = Build {
+            cwd: worker.cwd.clone(),
+            session: session_of(&worker),
+            ..fake_build()
+        };
+        let mut client = worker.clone();
+        client.env.retain(|(k, _)| k != crate::route::ON_AGENT);
+        assert!(busy_worker_stamp(&client, &owner).is_none());
+        let mut forwarded_guess = worker.clone();
+        forwarded_guess
+            .env
+            .push(("JUSTRUST_RUN_ID_OVERRIDE".into(), "client-pre".into()));
+        assert!(busy_worker_stamp(&forwarded_guess, &owner).is_none());
+        owner.session = "other".into();
+        assert!(busy_worker_stamp(&worker, &owner).is_none());
+        owner.session = session_of(&worker);
+        owner.stamp = None;
+        assert!(busy_worker_stamp(&worker, &owner).is_none());
+        owner.stamp = Some("s".into());
+        *owner.prebuild.lock().unwrap() = true;
+        owner.run_id = Some("pinned-pre".into());
+        assert!(
+            busy_worker_stamp(&worker, &owner).is_none(),
+            "manual prebuild"
+        );
+        owner.predicted = true;
+        assert_eq!(busy_worker_stamp(&worker, &owner), owner.stamp);
+        stop(&owner);
+        assert!(busy_worker_stamp(&worker, &owner).is_none());
+    }
+
+    #[test]
+    fn busy_edit_cannot_bypass_loop_limits_or_survive_an_opt_out() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dm = Daemon {
+            warm: warm::Warm::new(tx),
+            ..bare_daemon()
+        };
+        let mut st = dm.state.lock().unwrap();
+        let mut worker = darwin_worker_request();
+        let roots = [PathBuf::from(&worker.cwd)];
+        let key = request_key(&worker);
+        let owner = Arc::new(Build {
+            cwd: worker.cwd.clone(),
+            session: session_of(&worker),
+            ..fake_build()
+        });
+        let now = Instant::now();
+        let deferred = |st: &mut State| {
+            assert!(select_prebuild_candidates(st, &roots, &[], &[], now).is_empty());
+            st.recent[&key].deferred_stamp.is_some()
+        };
+        st.builds.insert(key.clone(), owner.clone());
+        remember_request(&mut st, &worker, &key, &roots);
+        assert!(!deferred(&mut st), "one-off");
+        remember_request(&mut st, &worker, &key, &roots);
+        record_prebuild_miss(&mut st, &worker.cwd, now);
+        assert!(!deferred(&mut st), "cooldown");
+        record_prebuild_hit(&mut st, &worker.cwd);
+        st.recent.get_mut(&key).unwrap().budget = 0;
+        assert!(!deferred(&mut st), "budget");
+        remember_request(&mut st, &worker, &key, &roots);
+        st.builds.remove(&key);
+        let old_retry = [(key.clone(), now - Duration::from_secs(1))];
+        assert!(select_prebuild_candidates(&mut st, &[], &old_retry, &[], now).is_empty());
+        let other = Arc::new(Build {
+            cwd: worker.cwd.clone(),
+            ..fake_build()
+        });
+        st.builds.insert("another-target".into(), other.clone());
+        assert!(!deferred(&mut st), "wrong key");
+        st.builds.insert(key.clone(), owner.clone());
+        assert!(deferred(&mut st));
+        drop(st);
+        owner.log.lock().unwrap().exit = Some(0);
+        reap(&dm, &key, &owner);
+        assert!(rx.try_recv().is_err(), "another target is still building");
+        let mut st = dm.state.lock().unwrap();
+        assert!(st.recent[&key].deferred_stamp.is_some());
+        worker.env.push((PREBUILD_ENV.into(), "0".into()));
+        remember_request(&mut st, &worker, &request_key(&worker), &roots);
+        drop(st);
+        other.log.lock().unwrap().exit = Some(0);
+        reap(&dm, "another-target", &other);
+        assert!(rx.try_recv().is_err(), "an opt-out superseded the edit");
+    }
+
+    #[test]
     fn prebuild_selection_enforces_loop_cap_and_backoff() {
         let mut st = State::default();
         let now = Instant::now();
@@ -4243,11 +4485,11 @@ mod tests {
         let r_check = make_req("s1", &["check"]);
         let k_check = request_key(&r_check);
         remember_request(&mut st, &r_check, &k_check, std::slice::from_ref(&root));
-        assert!(select_prebuild_candidates(&st, &dirty, &[], &queued, now).is_empty());
+        assert!(select_prebuild_candidates(&mut st, &dirty, &[], &queued, now).is_empty());
 
         // Second request for the same command establishes a loop (seen == 2).
         remember_request(&mut st, &r_check, &k_check, std::slice::from_ref(&root));
-        let got = select_prebuild_candidates(&st, &dirty, &[], &queued, now);
+        let got = select_prebuild_candidates(&mut st, &dirty, &[], &queued, now);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, k_check);
 
@@ -4258,35 +4500,35 @@ mod tests {
         remember_request(&mut st, &r_test, &k_test, std::slice::from_ref(&root));
         st.recent.get_mut(&k_check).unwrap().used = now - Duration::from_secs(10);
         st.recent.get_mut(&k_test).unwrap().used = now;
-        let got = select_prebuild_candidates(&st, &dirty, &[], &queued, now);
+        let got = select_prebuild_candidates(&mut st, &dirty, &[], &queued, now);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, k_test);
 
         // In-flight build in /ws blocks any prebuild for /ws.
         st.builds.insert("active".into(), Arc::new(fake_build()));
-        assert!(select_prebuild_candidates(&st, &dirty, &[], &queued, now).is_empty());
+        assert!(select_prebuild_candidates(&mut st, &dirty, &[], &queued, now).is_empty());
         st.builds.clear();
 
         // 3. Adaptive backoff: miss puts workspace in cooldown; hit clears it.
         record_prebuild_miss(&mut st, "/ws", now);
         assert!(in_prebuild_cooldown(
-            &st,
+            &st.prebuild_backoff,
             "/ws",
             now + Duration::from_secs(5)
         ));
         assert!(
-            select_prebuild_candidates(&st, &dirty, &[], &queued, now + Duration::from_secs(5))
+            select_prebuild_candidates(&mut st, &dirty, &[], &queued, now + Duration::from_secs(5))
                 .is_empty()
         );
         assert!(!in_prebuild_cooldown(
-            &st,
+            &st.prebuild_backoff,
             "/ws",
             now + Duration::from_secs(20)
         ));
         record_prebuild_hit(&mut st, "/ws");
-        assert!(!in_prebuild_cooldown(&st, "/ws", now));
+        assert!(!in_prebuild_cooldown(&st.prebuild_backoff, "/ws", now));
         assert_eq!(
-            select_prebuild_candidates(&st, &dirty, &[], &queued, now).len(),
+            select_prebuild_candidates(&mut st, &dirty, &[], &queued, now).len(),
             1
         );
     }

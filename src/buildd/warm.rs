@@ -63,7 +63,7 @@ impl Warm {
         std::mem::take(&mut *self.ready.lock().unwrap())
     }
 
-    fn wake(&self) {
+    pub(super) fn wake(&self) {
         if let Some(tx) = &*self.wake.lock().unwrap() {
             // No root contains the empty path: it only ends the wait.
             let _ = tx.send(PathBuf::new());
@@ -294,6 +294,7 @@ fn inherit(dm: &Daemon, policy: Option<&str>) {
                     used,
                     seen: MIN_REQUESTS_TO_PREBUILD,
                     budget: i.budget,
+                    deferred_stamp: None,
                 },
             );
             prune_recent(&mut st.recent);
@@ -380,6 +381,7 @@ fn retarget_one(
     if let Some(r) = st.recent.get_mut(&key) {
         // One prebuild per change, also when edits used the budget up.
         r.budget = r.budget.max(1);
+        r.deferred_stamp = None;
     }
     Some(Due {
         key,
@@ -539,6 +541,7 @@ mod tests {
                 used: Instant::now(),
                 seen: MIN_REQUESTS_TO_PREBUILD,
                 budget: 0,
+                deferred_stamp: None,
             },
         );
         key
@@ -685,6 +688,7 @@ mod tests {
             finished: Mutex::default(),
             pid: 0,
             prebuild: Mutex::new(prebuild),
+            predicted: prebuild,
             stopped: Default::default(),
             claim: Mutex::default(),
             log: Mutex::default(),
