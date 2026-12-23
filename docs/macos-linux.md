@@ -11,6 +11,26 @@ This builds on Linux and returns native arm64 Mach-O binaries to
 `target/aarch64-apple-darwin/release/`. Use `x86_64-apple-darwin` for Intel.
 The output runs on a compatible Mac without Linux or emulation.
 
+### Automatic target on a Mac
+
+With clients newer than **v0.1.132**, a hosted `build`, `check`, `clippy` or
+`test --no-run` from macOS defaults to the JustRust client's architecture.
+This applies to automatic routing, `--remote` and `justrust remote build`.
+The client prints the inferred `--target` before dispatch to Linux:
+
+- Apple Silicon client: `aarch64-apple-darwin`.
+- Intel client, including one running under Rosetta: `x86_64-apple-darwin`.
+
+Artifacts come back under `target/<triple>/<profile>/`, just like an explicit
+target. One `--target` overrides this choice. If Cargo config sets `build.target`,
+uses includes, or cannot be read, pass the target explicitly rather than relying
+on inference. Omit `--config` and `-C`. Hosted commands do not forward
+`CARGO_BUILD_TARGET`. Local builds and custom SSH backends are unchanged.
+
+This never requests native test execution. An untargeted `test --remote`
+still runs Linux tests. Use `test --remote --target aarch64-apple-darwin`
+to request execution on a hosted Mac, which requires native Mac access.
+
 ### Rebuild a project that uses Core Audio
 
 Update to **v0.1.132 or newer** if `coreaudio-sys` could not find
@@ -23,10 +43,10 @@ justrust build --remote --locked --bin jcode --target aarch64-apple-darwin
 ```
 
 On success, `target/aarch64-apple-darwin/debug/jcode` is the Apple Silicon
-executable. Keep the explicit target. Dropping it can produce a Linux build
-instead. No need to disable voice capture, remove the lockfile, install an
-SDK on Linux or request a hosted Mac. This builds the binary, not an app
-bundle or a notarized distribution.
+executable. Keep the explicit target on v0.1.132 and older clients, or when
+building from another platform. No need to disable voice capture, remove
+the lockfile, install an SDK on Linux or request a hosted Mac. This builds
+the binary, not an app bundle or a notarized distribution.
 
 ## Hosted Mac access denied
 
@@ -88,10 +108,11 @@ if you need help, not the full report or paths.
   paths. If only the final link needs the SDK, see
   [finish on a trusted Mac](#compile-once-finish-only-what-needs-a-mac).
 
-A generic panic or exit 101 does not identify an SDK failure. A successful
-build without `--target` is not a retest of the Apple Silicon build. Optional
-usage reporting adds coarse target and failure labels, never SDK paths, raw
-compiler output or argument values. `justrust telemetry status` shows the setting.
+A generic panic or exit 101 does not identify an SDK failure. For a retest,
+confirm the effective target is `aarch64-apple-darwin` in `justrust show`.
+Optional usage reporting adds coarse target and failure labels, never SDK
+paths, raw compiler output or argument values. `justrust telemetry status`
+shows the setting.
 
 ## Set up hosted Linux
 
@@ -143,8 +164,8 @@ The command does **not** run them. Run and test on a compatible Mac. Without
 actual execution and needs native Mac access. A refusal never silently turns
 into a compile-only success.
 
-Pass exactly one `--target`. Omit `--config` and leave `CARGO_TARGET_DIR`
-and `CARGO_BUILD_TARGET_DIR` unset.
+When specifying a target, pass exactly one `--target`. Omit `--config` and
+leave `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR` unset.
 
 ### Choose where the release binary comes back
 
