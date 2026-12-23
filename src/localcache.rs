@@ -227,12 +227,16 @@ fn stage_commit(
         // Generated OUT_DIR inputs are no exception: Cargo completes their
         // build script before this rustc invocation starts. A later mutation
         // can otherwise publish new input hashes with already-compiled output.
-        let before = std::fs::metadata(&abs).ok()?;
-        if crate::sys::mtime_f64(&before) >= start {
+        let before = std::fs::symlink_metadata(&abs).ok()?;
+        if !before.is_file() || !crate::sys::predates_build(&before, start) {
             return None;
         }
         let hash = depcache::file_hash(&abs, false)?;
-        if stamp(&before) != stamp(&std::fs::metadata(&abs).ok()?) {
+        let after = std::fs::symlink_metadata(&abs).ok()?;
+        if !crate::sys::predates_build(&after, start)
+            || crate::sys::file_id(&before) != crate::sys::file_id(&after)
+            || stamp(&before) != stamp(&after)
+        {
             return None;
         }
         let np = plan.norm.norm(abs.to_str()?);
@@ -933,7 +937,8 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
-        for (name, modified, cacheable) in [("stable", 1000, true), ("changed", 2000, false)] {
+        let future = paths::now() as u64 + 3600;
+        for (name, modified, cacheable) in [("stable", 1000, true), ("changed", future, false)] {
             let ws = base.join(name);
             let profile = ws.join("target/debug");
             let out_dir = profile.join("deps");
@@ -941,8 +946,8 @@ mod tests {
             std::fs::create_dir_all(input.parent().unwrap()).unwrap();
             std::fs::create_dir_all(&out_dir).unwrap();
             std::fs::write(&input, "pub const VALUE: u8 = 2;").unwrap();
-            // Controlled timestamps avoid sleeps and filesystem clock resolution
-            // assumptions. Build scripts finish before this rustc starts at 1500.
+            // Bracket the simulated invocation with controlled mtimes. Use
+            // a real-time start since writing the fixture also sets ctime.
             // Windows needs write access to set file times.
             std::fs::OpenOptions::new()
                 .write(true)
@@ -972,7 +977,7 @@ mod tests {
                 unkeyed_env: vec![],
             };
             assert_eq!(
-                stage_with(&plan, 1500.0, 1.0, &[], true, true).is_some(),
+                stage_with(&plan, paths::now() + 0.1, 1.0, &[], true, true).is_some(),
                 cacheable,
                 "{name}: generated inputs written after rustc started must not pair new content with old output"
             );
@@ -1049,7 +1054,7 @@ mod tests {
             };
             let held = std::cell::RefCell::new(None);
             assert!(
-                stage_commit(&plan, 1500.0, 1.0, &[], false, &|dir| {
+                stage_commit(&plan, paths::now() + 0.1, 1.0, &[], false, &|dir| {
                     *held.borrow_mut() = Some(dir.to_path_buf());
                     true
                 })
@@ -1558,11 +1563,26 @@ mod tests {
         assert!(st.success());
         // The edit lands after rustc read the file but before staging.
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(ws.join("src/lib.rs"), "pub fn new_fn() {}").unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn new() {}").unwrap();
         assert!(
             stage_with(&plan, start, 1.0, &[], true, false).is_none(),
             "must refuse to store outputs whose inputs changed mid-compile"
         );
+        #[cfg(unix)]
+        {
+            // Same inode and size. A checkout or sync can also move mtime
+            // backwards without undoing the edit rustc did not see.
+            std::fs::File::options()
+                .write(true)
+                .open(ws.join("src/lib.rs"))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000))
+                .unwrap();
+            assert!(
+                stage_with(&plan, start, 1.0, &[], true, false).is_none(),
+                "backdating mtime cannot certify pre-edit output"
+            );
+        }
         assert!(
             plan.restore(&mut Vec::new()).is_none(),
             "new content must not restore the old build"
@@ -1618,7 +1638,7 @@ mod tests {
             extra_args: vec![],
             unkeyed_env: vec![],
         };
-        let staged = stage_with(&plan, 1500.0, 0.25, &[], true, false);
+        let staged = stage_with(&plan, paths::now() + 0.1, 0.25, &[], true, false);
         assert!(
             staged.is_some(),
             "stage_with should repair a read-only localcache/s directory and commit"

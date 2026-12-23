@@ -633,18 +633,7 @@ fn system_stamp() -> String {
 // A mirror can restore the original mtime, so check inode change time too.
 fn predates_script(path: &Path, started: f64) -> Option<()> {
     let m = std::fs::symlink_metadata(path).ok()?;
-    if m.file_type().is_symlink() || crate::sys::mtime_f64(&m) >= started {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let changed = m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9;
-        if changed >= started {
-            return None;
-        }
-    }
-    Some(())
+    crate::sys::predates_build(&m, started).then_some(())
 }
 
 /// Signature of a `rerun-if-changed` path. Files inside `CARGO_HOME`
