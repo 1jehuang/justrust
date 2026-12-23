@@ -1279,6 +1279,17 @@ pub(crate) fn extern_hash(path: &Path) -> Option<String> {
             h.field(&b);
             h.hex()
         }
+        None if cfg!(target_os = "macos") && contains_code && meta.len() >= 8 * 1024 * 1024 => {
+            let file = std::fs::File::open(path).ok()?;
+            if stamp(&file.metadata().ok()?) != st {
+                return None;
+            }
+            let hash = hash_archive(file)?;
+            if stamp(&std::fs::metadata(path).ok()?) != st {
+                return None;
+            }
+            format!("f{hash}")
+        }
         None => format!("f{}", hash_file_content(path)?),
     };
     xattr_set(path, XATTR_META, &format!("{st}|{hash}"));
@@ -1724,8 +1735,46 @@ pub(crate) fn hash_file_content(path: &Path) -> Option<String> {
     hash_open_file(f, &mut vec![0; FILE_HASH_CHUNK])
 }
 
-fn hash_open_file(mut f: std::fs::File, buf: &mut [u8]) -> Option<String> {
-    use std::io::Read;
+/// A large rebuilt rlib can cost nearly as much to key on Apple Silicon as
+/// to link. Pipeline the two independent H128 streams, not chunks of a new
+/// digest. Read once to EOF, with exactly the same bytes in both lanes and
+/// the same length field as every existing private and shared cache key.
+fn hash_archive(mut f: impl std::io::Read) -> Option<String> {
+    use std::sync::mpsc::sync_channel;
+    std::thread::scope(|scope| {
+        let H128(mut first, mut second) = H128::new();
+        let (full, ready) = sync_channel::<(Vec<u8>, usize)>(2);
+        let (recycle, free) = sync_channel(2);
+        // Just two buffers in flight, including any held by the reader.
+        for _ in 0..2 {
+            recycle.send(vec![0; FILE_HASH_CHUNK / 2]).ok()?;
+        }
+        let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || {
+            for (buf, n) in ready {
+                second.write(&buf[..n]);
+                recycle.send(buf).ok()?;
+            }
+            Some(second)
+        }) else {
+            return hash_open_file(f, &mut free.recv().ok()?);
+        };
+        let mut total = 0u64;
+        loop {
+            let mut buf = free.recv().ok()?;
+            let n = f.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            first.write(&buf[..n]);
+            total += n as u64;
+            full.send((buf, n)).ok()?;
+        }
+        drop(full);
+        Some(finish_file_hash(H128(first, worker.join().ok()??), total))
+    })
+}
+
+fn hash_open_file(mut f: impl std::io::Read, buf: &mut [u8]) -> Option<String> {
     let mut h = H128::new();
     let mut total = 0u64;
     loop {
@@ -2417,6 +2466,7 @@ mod tests {
             FILE_HASH_CHUNK,
             FILE_HASH_CHUNK + 1,
             2 * FILE_HASH_CHUNK + 3,
+            8 * FILE_HASH_CHUNK + 1,
         ] {
             let bytes: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
             std::fs::write(&path, &bytes).unwrap();
@@ -2424,12 +2474,30 @@ mod tests {
             expected.raw(&bytes);
             expected.field(&(bytes.len() as u64).to_le_bytes());
             assert_eq!(file_hash(&path, false), Some(expected.hex()));
+            assert_eq!(hash_archive(&bytes[..]), Some(expected.hex()));
             assert_eq!(hash_file_bytes(&bytes), expected.hex());
         }
         std::fs::remove_file(&path).unwrap();
         assert_eq!(file_hash(&path, false), None);
         assert_eq!(file_hash(&dir, false), None);
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_hash_covers_short_reads_and_fails_closed_on_partial_read() {
+        use std::io::{Error, Read};
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(Error::other("archive interrupted"))
+            }
+        }
+        let mut bytes = vec![1; FILE_HASH_CHUNK * 3 + 5];
+        let first = hash_archive(bytes[..3].chain(&bytes[3..])).unwrap();
+        assert_eq!(first, hash_file_bytes(&bytes));
+        *bytes.last_mut().unwrap() = 0;
+        assert_ne!(first, hash_archive(&bytes[..]).unwrap());
+        assert_eq!(hash_archive(bytes.as_slice().chain(Broken)), None);
     }
 
     /// The key's C library is the host's, read at runtime: a static musl
