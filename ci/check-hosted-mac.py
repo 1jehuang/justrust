@@ -17,10 +17,10 @@ from threading import Thread
 
 CI = Path(__file__).resolve().parent
 # Pin the exact first-party preview, never auto-approve an arbitrary checkout.
-APPROVED = 'ef24962070e213e8d43bdd67593512baa0bda4c87464ae1240477b6efdd12c85'
-BROKEN = 'df82a022bfaf006e356c57a405c89d27bbd7ab27532fa0a4be1cdeeb402db63b'
-EDITED = '66ca52f21a5af04e1bbec97f1352a1d18d028f104d2c348c0f73256a2c91a130'
-SDK_APPROVED = '53f562f2dab14104288ba9bdafaa088027c77723c97b56c4d7710112278a1459'
+APPROVED = '3f8ae9292a184efcd47a3788de851b1fb8f477da00b201d9949ae66a13f8f273'
+BROKEN = '8af12ae2939ae218e2b6d7f725a3ecb9617ea3015f35c1c311646bad0bc1ccec'
+EDITED = '5ef67f8a44bdbb3f30a3a089e240983227b24fb42f75a1648edb6535cce1ff24'
+SDK_APPROVED = '341abfee99dfe4b60b30410f262ffd9e100f915a968ac305c7e89be4fa3d096b'
 
 
 def helper(name, directory=CI.parent / 'scripts'):
@@ -85,9 +85,9 @@ def add_release_tool(root):
     (root / 'tool/build.rs').write_text('fn main() { assert_eq!(std::env::consts::OS, "linux"); }\n')
     # Cargo serializes even an otherwise locked graph in package name order.
     lock = root / 'Cargo.lock'
-    shlex = '[[package]]\nname = "shlex"'
+    ring = '[[package]]\nname = "ring"'
     lock.write_text(lock.read_text().replace(
-        shlex, '[[package]]\nname = "release-tool"\nversion = "0.1.0"\n\n' + shlex))
+        ring, '[[package]]\nname = "release-tool"\nversion = "0.1.0"\n\n' + ring))
 
 
 def simulate_denial(work, client, home):
