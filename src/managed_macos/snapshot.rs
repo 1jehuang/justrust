@@ -16,11 +16,13 @@ use std::process::{Command, Stdio};
 #[path = "snapshot_tests.rs"]
 mod tests;
 
-const MAX_FILES: usize = 4096;
+const MAX_FILES: usize = 8192;
+const MAX_SOURCE: usize = 64 << 20;
 const MAX_LISTING: usize = 8 << 20;
 const MAX_IGNORE: usize = 1 << 20;
-const MAX_JSON: usize = 16 << 20;
-const MAX_GZIP: usize = 2 << 20;
+// `macos-link xcode` talks to a different, versioned native finisher.
+const XCODE_MAX_JSON: usize = 16 << 20;
+const XCODE_MAX_GZIP: usize = 2 << 20;
 
 pub(crate) struct Snapshot {
     pub paths: Vec<String>,
@@ -145,13 +147,6 @@ fn eligible(path: &str) -> Result<bool> {
         cargo = part == ".cargo";
     }
     Ok(true)
-}
-
-fn check_names(files: &[Entry<'_>]) -> Result<()> {
-    check_paths(
-        files.iter().map(|entry| entry.path).collect(),
-        "Mac snapshot",
-    )
 }
 
 // Adjacent paths sorted component-wise are sufficient to detect file/dir
@@ -345,6 +340,53 @@ fn visit_files<'a>(
     Ok(())
 }
 
+// A credential scanner can itself contain marker fragments, patterns for
+// matching PEM labels and escaped, deliberately invalid examples. Fail
+// closed on binary data, possible base64 bodies, or *any* other opener.
+fn private_key(bytes: &[u8]) -> bool {
+    use memchr::memmem;
+    use regex::bytes::Regex;
+    use std::sync::LazyLock;
+
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    if memmem::find(bytes, BEGIN).is_none()
+        || (memmem::find(bytes, b"PRIVATE KEY-----").is_none()
+            && memmem::find(bytes, b"PGP PRIVATE KEY BLOCK-----").is_none())
+    {
+        return false;
+    }
+    static BODY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/]{48}").unwrap());
+    if bytes.len() > 1 << 20 || std::str::from_utf8(bytes).is_err() || BODY.is_match(bytes) {
+        return true;
+    }
+    // A quoted standalone delimiter used as an argument, never a pair
+    // of delimiters around a payload or a header followed by a newline.
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^(?:[A-Z ]+|\{[a-z_]*\} ?)?PRIVATE KEY-----"[,)]"#).unwrap()
+    });
+    // Non-base64, tiny hyphenated placeholder between literal backslash-ns.
+    static DUMMY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^PRIVATE KEY-----\\n[a-z]{1,10}-[a-z]{1,10}\\n-----END PRIVATE KEY-----\\n""#)
+            .unwrap()
+    });
+    // A regex alternation of labels followed by a wildcard or another
+    // alternative, not a literal key header.
+    static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\((?:\?:)?[A-Z ]+(?:\|[A-Z ]+)+\)[? ]PRIVATE KEY-----(?:\.|\[|\|)").unwrap()
+    });
+    let has_end = memmem::find(bytes, b"-----END ").is_some();
+    memmem::find_iter(bytes, BEGIN).any(|i| {
+        let tail = &bytes[i + BEGIN.len()..];
+        let tail = &tail[..tail.len().min(128)];
+        let quoted = i > 0 && bytes[i - 1] == b'"';
+        let literal = quoted
+            && (tail.starts_with(b"\")")
+                || DUMMY.is_match(tail)
+                || (!has_end && MARKER.is_match(tail)));
+        !literal && !PATTERN.is_match(tail)
+    })
+}
+
 pub(crate) fn read_checked(
     file: File,
     path: &str,
@@ -353,14 +395,15 @@ pub(crate) fn read_checked(
     too_large: &str,
     label: &str,
 ) -> Result<Vec<u8>> {
+    // Avoid allocating the entire remaining budget for a known-oversize file.
+    // The bounded read still catches a file growing after the descriptor stat.
+    ensure!(file.metadata()?.len() <= limit as u64, "{too_large}");
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= limit, "{too_large}");
     let contains = |needle: &[u8]| memchr::memmem::find(&bytes, needle).is_some();
     ensure!(
-        !key.is_some_and(|k| path.contains(k) || contains(k.as_bytes()))
-            && !(contains(b"-----BEGIN ")
-                && (contains(b"PRIVATE KEY-----") || contains(b"PGP PRIVATE KEY BLOCK-----"))),
+        !key.is_some_and(|k| path.contains(k) || contains(k.as_bytes())) && !private_key(&bytes),
         "credential or private key detected in tracked source, refusing {label}"
     );
     Ok(bytes)
@@ -370,13 +413,72 @@ pub(super) fn capture(root: &Path, key: Option<&str>) -> Result<Snapshot> {
     pack(root, key, &tracked(root, "managed Mac jobs")?)
 }
 
-fn pack(root: &Path, key: Option<&str>, listing: &[u8]) -> Result<Snapshot> {
-    pack_project(root, key, listing, Project::Cargo)
+fn exclusions(root: &Path) -> Result<String> {
+    // Include untracked rules. A linked, invalid or oversized policy must
+    // fail closed rather than silently disclosing excluded files.
+    let mut rules = String::new();
+    if let Some(file) = ignore_file(root)? {
+        file.take(MAX_IGNORE as u64 + 1)
+            .read_to_string(&mut rules)
+            .context("read .justrustignore as UTF-8")?;
+        ensure!(rules.len() <= MAX_IGNORE, ".justrustignore exceeds 1 MiB");
+    }
+    Ok(rules)
 }
 
-enum Project<'a> {
-    Cargo,
-    Xcode { manifest: &'a str, rules: &'a str },
+// JRM2: gzip of magic, then [BE16 path bytes, u8 executable, BE32 file
+// bytes, UTF-8 path, raw content] records, terminated by a zero path length.
+// Both the service and guest can validate this without buffering a JSON tree
+// or base64 copies. Only one file and the compressed snapshot are held here.
+fn pack(root: &Path, key: Option<&str>, listing: &[u8]) -> Result<Snapshot> {
+    let rules = exclusions(root)?;
+    let ignore = JustrustIgnore::parse(&rules);
+    let mut paths = Vec::new();
+    let mut expanded = 0;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(b"JRM2")?;
+    visit(
+        root,
+        listing,
+        "Mac snapshot",
+        |path| !ignore.matches(Path::new(path)),
+        |path, mode, file| {
+            ensure!(
+                paths.len() < MAX_FILES,
+                "Mac snapshot exceeds {MAX_FILES} files, exclude non-build files in .justrustignore"
+            );
+            let bytes = read_checked(
+                file,
+                path,
+                key,
+                MAX_SOURCE - expanded,
+                "Mac snapshot exceeds 64 MiB of source, exclude non-build files in .justrustignore",
+                "Mac snapshot",
+            )?;
+            ensure!(
+                path != ".justrustignore" || bytes == rules.as_bytes(),
+                ".justrustignore changed during capture, retry"
+            );
+            // eligible() bounds the encoded path at 512 bytes.
+            encoder.write_all(&(path.len() as u16).to_be_bytes())?;
+            encoder.write_all(&[u8::from(mode & 0o111 != 0)])?;
+            encoder.write_all(&(bytes.len() as u32).to_be_bytes())?;
+            encoder.write_all(path.as_bytes())?;
+            encoder.write_all(&bytes)?;
+            expanded += bytes.len();
+            paths.push(path.to_owned());
+            Ok(())
+        },
+    )?;
+    check_paths(paths.iter().map(String::as_str).collect(), "Mac snapshot")?;
+    encoder.write_all(&[0, 0])?;
+    let gzip = encoder.finish()?;
+    Ok(Snapshot {
+        paths,
+        expanded,
+        sha256: sha256(&gzip),
+        gzip,
+    })
 }
 
 /// Capture only tracked working files under the current directory. Never use
@@ -395,23 +497,12 @@ pub(crate) fn xcode(root: &Path, project: &str, key: Option<&str>) -> Result<Sna
         "select a single .xcodeproj in the current directory"
     );
     let listing = tracked(root, "Xcode snapshots")?;
-    // Apply even untracked rules. A linked, invalid or oversized policy must
-    // fail closed rather than silently disclosing excluded files.
-    let mut rules = String::new();
-    if let Some(file) = ignore_file(root)? {
-        file.take(MAX_IGNORE as u64 + 1)
-            .read_to_string(&mut rules)
-            .context("read .justrustignore as UTF-8")?;
-        ensure!(rules.len() <= MAX_IGNORE, ".justrustignore exceeds 1 MiB");
-    }
-    pack_project(
+    pack_xcode(
         root,
         key,
         &listing,
-        Project::Xcode {
-            manifest: &format!("{project}/project.pbxproj"),
-            rules: &rules,
-        },
+        &format!("{project}/project.pbxproj"),
+        &exclusions(root)?,
     )
 }
 
@@ -444,30 +535,29 @@ fn xcode_source(path: &str) -> bool {
     })
 }
 
-fn pack_project<'a>(
+fn pack_xcode<'a>(
     root: &Path,
     key: Option<&str>,
     listing: &'a [u8],
-    project: Project<'_>,
+    manifest: &str,
+    rules: &str,
 ) -> Result<Snapshot> {
     let mut files = Vec::new();
-    let mut remaining = MAX_JSON;
+    let mut remaining = XCODE_MAX_JSON;
     let add = |path: &'a str, mode: u32, file: File| {
-        ensure!(files.len() < MAX_FILES, "Mac snapshot exceeds 4096 files");
+        ensure!(files.len() < 4096, "Xcode snapshot exceeds 4096 files");
         let bytes = read_checked(
             file,
             path,
             key,
             remaining / 4 * 3,
-            "Mac snapshot exceeds 16 MiB JSON",
+            "Xcode snapshot exceeds 16 MiB JSON",
             "Mac snapshot",
         )?;
-        if let Project::Xcode { rules, .. } = project {
-            ensure!(
-                path != ".justrustignore" || bytes == rules.as_bytes(),
-                ".justrustignore changed during capture, retry"
-            );
-        }
+        ensure!(
+            path != ".justrustignore" || bytes == rules.as_bytes(),
+            ".justrustignore changed during capture, retry"
+        );
         let data = BASE64_STANDARD.encode(bytes);
         remaining -= data.len();
         files.push(Entry {
@@ -477,31 +567,32 @@ fn pack_project<'a>(
         });
         Ok(())
     };
-    match project {
-        Project::Cargo => visit(root, listing, "Mac snapshot", |_| true, add)?,
-        Project::Xcode { manifest, rules } => {
-            let ignore = JustrustIgnore::parse(rules);
-            visit_files(
-                root,
-                listing,
-                "Xcode snapshot",
-                |path| xcode_source(path) && !ignore.matches(Path::new(path)),
-                add,
-            )?;
-            ensure!(
-                files.iter().any(|entry| entry.path == manifest),
-                "the selected .xcodeproj requires a tracked, regular, non-excluded project.pbxproj"
-            );
-        }
-    }
-    check_names(&files)?;
+    let ignore = JustrustIgnore::parse(rules);
+    visit_files(
+        root,
+        listing,
+        "Xcode snapshot",
+        |path| xcode_source(path) && !ignore.matches(Path::new(path)),
+        add,
+    )?;
+    ensure!(
+        files.iter().any(|entry| entry.path == manifest),
+        "the selected .xcodeproj requires a tracked, regular, non-excluded project.pbxproj"
+    );
+    check_paths(files.iter().map(|e| e.path).collect(), "Xcode snapshot")?;
     let paths = files.iter().map(|f| f.path.to_owned()).collect();
     let json = serde_json::to_vec(&Source { schema: 1, files })?;
-    ensure!(json.len() <= MAX_JSON, "Mac snapshot exceeds 16 MiB JSON");
+    ensure!(
+        json.len() <= XCODE_MAX_JSON,
+        "Xcode snapshot exceeds 16 MiB JSON"
+    );
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(&json)?;
     let gzip = encoder.finish()?;
-    ensure!(gzip.len() <= MAX_GZIP, "Mac snapshot exceeds 2 MiB gzip");
+    ensure!(
+        gzip.len() <= XCODE_MAX_GZIP,
+        "Xcode snapshot exceeds 2 MiB gzip"
+    );
     Ok(Snapshot {
         paths,
         expanded: json.len(),

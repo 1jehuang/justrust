@@ -25,7 +25,7 @@ justrust macos check --dry-run
 ```
 
 This works offline, does not need a login, and uses no build quota. It lists
-included paths, file count, expanded and compressed sizes, and the SHA-256
+included paths, file count, raw source and compressed sizes, and the SHA-256
 of the compressed snapshot. Review both the list and the files themselves.
 A later submission takes a fresh snapshot, so edits can change the digest.
 
@@ -38,18 +38,36 @@ A later submission takes a fresh snapshot, so edits can change the digest.
   files. **These filters cannot identify every secret.** Do not submit files
   containing credentials, private registry tokens, or material you are not
   authorized to share with the managed Mac service.
-- Use at most 4,096 files, 16 MiB of expanded JSON including base64, and
-  2 MiB compressed. Names must be safe relative UTF-8 paths, at most 512
+- Current clients can send **8,192 files and 64 MiB of raw file data**.
+  The service limits the compressed binary envelope to 72 MiB, including
+  paths and framing. Older JSON clients retain their 4,096-file, 16 MiB
+  JSON and 2 MiB compressed limits. This is separate from ordinary hosted
+  mirrors, support captures and the Xcode finisher.
+- Names must be safe relative UTF-8 paths, at most 512
   bytes total and 255 per component. Avoid case or Unicode normalization
   collisions, backslashes, colons and control characters.
+
+To omit large non-build assets, add paths to `.justrustignore` in the
+directory where you run the command. It works even when the ignore file is
+untracked. For example, if neither directory is needed at compile or test time:
+
+```text
+/assets/demos/
+/assets/readme/
+```
+
+Re-run the preview. Keep both Cargo files and any data used by build scripts,
+tests or `include_bytes!`. Exclusion rules never opt a secret back in. The
+same ignore file also affects ordinary source mirroring.
 
 ## Submit a job
 
 Sign in with `justrust login` or use the normal `JCODE_API_KEY` environment
 setting. Signing in is **not** sufficient: the account also needs prior
 managed Mac authorization under the current service policy. The client
-checks access before uploading source. There is no flag to grant access or
-accept terms. Each admitted job uses **one hosted build** from your account.
+checks access and binary upload support before collecting source. There is
+no flag to grant access or accept terms. Each admitted job uses **one hosted
+build** from your account.
 Choose the operation you need:
 
 ```sh

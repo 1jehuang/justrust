@@ -9,7 +9,6 @@ pub(crate) mod snapshot;
 mod tests;
 
 use anyhow::{Result, anyhow, ensure};
-use base64::prelude::*;
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -91,7 +90,7 @@ struct Submission<'a> {
     bin: Option<&'a str>,
     features: &'a [String],
     source_sha256: &'a str,
-    source_base64: String,
+    source_size: usize,
     policy_sha256: &'a str,
 }
 
@@ -266,7 +265,7 @@ fn submit(
             println!("{path}");
         }
         println!(
-            "{} files, {} bytes JSON, {} bytes gzip, sha256 {}",
+            "{} files, {} bytes source, {} bytes gzip, sha256 {}",
             snapshot.paths.len(),
             snapshot.expanded,
             snapshot.gzip.len(),
@@ -281,14 +280,14 @@ fn submit(
     let source = snapshot::capture(root, Some(api.key()))?;
     let id = fresh_id()?;
     let request = Submission {
-        schema: 1,
+        schema: 2,
         id: &id,
         operation,
         package: selection.package.as_deref(),
         bin,
         features: &selection.features,
         source_sha256: &source.sha256,
-        source_base64: BASE64_STANDARD.encode(&source.gzip),
+        source_size: source.gzip.len(),
         policy_sha256: &policy,
     };
     eprintln!("justrust: macos job {id}");
@@ -305,7 +304,7 @@ fn submit(
     eprintln!(
         "justrust: recover with `justrust macos wait {id}{output}` or cancel with `justrust macos cancel {id}`"
     );
-    let job = api.submit(&request)?;
+    let job = api.submit(&request, &source.gzip)?;
     job.validate(&id, Some((operation, &source.sha256)))?;
     if selection.detach {
         job.report(&api, None)

@@ -1,4 +1,4 @@
-//! Narrow, authenticated JSON transport. Never shell out or print an error
+//! Authenticated binary upload and JSON control messages. Never print an error
 //! body, URL, header, invalid response field or transport error chain.
 
 use super::{
@@ -6,6 +6,7 @@ use super::{
 };
 use crate::remote_hosted::{self, Creds, DEFAULT_BUILD_BASE};
 use anyhow::{Result, anyhow, bail, ensure};
+use base64::prelude::*;
 use serde::{Deserialize, de::DeserializeOwned};
 use std::io::Read;
 use std::net::SocketAddr;
@@ -24,8 +25,9 @@ pub(super) enum Action {
     Cancel,
 }
 
-enum Reply {
+enum Reply<'a> {
     Preflight,
+    Submission(&'a str),
     Job,
     Artifact,
 }
@@ -34,6 +36,7 @@ enum Reply {
 #[serde(deny_unknown_fields)]
 struct Policy {
     schema: u8,
+    snapshot: u8,
     provider: String,
     target: String,
     policy_sha256: String,
@@ -132,6 +135,7 @@ impl Client {
         let policy: Policy = self.request("", None, Reply::Preflight)?;
         ensure!(
             policy.schema == 1
+                && policy.snapshot == 2
                 && policy.provider == "nomac"
                 && policy.target == TARGET
                 && lower_hex(&policy.policy_sha256, 64),
@@ -140,10 +144,13 @@ impl Client {
         Ok(policy.policy_sha256)
     }
 
-    pub(super) fn submit(&self, submission: &Submission<'_>) -> Result<Job> {
-        let bytes = serde_json::to_vec(submission)?;
-        ensure!(bytes.len() <= 3 << 20, "managed Mac upload exceeds limit");
-        self.request("", Some(&bytes), Reply::Job)
+    pub(super) fn submit(&self, submission: &Submission<'_>, gzip: &[u8]) -> Result<Job> {
+        let metadata = BASE64_STANDARD.encode(serde_json::to_vec(submission)?);
+        ensure!(
+            metadata.len() <= 4096 && gzip.len() == submission.source_size,
+            "invalid Mac job metadata"
+        );
+        self.request("", Some(gzip), Reply::Submission(&metadata))
     }
 
     pub(super) fn job(&self, id: &str, action: Action) -> Result<Job> {
@@ -162,36 +169,53 @@ impl Client {
         &self,
         path: &str,
         body: Option<&[u8]>,
-        reply: Reply,
+        reply: Reply<'_>,
     ) -> Result<T> {
         let limit = match reply {
             Reply::Preflight => 4096,
-            Reply::Job => 512 << 10,
+            Reply::Job | Reply::Submission(_) => 512 << 10,
             Reply::Artifact => MAX_ARTIFACT / 3 * 4 + 1024,
         };
         // All operations are idempotent for the same ID. Reuse the original
         // bytes, including ID, source and policy, after an ambiguous failure.
         for attempt in 0..=2 {
-            let timeout = self
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(45));
+            let timeout =
+                self.deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(
+                        if matches!(reply, Reply::Submission(_)) {
+                            180
+                        } else {
+                            45
+                        },
+                    ));
             ensure!(!timeout.is_zero(), TIMEOUT);
             let mut bytes = body.unwrap_or_default();
             let mut empty = ();
-            let request = ureq::http::Request::builder()
+            let mut request = ureq::http::Request::builder()
                 .method(if body.is_some() { "POST" } else { "GET" })
                 .uri(format!("{}{path}", self.endpoint))
                 .header("Authorization", self.auth.clone())
                 .header("X-Justrust-Client-Version", env!("CARGO_PKG_VERSION"))
-                .header("Accept", "application/json")
-                .header("Content-Type", "application/json")
-                .body(if body.is_some() {
-                    bytes.as_body()
-                } else {
-                    empty.as_body()
-                })
-                .map_err(|_| anyhow!("invalid managed Mac request"))?;
+                .header("Accept", "application/json");
+            if matches!(reply, Reply::Preflight) {
+                request = request.header("X-Justrust-Mac-Snapshot", "2");
+            }
+            let request = if let Reply::Submission(metadata) = reply {
+                // The source is the entire fixed-length request body. The service
+                // can stream it to private storage without a second base64 copy.
+                request
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-Justrust-Mac-Job", metadata)
+            } else {
+                request.header("Content-Type", "application/json")
+            }
+            .body(if body.is_some() {
+                bytes.as_body()
+            } else {
+                empty.as_body()
+            })
+            .map_err(|_| anyhow!("invalid managed Mac request"))?;
             let delay = Duration::from_secs(1 << attempt);
             let mut response = match request
                 .with_agent(&self.agent)
@@ -219,7 +243,9 @@ impl Client {
                     continue;
                 }
             }
-            if status != 200 && !(status == 202 && matches!(reply, Reply::Job)) {
+            if status != 200
+                && !(status == 202 && matches!(reply, Reply::Job | Reply::Submission(_)))
+            {
                 let reason = match status {
                     300..=399 => "redirect refused",
                     401 => "sign in again with `justrust login`",
@@ -229,7 +255,9 @@ impl Client {
                     }
                     404 => "job not found for this account or managed Mac service unavailable",
                     409 => "job or policy conflict, check the job ID before resubmitting",
-                    413 => "source snapshot too large",
+                    413 => {
+                        "source snapshot too large, exclude non-build files in .justrustignore and review with justrust macos check --dry-run"
+                    }
                     429 => "rate limited, try again later",
                     _ => "service unavailable or request rejected",
                 };
