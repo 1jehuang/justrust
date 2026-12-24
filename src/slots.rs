@@ -24,6 +24,8 @@
 //!   `JUSTRUST_SLOT_WARM_REUSE=0` restores allocation-before-idle-reuse for
 //!   controlled comparisons. It does not disable existing join behavior.
 //! - A new slot is seeded with a reflink copy when the shared profile is idle.
+//!   On a local Mac without an explicit session or existing slots, keep an
+//!   idle shared target rather than cloning it for the first ordinary check.
 //!   Without reflinks, an uncontended command keeps the shared fast path; a
 //!   contended command starts a private slot without copying mutable artifacts
 //!   or the large incremental cache. Later commands reuse that warm slot.
@@ -1313,6 +1315,53 @@ fn snapshot_guard(profile: &Path) -> Option<(File, File)> {
     Some((native, legacy))
 }
 
+/// Only ordinary local invocations may avoid starting a private pool on APFS.
+/// Explicit session ownership, hosted workers and compiler overrides keep the
+/// existing selection policy, including its compiler-specific sticky slots.
+fn automatic_mac_request(args: &[OsString], get: impl Fn(&str) -> Option<OsString>) -> bool {
+    if [
+        crate::route::ON_AGENT,
+        "JUSTRUST_SLOTS",
+        "JUSTRUST_SLOTS_ALL",
+        "JUSTRUST_SLOT_SESSION",
+        "JCODE_SESSION_ID",
+        "RUSTC",
+        "CARGO_BUILD_RUSTC",
+        "RUSTUP_TOOLCHAIN",
+    ]
+    .iter()
+    .any(|name| get(name).is_some())
+    {
+        return false;
+    }
+    get("JUSTRUST_TOOLCHAIN")
+        .is_none_or(|tc| matches!(tc.to_str(), Some("" | "system" | "off" | "0" | "none")))
+        && !args.iter().take_while(|a| *a != "--").any(|arg| {
+            arg.to_str().is_some_and(|s| {
+                s.starts_with('+') || s == "--config" || s.starts_with("--config=")
+            })
+        })
+}
+
+/// Never bypass a private lease (even one still seeding, before its metadata
+/// exists). The probe is advisory: Cargo still locks and validates every input.
+fn idle_before_first_slot(root: &Path, shared: &Path) -> bool {
+    let empty = match std::fs::read_dir(root) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !empty {
+        return false;
+    }
+    let Some((native, legacy)) = snapshot_guard(shared) else {
+        return false;
+    };
+    // A concurrent fork can briefly share our open descriptors until exec.
+    let _ = native.unlock();
+    let _ = legacy.unlock();
+    true
+}
+
 fn same_compile_request(a: &str, b: &str) -> bool {
     // Idle-slot locality only. In-flight joins still require exact equality.
     fn fields(key: &str) -> impl Iterator<Item = &str> {
@@ -1576,6 +1625,14 @@ fn acquire_with_probe_and_fs(
         return None;
     }
     let root = target.join("justrust-slots");
+    let automatic_mac =
+        cfg!(target_os = "macos") && automatic_mac_request(args, |k| std::env::var_os(k));
+    if automatic_mac
+        && idle_before_first_slot(&root, &shared_profile)
+        && std::env::current_dir().is_ok_and(|cwd| !crate::toolchain::project_pinned(&cwd))
+    {
+        return None;
+    }
     std::fs::create_dir_all(&root).ok()?;
     let can_seed = if non_reflink_fs(&root) {
         false
@@ -2443,6 +2500,61 @@ mod tests {
             &os(&["test", "--", "-Zfine-grain-locking"]),
             false
         ));
+    }
+
+    #[test]
+    fn mac_shared_fast_path_only_applies_to_implicit_local_requests() {
+        let check = os(&["check"]);
+        assert!(automatic_mac_request(&check, |_| None));
+        assert!(automatic_mac_request(
+            &os(&["test", "--", "--config", "+arg"]),
+            |k| { (k == "JUSTRUST_TOOLCHAIN").then(|| "system".into()) }
+        ));
+        for key in [
+            crate::route::ON_AGENT,
+            "JUSTRUST_SLOTS",
+            "JUSTRUST_SLOTS_ALL",
+            "JUSTRUST_SLOT_SESSION",
+            "JCODE_SESSION_ID",
+            "JUSTRUST_TOOLCHAIN",
+            "RUSTUP_TOOLCHAIN",
+            "RUSTC",
+            "CARGO_BUILD_RUSTC",
+        ] {
+            assert!(
+                !automatic_mac_request(&check, |k| (k == key).then(|| "1".into())),
+                "{key}"
+            );
+        }
+        for args in [
+            os(&["+nightly", "check"]),
+            os(&["check", "--config", "build.rustc='other'"]),
+            os(&["test", "--config=other.toml"]),
+        ] {
+            assert!(!automatic_mac_request(&args, |_| None));
+        }
+    }
+
+    #[test]
+    fn mac_shared_fast_path_requires_idle_cargo_and_no_private_pool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("justrust-slots");
+        let shared = tmp.path().join("debug");
+        std::fs::create_dir(&shared).unwrap();
+        assert!(idle_before_first_slot(&root, &shared));
+        assert!(!root.exists());
+        std::fs::create_dir(&root).unwrap();
+        assert!(idle_before_first_slot(&root, &shared));
+        for name in ["0.json", "0.req", "0.lock"] {
+            std::fs::write(root.join(name), b"").unwrap();
+            assert!(!idle_before_first_slot(&root, &shared), "{name}");
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        for name in [".cargo-build-lock", ".cargo-lock"] {
+            let writer = try_lock(&shared.join(name)).unwrap();
+            assert!(!idle_before_first_slot(&root, &shared), "{name}");
+            writer.unlock().unwrap();
+        }
     }
 
     #[test]
