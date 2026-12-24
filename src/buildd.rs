@@ -809,7 +809,8 @@ pub fn source_roots(cwd: &Path) -> Vec<PathBuf> {
     let mut roots = vec![root.clone()];
     let mut manifests: Vec<PathBuf> = vec![root.join("Cargo.toml")];
     let mut seen = std::collections::HashSet::new();
-    let re = regex::Regex::new(r#"path\s*=\s*"([^"]+)""#).expect("regex");
+    static PATH_DEP: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"path\s*=\s*"([^"]+)""#).expect("regex"));
     while let Some(m) = manifests.pop() {
         if !seen.insert(m.clone()) {
             continue;
@@ -818,7 +819,7 @@ pub fn source_roots(cwd: &Path) -> Vec<PathBuf> {
             continue;
         };
         let base = m.parent().unwrap_or(Path::new("/"));
-        for c in re.captures_iter(&text) {
+        for c in PATH_DEP.captures_iter(&text) {
             let p = normalize(&base.join(&c[1]));
             // `path` of a [lib]/[[bin]] target names a file, not a crate.
             let dir = if p.join("Cargo.toml").is_file() {
@@ -1120,31 +1121,107 @@ fn source_stamp_observed(
         phase("root-start");
         // Sorted siblings visited depth first produce Path's component order.
         let mut stack = vec![(root.to_owned(), true)];
-        while let Some((path, directory)) = stack.pop() {
-            if !directory {
-                if let Ok(m) = std::fs::metadata(&path) {
-                    add(&path, &m);
+        let files = std::iter::from_fn(|| {
+            loop {
+                let (path, directory) = stack.pop()?;
+                if !directory {
+                    return Some(path);
                 }
-                continue;
-            }
-            let Ok(rd) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            let first = stack.len();
-            for entry in rd.flatten() {
-                let Ok(ft) = entry.file_type() else { continue };
-                let path = entry.path();
-                if (ft.is_dir() || prune.mirror.is_some())
-                    && prune.skips(&path, &entry.file_name().to_string_lossy(), ft.is_dir())
-                {
+                let Ok(rd) = std::fs::read_dir(&path) else {
                     continue;
+                };
+                let first = stack.len();
+                for entry in rd.flatten() {
+                    let Ok(ft) = entry.file_type() else { continue };
+                    let path = entry.path();
+                    if (ft.is_dir() || prune.mirror.is_some())
+                        && prune.skips(&path, &entry.file_name().to_string_lossy(), ft.is_dir())
+                    {
+                        continue;
+                    }
+                    stack.push((path, ft.is_dir()));
                 }
-                stack.push((path, ft.is_dir()));
+                stack[first..].sort_unstable_by(|a, b| b.0.as_os_str().cmp(a.0.as_os_str()));
             }
-            stack[first..].sort_unstable_by(|a, b| b.0.as_os_str().cmp(a.0.as_os_str()));
-        }
+        });
+        stamp_files(
+            files,
+            || {
+                cfg!(target_os = "linux")
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8)
+            },
+            add,
+        );
         phase("walk-hash");
     })
+}
+
+// Most workspaces should not even start a helper. On large Linux trees,
+// stat a bounded window in parallel, feeding exactly the same metadata in
+// the original traversal order. Never cache a stat between two requests:
+// this stamp decides when another caller may share a running build.
+fn stamp_files(
+    mut files: impl Iterator<Item = PathBuf>,
+    parallel: impl FnOnce() -> bool,
+    add: &mut dyn FnMut(&Path, &std::fs::Metadata),
+) {
+    const SERIAL: usize = 512;
+    const WINDOW: usize = 4096;
+    let read = |p: &Path, add: &mut dyn FnMut(&Path, &std::fs::Metadata)| {
+        if let Ok(m) = std::fs::metadata(p) {
+            add(p, &m);
+        }
+    };
+    for _ in 0..SERIAL {
+        let Some(path) = files.next() else { return };
+        read(&path, add);
+    }
+    if !parallel() {
+        for path in files {
+            read(&path, add);
+        }
+        return;
+    }
+    let mut window = Vec::with_capacity(WINDOW);
+    loop {
+        window.clear();
+        window.extend(files.by_ref().take(WINDOW));
+        if window.len() < SERIAL {
+            for path in &window {
+                read(path, add);
+            }
+            return;
+        }
+        std::thread::scope(|scope| {
+            let (first, rest) = window.split_at(window.len().div_ceil(4));
+            let mut jobs = Vec::with_capacity(3);
+            for part in rest.chunks(first.len()) {
+                let handle = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    part.iter()
+                        .map(|p| std::fs::metadata(p).ok())
+                        .collect::<Vec<_>>()
+                });
+                jobs.push((part, handle));
+            }
+            for path in first {
+                read(path, add);
+            }
+            for (part, handle) in jobs {
+                if let Some(rows) = handle.ok().and_then(|h| h.join().ok()) {
+                    for (path, row) in part.iter().zip(rows) {
+                        if let Some(m) = row {
+                            add(path, &m);
+                        }
+                    }
+                } else {
+                    // Thread budget exhausted: still cover every input.
+                    for path in part {
+                        read(path, add);
+                    }
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -3156,6 +3233,40 @@ mod tests {
                 .collect(),
             prebuild: false,
         }
+    }
+
+    #[test]
+    fn stamp_windows_preserve_input_order_missing_files_and_repeated_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = (0..11)
+            .map(|i| dir.path().join(format!("input-{i}")))
+            .collect::<Vec<_>>();
+        for (i, p) in files.iter().enumerate().skip(1) {
+            std::fs::write(p, vec![42; i]).unwrap();
+        }
+        let scan = |count: usize, parallel| {
+            let mut rows = Vec::new();
+            stamp_files(
+                files.iter().cloned().cycle().take(count),
+                || parallel,
+                &mut |p, m| {
+                    rows.push((p.to_owned(), m.len(), crate::sys::file_id(m)));
+                },
+            );
+            rows
+        };
+        for count in [0, 511, 513, 1024, 1027, 4701, 5421] {
+            let expected = scan(count, false);
+            assert_eq!(expected.len(), count - count.div_ceil(files.len()));
+            assert_eq!(scan(count, true), expected);
+        }
+        let previous = scan(1111, true);
+        std::fs::write(&files[0], "appeared").unwrap();
+        std::fs::remove_file(&files[1]).unwrap();
+        std::fs::write(&files[2], "updated").unwrap();
+        let actual = scan(1111, true);
+        assert_ne!(actual, previous);
+        assert_eq!(actual, scan(1111, false));
     }
 
     #[test]
