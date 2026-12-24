@@ -94,6 +94,16 @@ pub fn plan(
     env: &[(String, String)],
     salt: Vec<String>,
 ) -> Option<Plan> {
+    let portable = portable_enabled();
+    if cfg!(target_os = "macos")
+        && !portable
+        && !target_bound_enabled()
+        && salt.is_empty()
+        && !crate::buildd::is_guess()
+        && unpacked_macos_executable(args)
+    {
+        return None;
+    }
     let root = cache_dir()?;
     depcache::plan_with(
         real,
@@ -103,9 +113,78 @@ pub fn plan(
             root,
             salt,
             cwd: None,
-            portable: portable_enabled(),
+            portable,
         }),
     )
+}
+
+/// Cargo's native unpacked debug links normally put absolute paths to the
+/// target's object files in Apple's debug map. Those executables fail the
+/// target-reference guard. Decline before hashing every linked rlib, not
+/// after staging the whole binary. Keep the normal path for build scripts
+/// (which need wrapping), custom profiles, cross builds and remapped links.
+fn unpacked_macos_executable(args: &[OsString]) -> bool {
+    let mut link = false;
+    let mut named = false;
+    let mut executable = false;
+    let mut debug = false;
+    let mut unpacked = false;
+    let mut output = None;
+    let mut classic_deps = None;
+    let mut it = args.iter();
+    while let Some(value) = it.next() {
+        let Some(arg) = value.to_str() else {
+            return false;
+        };
+        let mut next = || it.next().and_then(|s| s.to_str());
+        match arg {
+            "--crate-name" if next().is_some_and(|name| !name.starts_with("build_script_")) => {
+                named = true;
+            }
+            "--out-dir" if output.is_none() => output = next().map(Path::new),
+            "-L" => {
+                let Some(dir) = next().and_then(|v| v.strip_prefix("dependency=")) else {
+                    return false;
+                };
+                if Path::new(dir).ends_with("debug/deps") {
+                    classic_deps = Some(Path::new(dir));
+                }
+            }
+            "--crate-type" if next() == Some("bin") => executable = true,
+            "--test" | "--crate-type=bin" => executable = true,
+            "--emit=dep-info,link" => link = true,
+            "-C" => match next() {
+                Some("debuginfo=2") => debug = true,
+                Some("split-debuginfo=unpacked") => unpacked = true,
+                Some(v)
+                    if !["debuginfo", "split", "strip", "link"]
+                        .iter()
+                        .any(|k| v.starts_with(k)) => {}
+                _ => return false,
+            },
+            _ if arg.starts_with("--target")
+                || arg.starts_with("--out-dir")
+                || arg.starts_with("-L")
+                || arg.starts_with('@')
+                || arg.starts_with("--remap-path-prefix")
+                || arg.starts_with("-Z")
+                || arg.starts_with("--codegen")
+                || arg.starts_with("-C")
+                || arg.starts_with("--crate-")
+                || arg.starts_with("--emit") =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    let Some(out) = output else { return false };
+    // Classic Cargo passes its own deps directory as -L. Newer Cargo
+    // uses a per-unit out directory and only passes -L for indirect deps.
+    let standard = classic_deps == Some(out)
+        || (depcache::is_unit_out_dir(out)
+            && depcache::profile_dir(out).is_some_and(|p| p.ends_with("debug")));
+    named && link && executable && debug && unpacked && out.is_absolute() && standard
 }
 
 /// Prefer portable artifacts, then artifacts valid only at this exact target
@@ -514,8 +593,91 @@ fn append_once(manifest: &Path, line: &str) -> Option<()> {
 
 /// `justrust __localcache-finish <staged dir>`: background commit.
 pub fn finish_main(dir: PathBuf) -> ! {
+    #[cfg(target_os = "macos")]
+    if !portable_enabled()
+        && !target_bound_enabled()
+        && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
+        && let Some(run) = std::env::var_os("JUSTRUST_RUN_DIR")
+        && let Some(package) = std::env::var_os("CARGO_MANIFEST_DIR")
+    {
+        yield_to_linker(
+            &dir,
+            Path::new(&run),
+            Path::new(&package),
+            std::thread::sleep,
+        );
+    }
     finish_admitted(&dir);
     std::process::exit(0);
+}
+
+/// Only defer when a local build looks likely to link a debug binary next.
+/// In particular --lib and an unrecognized request must publish immediately.
+#[cfg(any(target_os = "macos", test))]
+fn expects_link(run: &Path, package: &Path) -> bool {
+    let Some(meta) = std::fs::read(run.join("meta.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<crate::record::Meta>(&b).ok())
+    else {
+        return false;
+    };
+    if !matches!(meta.subcommand.as_str(), "build" | "b" | "run" | "r")
+        || meta.toolchain.is_some()
+        || meta.rustc_wrapper.is_some()
+    {
+        return false;
+    }
+    let mut bin = false;
+    for arg in meta.args.iter().take_while(|a| *a != "--") {
+        match arg.split('=').next().unwrap_or_default() {
+            "--lib" | "--release" | "-r" | "--profile" | "--target" | "--example"
+            | "--examples" | "--test" | "--tests" | "--bench" | "--benches" => return false,
+            "--bin" | "--bins" => bin = true,
+            _ => {}
+        }
+    }
+    bin || package.join("src/main.rs").is_file()
+}
+
+/// Reading and checking a large new rlib can stall ld64 reading the same
+/// pages (67 to 147 ms for an 81 MiB library). Only in the detached Mac
+/// finisher, give the link a head start until the recording is complete.
+/// Bound both the grace period and the number of waiting processes. Do not
+/// tie up the writer slot, and still check the staged inode after yielding.
+#[cfg(any(target_os = "macos", test))]
+fn yield_to_linker(
+    dir: &Path,
+    run: &Path,
+    package: &Path,
+    mut pause: impl FnMut(std::time::Duration),
+) {
+    let Some(root) = dir.parent().and_then(Path::parent) else {
+        return;
+    };
+    let summary = run.join("summary.json");
+    if summary.is_file() {
+        return;
+    }
+    let large_archive = std::fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.any(|entry| {
+            entry.is_ok_and(|e| {
+                e.path().extension().is_some_and(|ext| ext == "rlib")
+                    && e.metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() >= 8 * 1024 * 1024)
+            })
+        })
+    });
+    if large_archive
+        && expects_link(run, package)
+        && let Some(_waiter) = try_finish_lock(&root.join("finish.yield.lock"))
+    {
+        for _ in 0..20 {
+            if summary.is_file() {
+                break;
+            }
+            pause(std::time::Duration::from_millis(8));
+        }
+    }
 }
 
 /// Same non-blocking writer limit and cache eviction for a detached
@@ -583,6 +745,18 @@ fn finisher_admission(root: &Path) -> Option<std::fs::File> {
     finisher_admission_with(root, slots, wait)
 }
 
+fn try_finish_lock(path: &Path) -> Option<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
 fn finisher_admission_with(
     root: &Path,
     slots: usize,
@@ -599,16 +773,7 @@ fn finisher_admission_with(
             } else {
                 format!("finish.{slot}.lock")
             };
-            let Ok(file) = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(root.join(name))
-            else {
-                continue;
-            };
-            if file.try_lock().is_ok() {
+            if let Some(file) = try_finish_lock(&root.join(name)) {
                 return Some(file);
             }
         }
@@ -836,6 +1001,139 @@ fn maybe_gc(root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unpacked_mac_debug_executables_decline_before_hashing() {
+        let skip = |args: &str| {
+            unpacked_macos_executable(
+                &args
+                    .split_whitespace()
+                    .map(OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let flags = "--emit=dep-info,link -C embed-bitcode=no -C debuginfo=2 -C split-debuginfo=unpacked --out-dir /p/debug/deps -L dependency=/p/debug/deps";
+        let bin = format!("--crate-name app --crate-type bin {flags} -C metadata=1234");
+        let unit = bin.replace(
+            "/p/debug/deps -L dependency=/p/debug/deps",
+            "/p/debug/build/app/0123456789abcdef/out",
+        );
+        assert_eq!(skip(&bin), cfg!(unix));
+        assert_eq!(
+            skip(&format!("--crate-name app {flags} --test")),
+            cfg!(unix)
+        );
+        assert_eq!(skip(&unit), cfg!(unix));
+        assert_eq!(
+            skip(&format!(
+                "{unit} -L dependency=/p/debug/build/lib/1234567812345678/out"
+            )),
+            cfg!(unix)
+        );
+        for change in [
+            unit.replace("0123456789abcdef", "not-a-unit"),
+            unit.replace("/debug/", "/release/"),
+            bin.replace("/debug/", "/custom/"),
+            bin.replace("/p/", "p/"),
+            bin.replace("dependency=/p/", "dependency=/other/"),
+            bin.replace("-L dependency=/p/debug/deps", ""),
+            bin.replace("--crate-name app ", ""),
+            bin.replace("name app", "name build_script_build"),
+            bin.replace("type bin", "type lib"),
+            bin.replace("type bin", "type proc-macro"),
+            bin.replace("dep-info,link", "dep-info,metadata"),
+            bin.replace("unpacked", "packed"),
+            bin.replace("debuginfo=2", "debuginfo=0"),
+            format!("{bin} -C split-debuginfo=off"),
+            format!("{bin} -Cdebuginfo=0"),
+            format!("{bin} -C strip=debuginfo"),
+            format!("{bin} -C linker=other"),
+            format!("{bin} -Z unstable-options"),
+            format!("{bin} --remap-path-prefix=target=/build"),
+            format!("{bin} --target x86_64-unknown-linux-gnu"),
+            format!("{bin} --target aarch64-apple-darwin"),
+            format!("{bin} @response-file"),
+        ] {
+            assert!(!skip(&change), "{change}");
+        }
+    }
+
+    #[test]
+    fn only_likely_local_debug_links_get_an_archive_head_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let request = |cmd: &str| {
+            let meta = crate::record::Meta {
+                subcommand: cmd.split_whitespace().next().unwrap().into(),
+                args: cmd.split_whitespace().map(str::to_owned).collect(),
+                ..Default::default()
+            };
+            std::fs::write(dir.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+            expects_link(dir, dir)
+        };
+        assert!(!request("build"));
+        assert!(request("b --bin=tool"));
+        std::fs::create_dir(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "").unwrap();
+        assert!(request("build --locked --offline"));
+        assert!(request("run -- --lib"));
+        for cmd in [
+            "build --lib",
+            "build --release",
+            "build --profile=release",
+            "build --target aarch64-apple-darwin",
+            "check",
+            "test --lib",
+        ] {
+            assert!(!request(cmd), "{cmd}");
+        }
+        std::fs::write(dir.join("meta.json"), "{").unwrap();
+        assert!(!expects_link(dir, dir));
+    }
+
+    #[test]
+    fn archive_yield_is_bounded_and_leaves_the_writer_free() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let stage = root.join("s/first");
+        let run = root.join("run");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir(&run).unwrap();
+        let small = stage.join("libtest.rlib");
+        std::fs::write(&small, b"small").unwrap();
+        let meta = crate::record::Meta {
+            subcommand: "build".into(),
+            args: vec!["build".into(), "--bins".into()],
+            ..Default::default()
+        };
+        std::fs::write(run.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        yield_to_linker(&stage, &run, root, |_| panic!("small archive"));
+        std::fs::File::create(&small)
+            .unwrap()
+            .set_len(8 * 1024 * 1024)
+            .unwrap();
+        yield_to_linker(&stage, &root.join("other"), root, |_| {
+            panic!("not recording")
+        });
+        let mut time = std::time::Duration::ZERO;
+        yield_to_linker(&stage, &run, root, |dt| time += dt);
+        assert_eq!(time.as_millis(), 160);
+        // A concurrent fork can briefly retain the first root's lock.
+        let second = tempfile::tempdir().unwrap();
+        let root = second.path();
+        let stage = root.join("s/next");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::hard_link(&small, stage.join("next.rlib")).unwrap();
+        let mut steps = 0;
+        yield_to_linker(&stage, &run, root, |_| {
+            assert!(finisher_admission_with(root, 1, None).is_some());
+            yield_to_linker(&stage, &run, root, |_| panic!("two waiting finishers"));
+            steps += 1;
+            std::fs::write(run.join("summary.json"), "{}").unwrap();
+        });
+        assert_eq!(steps, 1);
+        yield_to_linker(&stage, &run, root, |_| panic!("completed run"));
+    }
 
     #[cfg(unix)]
     #[test]
