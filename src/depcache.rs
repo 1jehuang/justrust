@@ -1287,7 +1287,12 @@ pub(crate) fn extern_hash(path: &Path) -> Option<String> {
             h.field(&b);
             h.hex()
         }
-        None if cfg!(target_os = "macos") && contains_code && meta.len() >= 8 * 1024 * 1024 => {
+        None if contains_code
+            && meta.len() >= 8 * 1024 * 1024
+            && (cfg!(target_os = "macos")
+                || (cfg!(target_os = "linux")
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1))) =>
+        {
             let file = std::fs::File::open(path).ok()?;
             if stamp(&file.metadata().ok()?) != st {
                 return None;
@@ -1743,8 +1748,8 @@ pub(crate) fn hash_file_content(path: &Path) -> Option<String> {
     hash_open_file(f, &mut vec![0; FILE_HASH_CHUNK])
 }
 
-/// A large rebuilt rlib can cost nearly as much to key on Apple Silicon as
-/// to link. Pipeline the two independent H128 streams, not chunks of a new
+/// A large rebuilt rlib can cost nearly as much to key as to link.
+/// Pipeline the two independent H128 streams, not chunks of a new
 /// digest. Read once to EOF, with exactly the same bytes in both lanes and
 /// the same length field as every existing private and shared cache key.
 fn hash_archive(mut f: impl std::io::Read) -> Option<String> {
@@ -2691,6 +2696,16 @@ mod tests {
             "different executed macro code must never share a dependent key"
         );
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn large_code_extern_key_matches_serial_content_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = vec![0xab; 8 * FILE_HASH_CHUNK + 7];
+        let file = dir.path().join("large.rlib");
+        std::fs::write(&file, bytes).unwrap();
+        let expected = format!("f{}", hash_file_content(&file).unwrap());
+        assert_eq!(extern_hash(&file).as_deref(), Some(expected.as_str()));
     }
 
     #[test]
