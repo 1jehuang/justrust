@@ -844,9 +844,25 @@ fn record(
         .iter()
         .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
         .collect();
+    // Start only after potentially unbounded toolchain and slot waits. Overlap
+    // the process walk with metadata (including Linux memory-block reads),
+    // scope setup and command preparation, never with Cargo itself.
+    let ncpu = procfs::ncpu();
+    let subcommand = subcommand(args).unwrap_or_default();
+    let on_agent = std::env::var_os(crate::route::ON_AGENT).is_some();
+    let pending = PendingScan::start(
+        ncpu,
+        pinned.is_none()
+            && !on_agent
+            && matches!(
+                subcommand.as_str(),
+                "build" | "b" | "check" | "c" | "test" | "t"
+            )
+            && std::env::var_os("JUSTRUST_REAL_CARGO").is_none()
+            && std::env::var_os("JUSTRUST_CARGO_RESIDENT_DIR").is_none(),
+    );
     // Keep routing history and command replay on the original caller argv.
-    let private_arm = std::env::var_os(crate::route::ON_AGENT).is_some()
-        && crate::remote_artifacts::arm64_worker_args(args);
+    let private_arm = on_agent && crate::remote_artifacts::arm64_worker_args(args);
     let meta = Meta {
         id: id.to_owned(),
         args: args
@@ -855,7 +871,7 @@ fn record(
             .filter(|(i, _)| !private_arm || *i != 1)
             .map(|(_, a)| a.to_string_lossy().into_owned())
             .collect(),
-        subcommand: subcommand(args).unwrap_or_default(),
+        subcommand,
         cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
         start: paths::now(),
         pid: std::process::id(),
@@ -864,7 +880,7 @@ fn record(
         rustc_wrapper: std::env::var("RUSTC_WRAPPER").ok(),
         agent_session: std::env::var("JCODE_SESSION_ID").ok(),
         tty,
-        ncpu: procfs::ncpu(),
+        ncpu,
         mem_total_mb: procfs::installed_mb().unwrap_or(0),
         env,
         slot: slot.as_ref().map(|s| s.info.clone()),
@@ -1058,7 +1074,7 @@ fn record(
 
     // Establish the CPU interval before Cargo can do any work. A baseline
     // taken by the sampler thread after spawn loses most of a short build.
-    let baseline = SampleBaseline::capture();
+    let baseline = SampleBaseline::capture(pending);
     crate::e2e::mark("record_baseline");
     let start = baseline.sample.t;
     // Early diagnostics (opt-in): a resident rust-analyzer answers in
@@ -1752,6 +1768,65 @@ fn sampled_tree_cpu_delta<'a>(
 /// outside cargo's process tree and writes its pid here.
 const DAEMON_PID_FILE: &str = "cargo-daemon.pid";
 
+struct ProcessSeed {
+    observed: std::time::Instant,
+    reader: procfs::ProcessReader,
+    tracked: HashMap<(i32, u64), Tracked>,
+    foreign_rustc_procs: usize,
+}
+
+impl ProcessSeed {
+    fn scan() -> Self {
+        let mut reader = procfs::ProcessReader::default();
+        let processes = reader.boundary_snapshot();
+        Self::from_snapshot(reader, &processes)
+    }
+
+    fn from_snapshot(reader: procfs::ProcessReader, processes: &[procfs::ProcStat]) -> Self {
+        let observed = std::time::Instant::now();
+        let foreign_rustc_procs = processes.iter().filter(|p| p.comm == "rustc").count();
+        // Existing daemons can join the build tree later. Their pre-build
+        // lifetime CPU is not work done during this run.
+        let mut tracked = HashMap::with_capacity(processes.len());
+        sampled_tree_cpu_delta(processes, &mut tracked);
+        Self {
+            observed,
+            reader,
+            tracked,
+            foreign_rustc_procs,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingScan(Option<std::thread::JoinHandle<ProcessSeed>>);
+
+impl PendingScan {
+    fn start(ncpu: usize, local_stock: bool) -> Self {
+        if !cfg!(unix) || !local_stock || ncpu < 4 {
+            return Self::default();
+        }
+        Self(std::thread::Builder::new().spawn(ProcessSeed::scan).ok())
+    }
+
+    fn finish(mut self, ready: std::time::Instant) -> Option<ProcessSeed> {
+        let seed = self.0.take()?.join().ok()?;
+        // Do not use a snapshot that already ended during setup. A stalled
+        // scope move, tool lookup or test pool start must not age the baseline.
+        (seed.observed >= ready).then_some(seed)
+    }
+}
+
+impl Drop for PendingScan {
+    fn drop(&mut self) {
+        // Setup errors can fall back to exec_cargo. Don't leave a detached
+        // parallel walk competing with that build.
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 struct SampleBaseline {
     sample: Sample,
     cpu: Option<procfs::CpuTimes>,
@@ -1761,15 +1836,17 @@ struct SampleBaseline {
 }
 
 impl SampleBaseline {
-    fn capture() -> Self {
+    fn capture(pending: PendingScan) -> Self {
+        let ProcessSeed {
+            reader,
+            tracked,
+            foreign_rustc_procs,
+            ..
+        } = pending
+            .finish(std::time::Instant::now())
+            .unwrap_or_else(ProcessSeed::scan);
+        // All real interval boundaries stay on this thread after the join.
         let mem_available_mb = procfs::meminfo().map(|m| m.available_mb).unwrap_or(0);
-        let mut reader = procfs::ProcessReader::default();
-        let processes = reader.boundary_snapshot();
-        let foreign_rustc_procs = processes.iter().filter(|p| p.comm == "rustc").count();
-        // Existing daemons can join the build tree later. Their pre-build
-        // lifetime CPU is not work done during this run.
-        let mut tracked = HashMap::with_capacity(processes.len());
-        sampled_tree_cpu_delta(&processes, &mut tracked);
         let psi = procfs::pressure();
         let cpu = procfs::cpu_times();
         Self {
@@ -2365,7 +2442,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("justrust-short-sample-{}", super::new_run_id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let baseline = super::SampleBaseline::capture();
+        let baseline = super::SampleBaseline::capture(super::PendingScan::start(4, true));
         let start = baseline.sample.t;
         let lines = Mutex::new(super::OutputCapture {
             lines: Vec::new(),
@@ -2423,7 +2500,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("justrust-finished-sample-{}", super::new_run_id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let baseline = super::SampleBaseline::capture();
+        let baseline = super::SampleBaseline::capture(Default::default());
         let start = baseline.sample.t;
         let stop = crate::paths::now();
         let lines = Mutex::new(super::OutputCapture {
@@ -2463,6 +2540,41 @@ mod tests {
         assert!(samples[1].t >= stop);
         assert!(samples[1].t > samples[0].t);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn setup_scan_rejects_finished_or_ineligible_walks() {
+        assert!(super::PendingScan::start(3, true).0.is_none());
+        assert!(super::PendingScan::start(32, false).0.is_none());
+        let seed = super::ProcessSeed::from_snapshot(Default::default(), &[]);
+        let ready = seed.observed + Duration::from_millis(1);
+        let pending = super::PendingScan(Some(std::thread::spawn(move || seed)));
+        assert!(pending.finish(ready).is_none());
+    }
+
+    #[test]
+    fn setup_scan_keeps_foreign_counts_and_per_identity_cpu() {
+        let mut daemon = cpu_stat(1, 1, 500);
+        daemon.comm = "cargo".into();
+        let mut regressed = daemon.clone();
+        regressed.cpu_ticks = 480;
+        let seed = super::ProcessSeed::from_snapshot(
+            Default::default(),
+            &[daemon, regressed, cpu_stat(2, 1, 42)],
+        );
+        let ready = seed.observed;
+        let pending = super::PendingScan(Some(std::thread::spawn(move || seed)));
+        let mut seed = pending.finish(ready).unwrap();
+        assert_eq!(seed.foreign_rustc_procs, 1);
+        // Old daemon contributes only the increase. Reused PID contributes
+        // all of its new identity's CPU, even with a smaller counter.
+        assert_eq!(
+            super::sampled_tree_cpu_delta(
+                &[cpu_stat(1, 1, 503), cpu_stat(2, 2, 4)],
+                &mut seed.tracked
+            ),
+            7
+        );
     }
 
     #[test]
