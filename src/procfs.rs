@@ -483,6 +483,22 @@ pub struct ProcStat {
     pub start_ticks: u64,
 }
 
+/// One reader per recording, from the pre-spawn baseline through the final
+/// sample. Only conversion factors carry over, never PIDs or observations.
+#[derive(Default)]
+pub(crate) struct ProcessReader {
+    #[cfg(target_os = "macos")]
+    scale: macos::StatScale,
+}
+
+impl ProcessReader {
+    pub(crate) fn snapshot(&mut self) -> Vec<ProcStat> {
+        #[cfg(target_os = "macos")]
+        let read_stat = |pid| macos::read_stat_with(pid, &mut self.scale);
+        all_pids().into_iter().filter_map(read_stat).collect()
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{CpuTimes, MemInfo, Pressure, ProcStat};
@@ -825,13 +841,10 @@ mod macos {
         None
     }
 
-    fn cstr(b: &[libc::c_char]) -> String {
-        let b: Vec<u8> = b
-            .iter()
-            .take_while(|c| **c != 0)
-            .map(|c| *c as u8)
-            .collect();
-        String::from_utf8_lossy(&b).into_owned()
+    fn cstr<const N: usize>(b: &[libc::c_char; N]) -> String {
+        let bytes = b.map(|c| c as u8);
+        let end = bytes.iter().position(|&c| c == 0).unwrap_or(N);
+        String::from_utf8_lossy(&bytes[..end]).into_owned()
     }
 
     fn timebase() -> f64 {
@@ -848,9 +861,70 @@ mod macos {
         })
     }
 
+    #[derive(Default)]
+    pub(super) struct StatScale {
+        boot: Option<f64>,
+        page_bytes: Option<u64>,
+    }
+
+    impl StatScale {
+        fn convert(
+            &mut self,
+            started: f64,
+            resident_bytes: u64,
+            read_boot: impl FnOnce() -> Option<f64>,
+            read_page_size: impl FnOnce() -> u64,
+        ) -> (u64, u64) {
+            // One epoch keeps (pid, start_ticks) comparable throughout the
+            // recording. Retry a failed sysctl instead of caching boot 0.
+            if self.boot.is_none() {
+                self.boot = read_boot();
+            }
+            let since_boot = (started - self.boot.unwrap_or(0.0)).max(0.0);
+            let page_bytes = *self.page_bytes.get_or_insert_with(read_page_size);
+            ((since_boot * NS) as u64, resident_bytes / page_bytes)
+        }
+    }
+
+    #[test]
+    fn recording_reuses_only_successful_process_scales() {
+        let mut scale = StatScale::default();
+        let unexpected = || -> u64 { panic!("already measured page size") };
+        assert_eq!(
+            scale.convert(2.0, 16_383, || None, || 16_384),
+            (2_000_000_000, 0)
+        );
+        assert_eq!(
+            scale.convert(2.0, 16_384, || Some(1.75), unexpected),
+            (250_000_000, 1)
+        );
+        // A new start for a reused PID and a changed RSS are both observed.
+        assert_eq!(
+            scale.convert(2.5, 32_769, || panic!("already measured boot"), unexpected),
+            (750_000_000, 2)
+        );
+        let mut next = StatScale::default();
+        assert_eq!(
+            next.convert(2.5, 32_769, || Some(2.0), || 4096),
+            (500_000_000, 8)
+        );
+    }
+
+    #[test]
+    fn process_names_stop_at_nul_and_keep_full_or_invalid_buffers() {
+        assert_eq!(cstr(&b"rustc\0tail".map(|b| b as libc::c_char)), "rustc");
+        assert_eq!(cstr(&b"full".map(|b| b as libc::c_char)), "full");
+        assert_eq!(cstr(&[0xff_u8 as libc::c_char, 0]), "\u{fffd}");
+    }
+
+    /// A standalone lookup must not inherit the epoch from another request.
+    pub fn read_stat(pid: i32) -> Option<ProcStat> {
+        read_stat_with(pid, &mut StatScale::default())
+    }
+
     /// One process, from `PROC_PIDTASKALLINFO`. Only this user's processes
     /// are readable, which covers the build tree.
-    pub fn read_stat(pid: i32) -> Option<ProcStat> {
+    pub(super) fn read_stat_with(pid: i32, scale: &mut StatScale) -> Option<ProcStat> {
         let mut info: libc::proc_taskallinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_taskallinfo>() as i32;
         // SAFETY: the out buffer is a proc_taskallinfo of `size` bytes.
@@ -877,14 +951,15 @@ mod macos {
         // Apple silicon.
         let cpu_ns = (t.pti_total_user + t.pti_total_system) as f64 * timebase();
         let started = b.pbi_start_tvsec as f64 + b.pbi_start_tvusec as f64 / 1e6;
-        let since_boot = (started - boot_time().unwrap_or(0.0)).max(0.0);
+        let (start_ticks, rss_pages) =
+            scale.convert(started, t.pti_resident_size, boot_time, super::page_size);
         Some(ProcStat {
             pid,
             ppid: b.pbi_ppid as i32,
             comm,
             cpu_ticks: cpu_ns as u64,
-            rss_pages: t.pti_resident_size / super::page_size(),
-            start_ticks: (since_boot * NS) as u64,
+            rss_pages,
+            start_ticks,
         })
     }
 
@@ -1546,7 +1621,14 @@ mod tests {
             })
             .expect("child stat");
         assert_eq!(st.ppid, std::process::id() as i32);
-        assert!(all_pids().contains(&pid));
+        let mut reader = ProcessReader::default();
+        let observed = reader
+            .snapshot()
+            .into_iter()
+            .find(|p| p.pid == pid)
+            .expect("child in snapshot");
+        assert_eq!(observed.comm, st.comm);
+        assert_eq!(observed.ppid, st.ppid);
         assert_eq!(cmdline(pid), "sleep 5");
         let me = read_stat(std::process::id() as i32).unwrap();
         assert!(st.start_ticks >= me.start_ticks);
@@ -1558,6 +1640,12 @@ mod tests {
         assert!((now - started).abs() < 60.0, "start {started} vs now {now}");
         c.kill().unwrap();
         c.wait().unwrap();
+        assert!(
+            !reader
+                .snapshot()
+                .iter()
+                .any(|p| p.pid == pid && p.start_ticks == observed.start_ticks)
+        );
     }
 
     /// Windows: the child's parent, name, argv, and start are read.

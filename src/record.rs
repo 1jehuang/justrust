@@ -1726,20 +1726,19 @@ struct SampleBaseline {
     sample: Sample,
     cpu: Option<procfs::CpuTimes>,
     psi: Option<procfs::Pressure>,
+    reader: procfs::ProcessReader,
     tracked: HashMap<(i32, u64), Tracked>,
 }
 
 impl SampleBaseline {
     fn capture() -> Self {
         let mem_available_mb = procfs::meminfo().map(|m| m.available_mb).unwrap_or(0);
-        let processes: Vec<_> = procfs::all_pids()
-            .into_iter()
-            .filter_map(procfs::read_stat)
-            .collect();
+        let mut reader = procfs::ProcessReader::default();
+        let processes = reader.snapshot();
         let foreign_rustc_procs = processes.iter().filter(|p| p.comm == "rustc").count();
         // Existing daemons can join the build tree later. Their pre-build
         // lifetime CPU is not work done during this run.
-        let mut tracked = HashMap::new();
+        let mut tracked = HashMap::with_capacity(processes.len());
         sampled_tree_cpu_delta(&processes, &mut tracked);
         let psi = procfs::pressure();
         let cpu = procfs::cpu_times();
@@ -1759,6 +1758,7 @@ impl SampleBaseline {
             },
             cpu,
             psi,
+            reader,
             tracked,
         }
     }
@@ -1783,14 +1783,12 @@ fn sample_loop(
     let mut prev_psi = baseline.psi;
     let mut prev_t = baseline.sample.t;
     let mut samples = vec![baseline.sample];
+    let mut reader = baseline.reader;
     let mut tracked = baseline.tracked;
     loop {
         let stop = *done.0.lock().unwrap();
         let t = paths::now();
-        let all: Vec<procfs::ProcStat> = procfs::all_pids()
-            .into_iter()
-            .filter_map(procfs::read_stat)
-            .collect();
+        let all = reader.snapshot();
         if daemon.is_none() {
             daemon = std::fs::read_to_string(daemon_pid)
                 .ok()
