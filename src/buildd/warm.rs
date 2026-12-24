@@ -270,7 +270,7 @@ fn edited_since(roots: &[PathBuf], since: f64) -> bool {
 /// made of this daemon win.
 fn inherit(dm: &Daemon, policy: Option<&str>) {
     let Ok(d) = dir() else { return };
-    let build = crate::remote_daemon::build_id();
+    let build = local_build_id();
     let mut taken = 0;
     let mut due = Vec::new();
     for mut i in load(&d, crate::paths::now()) {

@@ -282,6 +282,96 @@ pub fn last_component(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+/// Private content identity for the local daemon and large local archives.
+/// SHA-256 over the file length and the ordered SHA-256 digests of 1 MiB
+/// blocks. Never substitute this for a SHA-256 of a release or a wire digest.
+/// Callers give each use a versioned private memo directory.
+#[cfg(target_os = "linux")]
+pub(crate) fn private_content_id(path: &Path, m: Metadata, dir: &Path) -> Option<String> {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    if !m.is_file() || m.len() > 1 << 32 {
+        return None;
+    }
+    // No xattr on the input: changing one would itself move ctime. In
+    // particular an in-place overwrite followed by restoring the old mtime
+    // must not reuse a digest. Collisions in this bounded memo only evict.
+    let state = |v: &std::fs::Metadata| {
+        (
+            v.dev(),
+            v.ino(),
+            v.len(),
+            crate::sys::mtime(v),
+            v.ctime(),
+            v.ctime_nsec(),
+        )
+    };
+    let key = format!("{:?}|", state(&m));
+    let memo = dir.join(format!("{:03x}", m.ino() % 4096));
+    if let Ok(saved) = std::fs::read_to_string(&memo)
+        && let Some(hash) = saved.strip_prefix(&key)
+        && hash.len() == 65
+        && hash.starts_with('p')
+        && hash[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        && state(&path.metadata().ok()?) == state(&m)
+    {
+        return Some(hash.to_owned());
+    }
+    let file = std::fs::File::open(path).ok()?;
+    if state(&file.metadata().ok()?) != state(&m) {
+        return None;
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+    let hash = block_digest(&file, usize::try_from(m.len()).ok()?, threads)?;
+    if state(&file.metadata().ok()?) != state(&m) || state(&path.metadata().ok()?) != state(&m) {
+        return None;
+    }
+    if std::fs::create_dir_all(dir).is_ok()
+        && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
+        && write!(tmp, "{key}{hash}").is_ok()
+    {
+        let _ = tmp.persist(memo);
+    }
+    Some(hash)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn block_digest(file: &std::fs::File, len: usize, threads: usize) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::FileExt;
+    const BLOCK: usize = 1024 * 1024;
+    let mut parts = vec![[0u8; 32]; len.div_ceil(BLOCK)];
+    let per_thread = parts.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for (lane, chunk) in parts.chunks_mut(per_thread).enumerate() {
+            let mut read = move || {
+                let mut buf = vec![0; BLOCK];
+                for (i, out) in chunk.iter_mut().enumerate() {
+                    let start = (lane * per_thread + i) * BLOCK;
+                    let bytes = &mut buf[..BLOCK.min(len - start)];
+                    file.read_exact_at(bytes, start as u64).ok()?;
+                    *out = Sha256::digest(bytes).into();
+                }
+                Some(())
+            };
+            if (lane + 1) * per_thread >= len.div_ceil(BLOCK) {
+                read()?;
+            } else {
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, read).ok()?);
+            }
+        }
+        for worker in workers {
+            worker.join().ok()??;
+        }
+        Some(())
+    })?;
+    let mut hash = Sha256::new();
+    hash.update((len as u64).to_le_bytes());
+    hash.update(parts.as_flattened());
+    Some(format!("p{:x}", hash.finalize()))
+}
+
 /// The null device, for tools that take a path (`curl -o`, ssh options).
 pub const DEV_NULL: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 

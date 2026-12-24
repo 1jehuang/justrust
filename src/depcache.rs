@@ -1328,7 +1328,6 @@ fn key_extern(
 /// prefix separates these keys from full H128 ('f') and metadata (hex).
 #[cfg(target_os = "linux")]
 fn local_extern_hash(path: &Path, root: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
     if path.extension().is_none_or(|e| e != "rlib") {
         return extern_hash(path);
     }
@@ -1336,84 +1335,7 @@ fn local_extern_hash(path: &Path, root: &Path) -> Option<String> {
     if !m.is_file() || !(8 << 20..=1 << 32).contains(&m.len()) {
         return extern_hash(path);
     }
-    // No xattr on the input: changing one would itself move ctime. In
-    // particular an in-place overwrite followed by restoring the old mtime
-    // must not reuse a digest. Collisions in this bounded memo only evict.
-    let state = |v: &std::fs::Metadata| {
-        (
-            v.dev(),
-            v.ino(),
-            v.len(),
-            crate::sys::mtime(v),
-            v.ctime(),
-            v.ctime_nsec(),
-        )
-    };
-    let key = format!("{:?}|", state(&m));
-    let dir = root.join("archive-v1");
-    let memo = dir.join(format!("{:03x}", m.ino() % 4096));
-    if let Ok(saved) = std::fs::read_to_string(&memo)
-        && let Some(hash) = saved.strip_prefix(&key)
-        && hash.len() == 65
-        && hash.starts_with('p')
-        && hash[1..].bytes().all(|b| b.is_ascii_hexdigit())
-        && state(&path.metadata().ok()?) == state(&m)
-    {
-        return Some(hash.to_owned());
-    }
-    let file = std::fs::File::open(path).ok()?;
-    if state(&file.metadata().ok()?) != state(&m) {
-        return None;
-    }
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
-    let hash = local_archive_key(&file, usize::try_from(m.len()).ok()?, threads)?;
-    if state(&file.metadata().ok()?) != state(&m) || state(&path.metadata().ok()?) != state(&m) {
-        return None;
-    }
-    if std::fs::create_dir_all(&dir).is_ok()
-        && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dir)
-        && write!(tmp, "{key}{hash}").is_ok()
-    {
-        let _ = tmp.persist(memo);
-    }
-    Some(hash)
-}
-
-#[cfg(target_os = "linux")]
-fn local_archive_key(file: &std::fs::File, len: usize, threads: usize) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::fs::FileExt;
-    const BLOCK: usize = 1024 * 1024;
-    let mut parts = vec![[0u8; 32]; len.div_ceil(BLOCK)];
-    let per_thread = parts.len().div_ceil(threads).max(1);
-    std::thread::scope(|scope| {
-        let mut workers = Vec::new();
-        for (lane, chunk) in parts.chunks_mut(per_thread).enumerate() {
-            let mut read = move || {
-                let mut buf = vec![0; BLOCK];
-                for (i, out) in chunk.iter_mut().enumerate() {
-                    let start = (lane * per_thread + i) * BLOCK;
-                    let bytes = &mut buf[..BLOCK.min(len - start)];
-                    file.read_exact_at(bytes, start as u64).ok()?;
-                    *out = Sha256::digest(bytes).into();
-                }
-                Some(())
-            };
-            if (lane + 1) * per_thread >= len.div_ceil(BLOCK) {
-                read()?;
-            } else {
-                workers.push(std::thread::Builder::new().spawn_scoped(scope, read).ok()?);
-            }
-        }
-        for worker in workers {
-            worker.join().ok()??;
-        }
-        Some(())
-    })?;
-    let mut hash = Sha256::new();
-    hash.update((len as u64).to_le_bytes());
-    hash.update(parts.as_flattened());
-    Some(format!("p{:x}", hash.finalize()))
+    crate::sys::private_content_id(path, m, &root.join("archive-v1"))
 }
 
 /// Key of an `--extern` artifact. Metadata-only `.rmeta` files use their
@@ -2993,9 +2915,9 @@ mod tests {
         }
         let want = format!("p{:x}", h.finalize());
         for n in [1, 2, 3, 6, 12] {
-            assert_eq!(local_archive_key(&f, data.len(), n).unwrap(), want);
+            assert_eq!(crate::sys::block_digest(&f, data.len(), n).unwrap(), want);
         }
-        assert!(local_archive_key(&f, data.len() + 1, 3).is_none());
+        assert!(crate::sys::block_digest(&f, data.len() + 1, 3).is_none());
         assert_eq!(local_extern_hash(&p, dir.path()).unwrap(), want);
         assert_eq!(local_extern_hash(&p, dir.path()).unwrap(), want);
         let orig = f.metadata().unwrap().modified().unwrap();

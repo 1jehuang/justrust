@@ -269,13 +269,45 @@ fn dir() -> Result<PathBuf> {
     Ok(crate::paths::home()?.join("buildd"))
 }
 
+/// Keep the first local request from paying for a serial pass over the
+/// entire executable before it can start Cargo. Both sides derive the same
+/// identity from every byte of the *running* image, including after a rename.
+/// Reinstalled identical bytes still match. Hosted transfers, update checks
+/// and the remote daemon continue using the conventional file SHA-256.
+fn local_build_id() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        ID.get_or_init(|| {
+            let identify = || {
+                let exe = crate::procfs::running_executable_path().ok()?;
+                let cache = dir().ok()?.join("identity-v1");
+                image_id(&exe, &cache)
+            };
+            identify().unwrap_or_else(crate::remote_daemon::build_id)
+        })
+        .clone()
+    }
+    #[cfg(not(target_os = "linux"))]
+    crate::remote_daemon::build_id()
+}
+
+#[cfg(target_os = "linux")]
+fn image_id(exe: &Path, cache: &Path) -> Option<String> {
+    let id = crate::sys::private_content_id(exe, exe.metadata().ok()?, cache)?;
+    Some(format!("blocks-v1-{}", id.strip_prefix('p')?))
+}
+
 /// File stem of this build's daemon socket and lock. A daemon only serves
 /// clients of its own build, so each build gets its own pair: two builds
 /// sharing one pair evicted each other's daemon on every alternating request,
 /// and while the evicted one drained its builds nobody could start a daemon
 /// at all (each request then waited out the 3 s start timeout).
 fn build_stem(build: &str) -> String {
-    match build.strip_prefix("sha256-") {
+    match build
+        .strip_prefix("sha256-")
+        .or_else(|| build.strip_prefix("blocks-v1-"))
+    {
         Some(hex) if hex.len() >= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
             hex[..16].to_owned()
         }
@@ -285,7 +317,7 @@ fn build_stem(build: &str) -> String {
 }
 
 fn stem() -> String {
-    build_stem(&crate::remote_daemon::build_id())
+    build_stem(&local_build_id())
 }
 
 pub fn sock_path() -> Result<PathBuf> {
@@ -361,7 +393,7 @@ fn read_msg<R: Read>(r: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Request {
-    /// Client's justrust build (`remote_daemon::build_id`): a daemon from
+    /// Client's justrust build (`local_build_id`): a daemon from
     /// another build refuses, so the client never runs an older justrust.
     pub build: String,
     pub cwd: String,
@@ -440,7 +472,7 @@ fn request_for(full: &[OsString], prebuild: bool) -> Option<Request> {
     }
     env.sort();
     Some(Request {
-        build: crate::remote_daemon::build_id(),
+        build: local_build_id(),
         cwd: std::env::current_dir().ok()?.to_str()?.to_owned(),
         argv,
         env,
@@ -722,7 +754,7 @@ pub fn command(action: &str, args: Vec<OsString>) -> Result<()> {
                 i.running,
                 i.served,
                 i.coalesced,
-                if i.build == crate::remote_daemon::build_id() {
+                if i.build == local_build_id() {
                     ""
                 } else {
                     " (another justrust build: replaced on next use)"
@@ -1444,10 +1476,7 @@ fn daemon() -> Result<()> {
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
     let md = std::fs::metadata(&sock)?;
-    log(&format!(
-        "build daemon up, build {}",
-        crate::remote_daemon::build_id()
-    ));
+    log(&format!("build daemon up, build {}", local_build_id()));
     let (wtx, wrx) = std::sync::mpsc::channel::<PathBuf>();
     let warm = warm::Warm::new(wtx.clone());
     let watcher = crate::remote_watch::Watcher::new(wtx)
@@ -1517,7 +1546,7 @@ fn remove_sock(dm: &Daemon) {
 fn info(dm: &Daemon, attached: bool) -> Info {
     let st = dm.state.lock().unwrap();
     Info {
-        build: crate::remote_daemon::build_id(),
+        build: local_build_id(),
         pid: std::process::id(),
         running: st.builds.len(),
         served: st.served,
@@ -1542,7 +1571,7 @@ fn serve(dm: &Arc<Daemon>, mut s: UnixStream) -> Result<()> {
         }
         b'R' => {
             let req: Request = serde_json::from_slice(&body)?;
-            if req.build != crate::remote_daemon::build_id() && !req.build.is_empty() {
+            if req.build != local_build_id() && !req.build.is_empty() {
                 // Another justrust build: hand back and step aside, so the
                 // client's next request starts a daemon of its own build.
                 write_msg(&mut s, b'F', b"build daemon is another justrust build")?;
@@ -2873,6 +2902,33 @@ mod tests {
             assert_eq!(dirty.len(), usize::from(!retry));
             assert!(dirty.iter().all(|p| !p.as_os_str().is_empty()));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_image_key_survives_copies_but_not_in_place_rewrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        let cache = tmp.path().join("identity-v1");
+        std::fs::write(&a, vec![1u8; 1024 * 1024 + 1]).unwrap();
+        std::fs::copy(&a, &b).unwrap();
+        let key = image_id(&a, &cache).unwrap();
+        assert_eq!(key, image_id(&b, &cache).unwrap());
+        assert_eq!(key, image_id(&a, &cache).unwrap());
+        assert_ne!(build_stem(&key), "unidentified");
+        let original = a.metadata().unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&a).unwrap();
+        *bytes.last_mut().unwrap() = 2;
+        std::fs::write(&a, bytes).unwrap();
+        std::fs::File::open(&a)
+            .unwrap()
+            .set_modified(original)
+            .unwrap();
+        assert_ne!(key, image_id(&a, &cache).unwrap());
+        std::fs::rename(&b, &a).unwrap();
+        assert_eq!(key, image_id(&a, &cache).unwrap());
+        assert!(image_id(&b, &cache).is_none());
     }
 
     #[test]
