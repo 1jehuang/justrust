@@ -333,7 +333,10 @@ fn only_slot_redirect(original: &[OsString], actual: &[OsString]) -> bool {
 ///    one warm incremental cache.
 /// 2. Otherwise map `<root>/justrust-slots/<n>/<rest...>/incremental` ->
 ///    `<root>/<rest...>/incremental`.
-fn shared_incremental_dir(p: &std::path::Path, base: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+pub(crate) fn shared_incremental_dir(
+    p: &std::path::Path,
+    base: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
     let comps: Vec<_> = p.components().collect();
     if comps.last()?.as_os_str() != "incremental" {
         return None;
