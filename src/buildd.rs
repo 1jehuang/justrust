@@ -497,6 +497,9 @@ fn connect() -> Result<UnixStream> {
     }
     spawn()?;
     let t = Instant::now();
+    // A warm executable often binds the socket in under a millisecond.
+    // Probe promptly, then return to the normal cadence on slow starts.
+    let mut delay = Duration::from_micros(250);
     loop {
         if let Ok(s) = UnixStream::connect(&sock) {
             return Ok(s);
@@ -504,7 +507,8 @@ fn connect() -> Result<UnixStream> {
         if t.elapsed() > Duration::from_secs(3) {
             bail!("build daemon did not start (see ~/.justrust/buildd/daemon.log)");
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(10));
     }
 }
 
