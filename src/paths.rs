@@ -209,6 +209,19 @@ pub fn is_justrust(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// rustup installs its proxies as symlinks or hard links. A hard link
+/// canonicalizes to `rustc`, but is still a selector, not a compiler whose
+/// version we can cache by the launcher's timestamps.
+#[cfg(unix)]
+pub(crate) fn is_rustup_proxy(path: &Path) -> bool {
+    let Ok(rustup) = std::fs::metadata(path.with_file_name("rustup")) else {
+        return false;
+    };
+    rustup.is_file()
+        && std::fs::metadata(path)
+            .is_ok_and(|m| crate::sys::file_id(&m) == crate::sys::file_id(&rustup))
+}
+
 pub fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

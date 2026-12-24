@@ -185,6 +185,53 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// Cargo normally avoids re-entering rustup for each rustc invocation.
+/// Setting RUSTC to our recorder defeats that optimization. Wait until
+/// *after* rustup has selected Cargo (including any project override) and
+/// use its sibling compiler only for a positively identified proxy pair.
+/// This also lets the version memo key on the actual compiler and driver.
+#[cfg(unix)]
+fn selected_rustup_rustc(
+    proxy: &std::path::Path,
+    args: &[OsString],
+    get: impl Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    use std::path::Path;
+    if args
+        .first()
+        .is_some_and(|a| a.as_encoded_bytes().starts_with(b"+"))
+        || get("JUSTRUST_RUN_DIR").is_none()
+        || get("RUST_RECURSION_COUNT")? != "1"
+    {
+        return None;
+    }
+    let toolchain = get("RUSTUP_TOOLCHAIN")?;
+    let home = PathBuf::from(get("RUSTUP_HOME")?);
+    let cargo_home = PathBuf::from(get("CARGO_HOME")?);
+    let cargo = PathBuf::from(get("CARGO")?);
+    if !home.is_absolute()
+        || !cargo_home.is_absolute()
+        || Path::new(&toolchain).file_name()? != toolchain
+        || toolchain.to_str()?.contains('\\')
+        || proxy != cargo_home.join("bin/rustc")
+        || !paths::is_rustup_proxy(proxy)
+        || !paths::is_rustup_proxy(&proxy.with_file_name("cargo"))
+    {
+        return None;
+    }
+    let root = home.join("toolchains").join(toolchain);
+    let rustc = root.join("bin/rustc");
+    if cargo != root.join("bin/cargo")
+        || !root.symlink_metadata().ok()?.is_dir()
+        || !cargo.symlink_metadata().ok()?.is_file()
+        || !rustc.symlink_metadata().ok()?.is_file()
+        || !crate::sys::is_executable(&rustc)
+    {
+        return None;
+    }
+    Some(rustc)
+}
+
 fn real_rustc() -> PathBuf {
     if let Some(p) = std::env::var_os("JUSTRUST_REAL_RUSTC") {
         return PathBuf::from(p);
@@ -199,6 +246,8 @@ pub fn main() -> ! {
     let started = std::time::Instant::now();
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let real = real_rustc();
+    #[cfg(unix)]
+    let real = selected_rustup_rustc(&real, &args, |k| std::env::var_os(k)).unwrap_or(real);
     share_slot_incremental(&mut args);
     args.extend(cache_proc_macro_args(&real, &args));
     args.extend(release_frontend_threads_args(&real, &args));
@@ -1565,6 +1614,81 @@ pub fn invoked_as_shim(argv0: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rustup_requires_matching_cargo_and_real_proxy_pair() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("rustup");
+        let bin = root.join("bin");
+        let tc = home.join("toolchains/stable-host");
+        fs::create_dir_all(tc.join("bin")).unwrap();
+        fs::create_dir(&bin).unwrap();
+        let proxy = bin.join("rustc");
+        fs::write(bin.join("rustup"), b"proxy").unwrap();
+        symlink("rustup", &proxy).unwrap();
+        fs::hard_link(bin.join("rustup"), bin.join("cargo")).unwrap();
+        let cargo = tc.join("bin/cargo");
+        let rustc = tc.join("bin/rustc");
+        fs::write(&cargo, b"cargo").unwrap();
+        let vars = [
+            ("JUSTRUST_RUN_DIR", root.as_os_str()),
+            ("RUST_RECURSION_COUNT", OsStr::new("1")),
+            ("CARGO_HOME", root.as_os_str()),
+            ("RUSTUP_HOME", home.as_os_str()),
+            ("RUSTUP_TOOLCHAIN", OsStr::new("stable-host")),
+            ("CARGO", cargo.as_os_str()),
+        ];
+        let select =
+            |path: &std::path::Path, args: &[OsString], change: &str, value: Option<&OsStr>| {
+                selected_rustup_rustc(path, args, |name| {
+                    if name == change {
+                        value.map(OsStr::to_owned)
+                    } else {
+                        vars.iter()
+                            .find(|(k, _)| *k == name)
+                            .map(|(_, v)| v.to_os_string())
+                    }
+                })
+            };
+        let normal = || select(&proxy, &[], "", None);
+        assert_eq!(normal(), None); // incomplete installation
+        fs::write(&rustc, b"compiler").unwrap();
+        assert_eq!(normal(), None); // not executable
+        fs::set_permissions(&rustc, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(normal().as_ref(), Some(&rustc));
+        for (name, _) in vars {
+            assert_eq!(select(&proxy, &[], name, None), None, "{name}");
+        }
+        assert_eq!(select(&proxy, &["+nightly".into()], "", None), None);
+        assert_eq!(select(&rustc, &[], "", None), None);
+        for (name, value) in [
+            ("CARGO", "other/bin/cargo"),
+            ("RUSTUP_TOOLCHAIN", "../stable-host"),
+            ("RUSTUP_TOOLCHAIN", "/stable-host"),
+            ("RUSTUP_TOOLCHAIN", "nightly-host"),
+            ("RUST_RECURSION_COUNT", "2"),
+            ("RUSTUP_HOME", "relative"),
+        ] {
+            assert_eq!(select(&proxy, &[], name, Some(OsStr::new(value))), None);
+        }
+        fs::rename(&tc, root.join("linked")).unwrap();
+        symlink(root.join("linked"), &tc).unwrap();
+        assert_eq!(normal(), None); // custom toolchain link
+        fs::remove_file(&tc).unwrap();
+        fs::rename(root.join("linked"), &tc).unwrap();
+        fs::remove_file(&proxy).unwrap();
+        fs::write(&proxy, b"proxy").unwrap();
+        assert_eq!(normal(), None); // same length as rustup, different program
+        fs::remove_file(&proxy).unwrap();
+        fs::hard_link(bin.join("rustup"), &proxy).unwrap();
+        assert_eq!(normal().as_ref(), Some(&rustc));
+        fs::remove_file(bin.join("cargo")).unwrap();
+        assert_eq!(normal(), None);
+    }
 
     #[test]
     fn unit_cost_sits_beside_outputs() {
