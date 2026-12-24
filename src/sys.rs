@@ -149,6 +149,21 @@ pub fn exit_code(s: ExitStatus) -> i32 {
     }
 }
 
+/// When capturing a command instead of exec'ing it, let Cargo distinguish a
+/// signal (e.g. an OOM kill) from an ordinary nonzero exit code.
+pub(crate) fn exit_like_child(status: ExitStatus) -> ! {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        // SAFETY: the signal came from wait status. Restore its default
+        // disposition and raise it in this exiting wrapper only.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+    }
+    std::process::exit(exit_code(status));
+}
+
 /// Lowest CPU (and on Windows I/O) priority for background maintenance.
 pub fn lower_priority() {
     // SAFETY: plain calls on the current process.
@@ -859,6 +874,29 @@ fn process_cpu(child: &std::process::Child) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_preserves_child_signal_and_code() {
+        use std::os::unix::process::ExitStatusExt;
+        const VAR: &str = "JUSTRUST_TEST_CHILD_STATUS";
+        if let Ok(raw) = std::env::var(VAR) {
+            exit_like_child(ExitStatus::from_raw(raw.parse().unwrap()));
+        }
+        let status = |raw: i32| {
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sys::tests::wrapper_preserves_child_signal_and_code",
+                ])
+                .env(VAR, raw.to_string())
+                .output()
+                .unwrap()
+                .status
+        };
+        assert_eq!(status(23 << 8).code(), Some(23));
+        assert_eq!(status(libc::SIGTERM).signal(), Some(libc::SIGTERM));
+    }
 
     #[test]
     fn fallback_file_id_tells_a_same_size_replacement_with_tunneled_creation_time() {

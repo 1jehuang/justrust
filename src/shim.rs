@@ -244,12 +244,102 @@ fn real_rustc() -> PathBuf {
     paths::find_on_path("rustc", &me).unwrap_or_else(|| PathBuf::from("rustc"))
 }
 
+/// A build-script wrapper may see the recording shim as RUSTC. For its
+/// version key, resolve exactly as this executable would for `-vV`. Do not
+/// look through other wrappers or even a different installed client.
+#[cfg(unix)]
+pub(crate) fn script_compiler(
+    rustc: &std::path::Path,
+    get: impl Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    if !rustc.is_absolute()
+        || !invoked_as_shim(rustc.as_os_str())
+        || get("JUSTRUST_RUN_DIR").is_none()
+        || rustc.canonicalize().ok()? != std::env::current_exe().ok()?.canonicalize().ok()?
+    {
+        return None;
+    }
+    let real = PathBuf::from(get("JUSTRUST_REAL_RUSTC")?);
+    Some(selected_rustup_rustc(&real, &[], get).unwrap_or(real))
+}
+
+/// Only coalesce identical requests. Build scripts can inherit both CARGO
+/// and RUSTC, and a wrapper or version override can change what `-vV` means.
+#[cfg(unix)]
+fn probe_context(
+    parent: u32,
+    cwd: &std::path::Path,
+    env: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Option<crate::depcache::H128> {
+    let mut key = crate::depcache::H128::new();
+    key.field(&parent.to_le_bytes());
+    key.field(cwd.as_os_str().as_encoded_bytes());
+    for (name, value) in env {
+        match name.to_str()? {
+            "CARGO_CRATE_NAME"
+            | "CARGO_MANIFEST_DIR"
+            | "OUT_DIR"
+            | "RUSTC_LOG"
+            | "RUSTC_OVERRIDE_VERSION_STRING" => return None,
+            "RUSTC_WRAPPER"
+            | "RUSTC_WORKSPACE_WRAPPER"
+            | "CARGO_BUILD_RUSTC_WRAPPER"
+            | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
+                if !value.is_empty() =>
+            {
+                return None;
+            }
+            "CARGO_CACHE_RUSTC_INFO" if value == "0" => return None,
+            _ => {}
+        }
+        key.field(name.as_encoded_bytes());
+        key.field(value.as_encoded_bytes());
+    }
+    Some(key)
+}
+
+#[cfg(unix)]
+fn version_probe(real: &std::path::Path) -> Option<std::process::Output> {
+    let dir = PathBuf::from(std::env::var_os("JUSTRUST_RUN_DIR")?);
+    if !crate::depcache::enabled() || !dir.is_absolute() || !dir.is_dir() {
+        return None;
+    }
+    let parent = std::os::unix::process::parent_id();
+    let context = probe_context(parent, &std::env::current_dir().ok()?, std::env::vars_os())?;
+    if crate::procfs::read_stat(parent as i32)?.comm != "cargo" {
+        return None;
+    }
+    crate::depcache::cargo_version_probe(
+        real,
+        &dir,
+        paths::cache_root().as_deref(),
+        context,
+        || Command::new(real).arg("-vV").output(),
+    )
+}
+
 pub fn main() -> ! {
     let started = std::time::Instant::now();
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let real = real_rustc();
     #[cfg(unix)]
-    let real = selected_rustup_rustc(&real, &args, |k| std::env::var_os(k)).unwrap_or(real);
+    let real = if let Some(selected) = selected_rustup_rustc(&real, &args, |k| std::env::var_os(k))
+    {
+        if args == ["-vV"]
+            && let Some(out) = version_probe(&selected)
+        {
+            let mut stdout = std::io::stdout().lock();
+            let wrote = stdout.write_all(&out.stdout).and_then(|()| stdout.flush());
+            let errors = std::io::stderr().write_all(&out.stderr);
+            if (wrote.is_err() || errors.is_err()) && out.status.success() {
+                std::process::exit(1);
+            }
+            crate::sys::exit_like_child(out.status);
+        }
+        selected
+    } else {
+        real
+    };
     share_slot_incremental(&mut args);
     args.extend(cache_proc_macro_args(&real, &args));
     args.extend(release_frontend_threads_args(&real, &args));
@@ -1622,6 +1712,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn version_probe_is_scoped_to_a_plain_cargo_invocation() {
+        let key = |pid, dir: &str, name: &str, value: &str| {
+            probe_context(pid, dir.as_ref(), [(name.into(), value.into())]).map(|h| h.hex())
+        };
+        let normal = key(4, "/a", "PATH", "x");
+        assert!(normal.is_some());
+        assert_ne!(normal, key(5, "/a", "PATH", "x"));
+        assert_ne!(normal, key(4, "/b", "PATH", "x"));
+        assert_ne!(normal, key(4, "/a", "PATH", "y"));
+        for name in [
+            "CARGO_CRATE_NAME",
+            "CARGO_MANIFEST_DIR",
+            "OUT_DIR",
+            "RUSTC_LOG",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            "RUSTC_OVERRIDE_VERSION_STRING",
+            "CARGO_CACHE_RUSTC_INFO",
+        ] {
+            assert!(key(4, "/a", name, "0").is_none(), "{name}");
+        }
+        assert!(key(4, "/a", "CARGO_BUILD_RUSTC_WRAPPER", "").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn rustup_requires_matching_cargo_and_real_proxy_pair() {
         use std::fs;
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1664,6 +1782,22 @@ mod tests {
         assert_eq!(normal(), None); // not executable
         fs::set_permissions(&rustc, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(normal().as_ref(), Some(&rustc));
+        let shim = root.join("rustc");
+        symlink(std::env::current_exe().unwrap(), &shim).unwrap();
+        let script = |path: &std::path::Path| {
+            script_compiler(path, |name| {
+                if name == "JUSTRUST_REAL_RUSTC" {
+                    return Some(proxy.as_os_str().to_owned());
+                }
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_os_string())
+            })
+        };
+        assert_eq!(script(&shim).as_ref(), Some(&rustc));
+        assert_eq!(script(&proxy), None);
+        assert_eq!(script(&rustc), None);
+        assert_eq!(script_compiler(&shim, |_| None), None);
         assert_eq!(
             select(&proxy, &[], "CARGO_HOME", Some(OsStr::new("/cache"))).as_ref(),
             Some(&rustc)

@@ -362,7 +362,9 @@ fn plan(real: &Path, args: &[OsString]) -> Option<Plan> {
         // replayed in this checkout, and a debugger must find its sources.
         add_path_maps(&norm);
     }
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let rustc = PathBuf::from(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    #[cfg(unix)]
+    let rustc = crate::shim::script_compiler(&rustc, |k| std::env::var_os(k)).unwrap_or(rustc);
     let package = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
     if hermetic(&package)
         && let Ok(real_dir) = manifest.canonicalize()
@@ -413,7 +415,7 @@ fn plan(real: &Path, args: &[OsString]) -> Option<Plan> {
     // The package dir in the registry: a placeholder, so the key is the
     // same in every cargo home (the script hash already pins the version).
     field("cwd", &norm.norm(cwd.to_str()?));
-    field("rustc", &depcache::rustc_version(Path::new(&rustc))?);
+    field("rustc", &depcache::rustc_version(&rustc)?);
     for a in args {
         field("arg", &norm.norm(a.to_str()?));
     }
@@ -1278,23 +1280,7 @@ pub fn main(real: PathBuf, args: Vec<OsString>) -> ! {
     if status.success() {
         let _ = plan.store_since(&out, &err, wall, start);
     }
-    if let Some(code) = status.code() {
-        std::process::exit(code);
-    }
-    // Killed by a signal: die the same way so cargo reports what it would
-    // have reported for the real script.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        let sig = status.signal().unwrap_or(libc::SIGKILL);
-        unsafe {
-            libc::signal(sig, libc::SIG_DFL);
-            libc::raise(sig);
-        }
-        std::process::exit(128 + sig);
-    }
-    #[cfg(not(unix))]
-    std::process::exit(1);
+    crate::sys::exit_like_child(status);
 }
 
 #[cfg(test)]

@@ -789,6 +789,11 @@ pub(crate) fn needed_glibc(path: &Path) -> Option<(u32, u32)> {
 /// `rustc -vV`, asked once per process: the shim needs it for the key, the
 /// miss reason and the peer journal of the same unit.
 pub(crate) fn rustc_version(real: &Path) -> Option<String> {
+    // The driver uses this runtime override for both `rustc` and `release:`.
+    // Neither read nor populate an identity-only memo under an override.
+    if std::env::var_os("RUSTC_OVERRIDE_VERSION_STRING").is_some() {
+        return rustc_version_uncached(real);
+    }
     static MEMO: std::sync::Mutex<Option<(PathBuf, Option<String>)>> = std::sync::Mutex::new(None);
     let mut memo = MEMO.lock().ok()?;
     if let Some((p, v)) = memo.as_ref()
@@ -806,12 +811,7 @@ pub(crate) fn rustc_version(real: &Path) -> Option<String> {
 /// to compute its key (18 ms each on the build hosts, 4 s of job time over
 /// the 362 units of a Cargo check that hit the cache for all of them).
 fn rustc_version_on_disk(real: &Path, cache_root: Option<&Path>) -> Option<String> {
-    let file = rustc_identity(real).and_then(|id| {
-        let mut h = H128::new();
-        h.field(b"rustc-vV-v1");
-        h.field(id.as_bytes());
-        Some(cache_root?.join("rustc-version").join(h.hex()))
-    });
+    let file = cache_root.and_then(|root| rustc_identity(real).map(|id| version_file(root, &id)));
     if let Some(f) = &file
         && let Ok(v) = std::fs::read_to_string(f)
         && v.starts_with("rustc ")
@@ -823,16 +823,72 @@ fn rustc_version_on_disk(real: &Path, cache_root: Option<&Path>) -> Option<Strin
     if let Some(f) = &file
         && v.starts_with("rustc ")
         && v.ends_with('\n')
-        && let Some(dir) = f.parent()
-        && std::fs::create_dir_all(dir).is_ok()
     {
-        // Atomic: a concurrent shim reads the whole text or nothing.
-        let tmp = dir.join(format!(".tmp-{}", std::process::id()));
-        if std::fs::write(&tmp, &v).is_err() || std::fs::rename(&tmp, f).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let _ = remember_version(f, v.as_bytes());
     }
     Some(v)
+}
+
+fn version_file(root: &Path, identity: &str) -> PathBuf {
+    let mut h = H128::new();
+    h.field(b"rustc-vV-v1");
+    h.field(identity.as_bytes());
+    root.join("rustc-version").join(h.hex())
+}
+
+fn remember_version(path: &Path, bytes: &[u8]) -> Option<()> {
+    // Atomic: a concurrent shim reads the whole text or nothing.
+    let dir = path.parent()?;
+    std::fs::create_dir_all(dir).ok()?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).ok()?;
+    tmp.write_all(bytes).ok()?;
+    tmp.persist(path).ok()?;
+    Some(())
+}
+
+/// Cargo can query the same rustup toolchain four times before the first
+/// compile in a clean target. Only reuse a quiet, successful reply from this
+/// Cargo process, in this run, with the same cwd, environment and compiler.
+/// That reply can prime the normal cache-key memo, never the other way round.
+#[cfg(unix)]
+pub(crate) fn cargo_version_probe(
+    real: &Path,
+    run_dir: &Path,
+    cache_root: Option<&Path>,
+    mut context: H128,
+    query: impl FnOnce() -> std::io::Result<std::process::Output>,
+) -> Option<std::process::Output> {
+    use std::os::unix::process::ExitStatusExt;
+    let id = rustc_identity(real)?;
+    context.field(id.as_bytes());
+    let file = run_dir.join(format!(".rustc-vV-{}", context.hex()));
+    let valid = |s: &str| {
+        s.starts_with("rustc ")
+            && s.ends_with('\n')
+            && s.contains("\nhost: ")
+            && s.contains("\nrelease: ")
+    };
+    if let Ok(v) = std::fs::read_to_string(&file)
+        && valid(&v)
+    {
+        return Some(std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: v.into_bytes(),
+            stderr: Vec::new(),
+        });
+    }
+    let out = query().ok()?;
+    if out.status.success()
+        && out.stderr.is_empty()
+        && std::str::from_utf8(&out.stdout).is_ok_and(valid)
+        && rustc_identity(real).as_deref() == Some(id.as_str())
+    {
+        let _ = remember_version(&file, &out.stdout);
+        if let Some(root) = cache_root {
+            let _ = remember_version(&version_file(root, &id), &out.stdout);
+        }
+    }
+    Some(out)
 }
 
 /// What decides a compiler's `-vV` output without running it: the resolved
@@ -863,7 +919,10 @@ pub(crate) fn rustc_identity(real: &Path) -> Option<String> {
         ))
     }
     let bin = real.canonicalize().ok()?;
-    if bin.file_stem()?.to_str()? == "rustup" {
+    // Both launchers can select different toolchains without their own
+    // binaries changing (including a script wrapped by an older client).
+    let name = bin.file_stem()?.to_str()?;
+    if name == "rustup" || name.starts_with("justrust") {
         return None;
     }
     #[cfg(unix)]
@@ -2473,6 +2532,73 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cargo_version_reuses_only_this_runs_quiet_success() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{ExitStatus, Output};
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("tc/bin");
+        let real = bin.join("rustc");
+        let driver = bin.join("librustc_driver.so");
+        let cache = tmp.path().join("cache");
+        let run = tmp.path().join("first");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(&real, b"\x7fELF native launcher").unwrap();
+        std::fs::write(&driver, "one").unwrap();
+        let good = Output {
+            status: ExitStatus::from_raw(0),
+            stdout: b"rustc 1.2.3\nhost: host-triple\nrelease: 1.2.3\n".to_vec(),
+            stderr: vec![],
+        };
+        let probe = |result: &Output| {
+            cargo_version_probe(
+                &real,
+                &run,
+                Some(&cache),
+                H128::new(),
+                || Ok(result.clone()),
+            )
+            .unwrap()
+        };
+        let mut failed = good.clone();
+        failed.status = ExitStatus::from_raw(7 << 8);
+        let mut noisy = good.clone();
+        noisy.stderr = b"compiler warning\n".to_vec();
+        let mut short = good.clone();
+        short.stdout = b"rustc 1.2.3\n".to_vec();
+        for out in [&failed, &noisy, &short, &good] {
+            assert_eq!(probe(out), *out);
+        }
+        assert_eq!(probe(&failed), good);
+        assert_eq!(
+            rustc_version_on_disk(&real, Some(&cache))
+                .unwrap()
+                .as_bytes(),
+            good.stdout
+        );
+        // No persistent cache can impersonate the first probe in a new run.
+        let next = tmp.path().join("second");
+        let other = cargo_version_probe(&real, &next, Some(&cache), H128::new(), || {
+            Ok(failed.clone())
+        });
+        assert_eq!(other.unwrap(), failed);
+        let mut other = H128::new();
+        other.field(b"different environment");
+        assert_eq!(
+            cargo_version_probe(&real, &run, Some(&cache), other, || Ok(noisy.clone())).unwrap(),
+            noisy
+        );
+        std::fs::write(&driver, "two!").unwrap();
+        assert_eq!(probe(&noisy), noisy);
+        let _ = cargo_version_probe(&real, &run, Some(&cache), H128::new(), || {
+            std::fs::write(&driver, "another version")?;
+            Ok(good.clone())
+        });
+        assert_eq!(std::fs::read_dir(&run).unwrap().count(), 1);
+        assert_eq!(probe(&failed), failed);
+    }
+
     #[test]
     fn rustc_version_is_remembered_per_compiler_identity() {
         let d = std::env::temp_dir().join(format!("jr-rustc-vv-{}", std::process::id()));
@@ -2519,6 +2645,9 @@ mod tests {
         let rustup = bin.join("rustup");
         std::fs::write(&rustup, b"\x7fELF proxy").unwrap();
         assert_eq!(rustc_identity(&rustup), None);
+        let recorder = bin.join("justrust");
+        std::fs::write(&recorder, b"\x7fELF recorder").unwrap();
+        assert_eq!(rustc_identity(&recorder), None);
         #[cfg(unix)]
         {
             std::fs::remove_file(&rustc).unwrap();
