@@ -1857,6 +1857,43 @@ pub struct Hit {
     pub line: String,
 }
 
+/// Successive edits often leave hundreds of entries with the same input
+/// list. After hashing a changed file once, reject other versions of that
+/// file without allocating and normalizing every path again. The prefix
+/// identifies the exact input field, not a substring in a path or env var.
+/// This can only reject: different layouts and possible hits still go
+/// through full deserialization and validation.
+struct InputMismatch {
+    prefix: Vec<u8>,
+    actual: Option<String>,
+}
+
+impl InputMismatch {
+    fn new(entry: &Entry, index: usize, actual: Option<&str>) -> Option<Self> {
+        let mut prefix = br#"{"inputs":"#.to_vec();
+        serde_json::to_writer(&mut prefix, &entry.inputs[..index]).ok()?;
+        prefix.pop(); // leave the inputs array open
+        if index != 0 {
+            prefix.push(b',');
+        }
+        prefix.push(b'[');
+        serde_json::to_writer(&mut prefix, &entry.inputs[index].0).ok()?;
+        prefix.push(b',');
+        Some(Self {
+            prefix,
+            actual: actual.map(str::to_owned),
+        })
+    }
+
+    fn rejects(&self, line: &str) -> bool {
+        let Some(rest) = line.as_bytes().strip_prefix(self.prefix.as_slice()) else {
+            return false;
+        };
+        <&str>::deserialize(&mut serde_json::Deserializer::from_slice(rest))
+            .is_ok_and(|hash| Some(hash) != self.actual.as_deref())
+    }
+}
+
 impl Plan {
     pub(crate) fn manifest(&self) -> PathBuf {
         self.root.join("m").join(format!("{}.jsonl", self.base))
@@ -1871,11 +1908,22 @@ impl Plan {
         let text = std::fs::read_to_string(self.manifest()).ok()?;
         let mut memo: HashMap<String, Option<String>> = HashMap::new();
         let mut tried = Vec::new();
+        let mut mismatch: Option<InputMismatch> = None;
         for line in text.lines().rev() {
+            if mismatch.as_ref().is_some_and(|m| m.rejects(line)) {
+                continue;
+            }
             let Ok(entry) = serde_json::from_str::<Entry>(line) else {
                 continue;
             };
-            if tried.contains(&entry.out) || !self.matches(&entry, &mut memo) {
+            if tried.contains(&entry.out)
+                || !self.matches_with(&entry, &mut memo, |index, actual| {
+                    // Do not build a filter for short histories or a hit.
+                    if mismatch.is_none() && text.len() / 3 >= line.len() {
+                        mismatch = InputMismatch::new(&entry, index, actual);
+                    }
+                })
+            {
                 continue;
             }
             if let Some(saved_secs) = self.restore_entry(&entry, err) {
@@ -1951,6 +1999,15 @@ impl Plan {
     }
 
     pub(crate) fn matches(&self, e: &Entry, memo: &mut HashMap<String, Option<String>>) -> bool {
+        self.matches_with(e, memo, |_, _| {})
+    }
+
+    fn matches_with(
+        &self,
+        e: &Entry,
+        memo: &mut HashMap<String, Option<String>>,
+        mut mismatch: impl FnMut(usize, Option<&str>),
+    ) -> bool {
         let env_ok = e.env.iter().all(|(k, v)| {
             std::env::var(k)
                 .ok()
@@ -1959,12 +2016,16 @@ impl Plan {
                 == v.as_ref()
         });
         env_ok
-            && e.inputs.iter().all(|(p, hash)| {
+            && e.inputs.iter().enumerate().all(|(i, (p, hash))| {
                 let path = self.norm.denorm(p);
                 let got = memo
                     .entry(path.clone())
                     .or_insert_with(|| file_hash(Path::new(&path), false));
-                got.as_deref() == Some(hash.as_str())
+                if got.as_deref() == Some(hash.as_str()) {
+                    return true;
+                }
+                mismatch(i, got.as_deref());
+                false
             })
     }
 
@@ -2465,6 +2526,91 @@ mod tests {
             assert_eq!(rustc_identity(&rustc), None);
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn manifest_mismatch_only_rejects_the_exact_input() {
+        let mut entry = Entry {
+            inputs: vec![
+                ("a\"\\\n".into(), "hash1".into()),
+                ("b],\"env\":[".into(), "old".into()),
+            ],
+            env: vec![("b],\"env\":[".into(), Some("old".into()))],
+            out: "id".into(),
+        };
+        let line = |e: &Entry| serde_json::to_string(e).unwrap();
+        let missing = InputMismatch::new(&entry, 0, None).unwrap();
+        let change = InputMismatch::new(&entry, 1, Some("new")).unwrap();
+        assert!(missing.rejects(&line(&entry)));
+        assert!(change.rejects(&line(&entry)));
+        entry.inputs[1].1 = "new".into();
+        assert!(!change.rejects(&line(&entry)));
+        assert!(!change.rejects(&line(&entry).replace("new", r"n\u0065w")));
+        entry.inputs[1].1 = "different".into();
+        assert!(change.rejects(&line(&entry)));
+        assert!(!change.rejects(&serde_json::to_string_pretty(&entry).unwrap()));
+        entry.inputs.swap(0, 1);
+        assert!(!change.rejects(&line(&entry)));
+        assert!(!missing.rejects(&line(&entry)));
+        entry.inputs.remove(0);
+        assert!(!change.rejects(&line(&entry))); // same pair only in env
+        assert!(!change.rejects("{\"inputs\":["));
+    }
+
+    #[test]
+    fn manifest_history_still_checks_all_inputs_and_falls_back_to_older_hits() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut plan = cpu_flag_plan(&[], true).unwrap();
+        plan.root = root.join("cache");
+        let input = root.join("input");
+        fs::write(&input, "current").unwrap();
+        let p = input.to_str().unwrap().to_owned();
+        let hash = file_hash(&input, false).unwrap();
+        let good = Entry {
+            inputs: vec![(p.clone(), hash.clone())],
+            env: vec![],
+            out: "valid".into(),
+        };
+        let output = plan.root.join("o/valid");
+        fs::create_dir_all(&output).unwrap();
+        fs::write(
+            output.join("meta.json"),
+            br#"{"files":[],"stderr":["restored"],"wall":1.0}"#,
+        )
+        .unwrap();
+        let append = |e: &Entry| {
+            paths::append_line(&plan.manifest(), &serde_json::to_string(e).unwrap()).unwrap()
+        };
+        fs::create_dir_all(plan.root.join("m")).unwrap();
+        append(&good);
+        append(&Entry {
+            out: "evicted".into(),
+            ..good.clone()
+        });
+        let mut more = good.clone();
+        more.inputs.push((format!("{p}.missing"), hash));
+        append(&more);
+        let mut changed_env = good.clone();
+        changed_env
+            .env
+            .push(("CARGO_PKG_NAME".into(), Some("different".into())));
+        append(&changed_env);
+        for i in 0..8 {
+            append(&Entry {
+                inputs: vec![(p.clone(), i.to_string())],
+                ..good.clone()
+            });
+        }
+        let mut err = Vec::new();
+        let hit = plan.restore(&mut err).unwrap();
+        assert_eq!(hit.line, serde_json::to_string(&good).unwrap());
+        assert_eq!(err, b"restored\n");
+        fs::write(&input, "another").unwrap();
+        assert!(plan.restore(&mut err).is_none());
+        fs::remove_file(&input).unwrap();
+        assert!(plan.restore(&mut err).is_none());
     }
 
     #[test]
