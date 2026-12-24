@@ -1712,26 +1712,44 @@ mod tests {
             cwd: dir.path().to_string_lossy().into_owned(),
             env: Vec::new(),
         };
+        // macOS has /usr/bin/true, not /bin/true. Spinning on failed spawns
+        // can exhaust process resources instead of exercising fork and exec.
+        let true_bin = ["/bin/true", "/usr/bin/true"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+            .expect("locate the true executable");
         let stop = Arc::new(AtomicBool::new(false));
         let forkers: Vec<_> = (0..8)
             .map(|_| {
                 let stop = stop.clone();
                 std::thread::spawn(move || {
+                    let mut started = false;
                     while !stop.load(Ordering::Relaxed) {
-                        let _ = std::process::Command::new("/bin/true").status();
+                        let status = Command::new(true_bin).status().expect("start true");
+                        assert!(status.success(), "{true_bin}: {status}");
+                        started = true;
                     }
+                    assert!(started, "no concurrent process started");
                 })
             })
             .collect();
-        let noted = (0..150)
-            .filter(|_| execute(&pool.inner, &req, &req.args, "plain").lines.len() != 2)
-            .count();
+        let runs: Vec<_> = (0..150)
+            .map(|_| execute(&pool.inner, &req, &req.args, "plain"))
+            .collect();
         stop.store(true, Ordering::Relaxed);
         for t in forkers {
             t.join().unwrap();
         }
-        assert_eq!(noted, 0, "of 150 runs");
         pool.finish();
+        for (i, run) in runs.iter().enumerate() {
+            let lines: Vec<_> = run
+                .lines
+                .iter()
+                .map(|(_, stream, line)| (*stream, std::str::from_utf8(line).unwrap()))
+                .collect();
+            assert_eq!(run.exit, 0, "run {i}: {lines:?}");
+            assert_eq!(lines, [("o", "test t ... ok"), ("o", "tail")], "run {i}");
+        }
     }
 
     #[test]
