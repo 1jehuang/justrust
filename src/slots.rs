@@ -895,6 +895,38 @@ fn build_jobs(shared: &Path, slot: &Path) -> Option<(CopyJobs, CopyJobs)> {
     Some((fingerprints, rest))
 }
 
+/// Only skip a copy the recording shim will redirect back to this exact
+/// shared tree. Clippy has its own in-process driver, and wrappers or Cargo
+/// configuration can bypass the shim or disable sharing after slot selection.
+fn redirects_incremental(
+    shared: &Path,
+    slot: &Path,
+    args: &[OsString],
+    get: impl Fn(&str) -> Option<OsString>,
+) -> bool {
+    matches!(
+        crate::record::subcommand(args).as_deref(),
+        Some("check" | "c" | "test" | "t" | "build" | "b" | "run" | "r")
+    ) && !args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--config" || a.as_encoded_bytes().starts_with(b"--config="))
+        && get("JUSTRUST_SHARED_INCREMENTAL").is_none_or(|v| v != "0")
+        && [
+            "JUSTRUST_CARGO_RESIDENT_DIR",
+            "JUSTRUST_SHARED_INCREMENTAL_DIR",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        ]
+        .iter()
+        .all(|name| get(name).is_none())
+        && slot.to_str().is_some()
+        && crate::shim::shared_incremental_dir(&slot.join("incremental"), None)
+            == Some(shared.join("incremental"))
+}
+
 /// Reflink-copy the shared profile dir into the slot's profile dir.
 ///
 /// Order matters because the shared dir may be in use by another cargo:
@@ -903,13 +935,16 @@ fn build_jobs(shared: &Path, slot: &Path) -> Option<(CopyJobs, CopyJobs)> {
 /// newer than its fingerprint only makes cargo rebuild that unit. That holds
 /// in both layouts: `.fingerprint/` first in the old one, each unit's
 /// `fingerprint/` first in the per-package one.
-fn seed(shared: &Path, slot: &Path) -> bool {
+fn seed(shared: &Path, slot: &Path, copy_incremental: bool) -> bool {
     let stage = |subs: &[(&str, Option<Duration>)]| -> bool {
         let mut jobs = Vec::new();
         for (sub, max_age) in subs {
             let dst = slot.join(sub);
             if std::fs::create_dir_all(&dst).is_err() {
                 return false;
+            }
+            if *sub == "incremental" && !copy_incremental {
+                continue;
             }
             for src in children(&shared.join(sub), *max_age) {
                 jobs.push((src, dst.clone()));
@@ -1751,7 +1786,17 @@ fn acquire_with_probe_and_fs(
                 shared_profile.display()
             );
             let t = Instant::now();
-            let ok = seed(&shared_profile, &slot_profile);
+            let redirect = cfg!(target_os = "macos")
+                && matches!(picked, Pick::New(_))
+                && redirects_incremental(&shared_profile, &slot_profile, args, |k| {
+                    std::env::var_os(k)
+                })
+                && std::env::current_dir().is_ok_and(|cwd| {
+                    dir_meta_watched_files(&cwd, None)
+                        .iter()
+                        .all(|(path, stamp)| path.ends_with("Cargo.toml") || stamp.is_none())
+                });
+            let ok = seed(&shared_profile, &slot_profile, !redirect);
             seed_secs = t.elapsed().as_secs_f64();
             if !ok {
                 eprintln!("justrust: seeding slot {n} failed, using the shared target dir");
@@ -2706,6 +2751,42 @@ mod tests {
     }
 
     #[test]
+    fn mac_slot_seed_requires_an_exact_shim_redirect() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = "aarch64-apple-darwin/debug";
+        let shared = dir.path().join(profile);
+        let slot = dir.path().join("justrust-slots/2").join(profile);
+        let check = os(&["check"]);
+        assert!(redirects_incremental(&shared, &slot, &check, |_| None));
+        assert!(!redirects_incremental(dir.path(), &slot, &check, |_| None));
+        for args in [
+            os(&["clippy"]),
+            os(&["test", "--config", "overrides.toml"]),
+            os(&["--config=cfg", "build"]),
+        ] {
+            assert!(!redirects_incremental(&shared, &slot, &args, |_| None));
+        }
+        for key in [
+            "JUSTRUST_SHARED_INCREMENTAL",
+            "JUSTRUST_CARGO_RESIDENT_DIR",
+            "JUSTRUST_SHARED_INCREMENTAL_DIR",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        ] {
+            assert!(!redirects_incremental(&shared, &slot, &check, |name| (key
+                == name)
+                .then(|| "0".into())));
+        }
+        std::fs::create_dir_all(shared.join("incremental/large")).unwrap();
+        assert!(seed(&shared, &slot, false));
+        assert!(slot.join("incremental").is_dir());
+        assert!(!slot.join("incremental/large").exists());
+        assert!(shared.join("incremental/large").is_dir());
+    }
+
+    #[test]
     fn seed_copies_fingerprints_deps_and_recent_incremental() {
         let base = std::env::temp_dir().join(format!("justrust-slot-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2721,7 +2802,7 @@ mod tests {
             return;
         }
         let slot = base.join("slots/0/debug");
-        assert!(seed(&shared, &slot));
+        assert!(seed(&shared, &slot, true));
         assert_eq!(
             std::fs::read(slot.join("deps/liba-1.rlib")).unwrap(),
             b"rlib"
@@ -2827,7 +2908,7 @@ mod tests {
             return;
         }
         let slot = base.join("slots/0/debug");
-        assert!(seed(&shared, &slot));
+        assert!(seed(&shared, &slot, true));
         assert!(has_units(&slot));
         let rlib = "build/a/0123456789abcdef/out/liba-0123456789abcdef.rlib";
         assert_eq!(std::fs::read(slot.join(rlib)).unwrap(), b"rlib");
