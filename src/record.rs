@@ -931,6 +931,30 @@ fn record(
         }
     }
 
+    #[cfg(unix)]
+    let selection_proof = (opts.agent && pinned.is_none())
+        .then(|| crate::rustup::DefaultCargo::select(&real_cargo, &real_rustc, args))
+        .flatten();
+    #[cfg(unix)]
+    let direct = selection_proof.as_ref().and_then(|p| p.command());
+    #[cfg(unix)]
+    if trace.enabled {
+        eprintln!(
+            "justrust: {}",
+            if direct.is_some() {
+                "verified default rustup Cargo"
+            } else if selection_proof.is_some() {
+                "observing rustup Cargo proxy"
+            } else {
+                "using configured Cargo"
+            }
+        );
+    }
+    #[cfg(unix)]
+    let observe = selection_proof.filter(|_| direct.is_none());
+    #[cfg(unix)]
+    let mut cmd = direct.unwrap_or_else(|| Command::new(&real_cargo));
+    #[cfg(not(unix))]
     let mut cmd = Command::new(&real_cargo);
     if let Some(tc) = &pinned {
         apply_toolchain_env(&mut cmd, tc);
@@ -1198,6 +1222,12 @@ fn record(
         }
     }
     lifecycle.done(code, logs_complete);
+    #[cfg(unix)]
+    if code == 0
+        && let Some(launch) = observe
+    {
+        let _ = launch.remember(&run_dir, pid as u32);
+    }
     trace.mark("finish");
     #[cfg(target_os = "macos")]
     if opts.agent && code == 0 && pinned.is_none() {

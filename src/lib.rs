@@ -132,6 +132,8 @@ mod remote_tunnel;
 mod remote_watch;
 mod route;
 mod runs;
+#[cfg(unix)]
+mod rustup;
 mod savings;
 mod sched;
 mod shadow;

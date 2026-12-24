@@ -309,6 +309,7 @@ fn version_probe(real: &std::path::Path) -> Option<std::process::Output> {
     if crate::procfs::read_stat(parent as i32)?.comm != "cargo" {
         return None;
     }
+    let _ = crate::rustup::observe(&dir, parent);
     crate::depcache::cargo_version_probe(
         real,
         &dir,
