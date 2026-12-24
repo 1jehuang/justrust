@@ -207,13 +207,15 @@ fn selected_rustup_rustc(
     }
     let toolchain = get("RUSTUP_TOOLCHAIN")?;
     let home = PathBuf::from(get("RUSTUP_HOME")?);
-    let cargo_home = PathBuf::from(get("CARGO_HOME")?);
     let cargo = PathBuf::from(get("CARGO")?);
+    // CARGO_HOME may be a separate registry/cache directory. Identify the
+    // actual rustc and cargo proxies by their links to the adjacent rustup,
+    // not by assuming where the user installed them.
     if !home.is_absolute()
-        || !cargo_home.is_absolute()
         || Path::new(&toolchain).file_name()? != toolchain
         || toolchain.to_str()?.contains('\\')
-        || proxy != cargo_home.join("bin/rustc")
+        || !proxy.is_absolute()
+        || proxy.file_name()? != "rustc"
         || !paths::is_rustup_proxy(proxy)
         || !paths::is_rustup_proxy(&proxy.with_file_name("cargo"))
     {
@@ -1637,7 +1639,6 @@ mod tests {
         let vars = [
             ("JUSTRUST_RUN_DIR", root.as_os_str()),
             ("RUST_RECURSION_COUNT", OsStr::new("1")),
-            ("CARGO_HOME", root.as_os_str()),
             ("RUSTUP_HOME", home.as_os_str()),
             ("RUSTUP_TOOLCHAIN", OsStr::new("stable-host")),
             ("CARGO", cargo.as_os_str()),
@@ -1660,6 +1661,13 @@ mod tests {
         assert_eq!(normal(), None); // not executable
         fs::set_permissions(&rustc, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(normal().as_ref(), Some(&rustc));
+        assert_eq!(
+            select(&proxy, &[], "CARGO_HOME", Some(OsStr::new("/cache"))).as_ref(),
+            Some(&rustc)
+        );
+        assert_eq!(select(&bin.join("cargo"), &[], "", None), None);
+        assert_eq!(select(&bin.join("rustup"), &[], "", None), None);
+        assert_eq!(select(std::path::Path::new("rustc"), &[], "", None), None);
         for (name, _) in vars {
             assert_eq!(select(&proxy, &[], name, None), None, "{name}");
         }
