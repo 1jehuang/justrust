@@ -1734,7 +1734,7 @@ impl SampleBaseline {
     fn capture() -> Self {
         let mem_available_mb = procfs::meminfo().map(|m| m.available_mb).unwrap_or(0);
         let mut reader = procfs::ProcessReader::default();
-        let processes = reader.snapshot();
+        let processes = reader.boundary_snapshot();
         let foreign_rustc_procs = processes.iter().filter(|p| p.comm == "rustc").count();
         // Existing daemons can join the build tree later. Their pre-build
         // lifetime CPU is not work done during this run.
@@ -1788,7 +1788,11 @@ fn sample_loop(
     loop {
         let stop = *done.0.lock().unwrap();
         let t = paths::now();
-        let all = reader.snapshot();
+        let all = if stop {
+            reader.boundary_snapshot()
+        } else {
+            reader.snapshot()
+        };
         if daemon.is_none() {
             daemon = std::fs::read_to_string(daemon_pid)
                 .ok()
