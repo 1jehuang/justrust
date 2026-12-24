@@ -1775,6 +1775,31 @@ fn stamp(m: &std::fs::Metadata) -> String {
     format!("{}:{}:{s}:{ns}", crate::sys::file_id(m).1, m.len())
 }
 
+/// Replacing an executable can change its attributes. Keep only plain files
+/// or a known file-hash memo. Never reuse a conflicting memo: the subsequent
+/// build-script invocation keys its run with file_hash(real, true).
+#[cfg(target_os = "macos")]
+pub(crate) fn plain_script_attrs(file: &std::fs::File, hash: Option<&str>) -> Option<()> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    let mut buf = [0u8; 128];
+    // SAFETY: held descriptor and writable buffer of the specified size.
+    let n = unsafe { libc::flistxattr(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+    if n == 0 {
+        return Some(());
+    }
+    let attr = CString::new(XATTR).ok()?;
+    if buf.get(..usize::try_from(n).ok()?)? != attr.as_bytes_with_nul() {
+        return None;
+    }
+    let hash = hash?;
+    // SAFETY: same descriptor and buffer, with a NUL-terminated name.
+    let n = unsafe { libc::fgetxattr(fd, attr.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) };
+    let memo = std::str::from_utf8(buf.get(..usize::try_from(n).ok()?)?).ok()?;
+    let (stored, value) = memo.rsplit_once('|')?;
+    (stored != stamp(&file.metadata().ok()?) || value == hash).then_some(())
+}
+
 /// Content hash of a file. With `memo`, reuse a hash stored in an xattr when
 /// the file's inode, size, and mtime still match.
 pub fn file_hash(path: &Path, memo: bool) -> Option<String> {
@@ -1964,6 +1989,16 @@ impl Plan {
     /// peer appended a line before its outputs arrived) is skipped in favor
     /// of the next older match.
     pub fn restore(&self, err: &mut dyn Write) -> Option<Hit> {
+        self.restore_with(err, false)
+    }
+
+    /// Only local compiler entries may retain an identical installed build
+    /// script. Never do this for imports, dependencies or peer restores.
+    pub(crate) fn restore_local(&self, err: &mut dyn Write) -> Option<Hit> {
+        self.restore_with(err, true)
+    }
+
+    fn restore_with(&self, err: &mut dyn Write, local: bool) -> Option<Hit> {
         let text = std::fs::read_to_string(self.manifest()).ok()?;
         let mut memo: HashMap<String, Option<String>> = HashMap::new();
         let mut tried = Vec::new();
@@ -1985,7 +2020,7 @@ impl Plan {
             {
                 continue;
             }
-            if let Some(saved_secs) = self.restore_entry(&entry, err) {
+            if let Some(saved_secs) = self.restore_out(&entry.out, err, local) {
                 return Some(Hit {
                     saved_secs,
                     out: entry.out,
@@ -1997,14 +2032,8 @@ impl Plan {
         None
     }
 
-    /// Restore one entry's outputs. `None` (nothing replayed) if they are
-    /// missing or unreadable.
-    fn restore_entry(&self, entry: &Entry, err: &mut dyn Write) -> Option<f64> {
-        self.restore_out(&entry.out, err)
-    }
-
     /// Restore the outputs stored under `o/<out>`.
-    pub(crate) fn restore_out(&self, out: &str, err: &mut dyn Write) -> Option<f64> {
+    fn restore_out(&self, out: &str, err: &mut dyn Write, _local: bool) -> Option<f64> {
         let dir = self.root.join("o").join(out);
         // Mark the entry used before reading it, so a concurrent eviction
         // that already picked it sees the touch and puts it back.
@@ -2028,6 +2057,15 @@ impl Plan {
         for f in &outs.files {
             let src = dir.join(&f.name);
             let dst = self.out_dir.join(&f.name);
+            #[cfg(target_os = "macos")]
+            if _local
+                && !f.text
+                && self.crate_name.starts_with("build_script_")
+                && f.name.strip_prefix(&self.crate_name) == Some(self.extra.as_str())
+                && crate::buildscript::keep_installed(&src, &dst, &f.hash).is_some()
+            {
+                continue;
+            }
             let tmp = self
                 .out_dir
                 .join(format!(".{}.jr{}", f.name, std::process::id()));
@@ -2740,6 +2778,95 @@ mod tests {
         assert!(plan.restore(&mut err).is_none());
         fs::remove_file(&input).unwrap();
         assert!(plan.restore(&mut err).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_local_hit_keeps_the_exact_installed_script_pair() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::time::UNIX_EPOCH;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut plan = cpu_flag_plan(&[], true).unwrap();
+        plan.root = tmp.path().join("cache");
+        plan.out_dir = tmp.path().join("debug/build/a/0123456789abcdef/out");
+        plan.crate_name = "build_script_build".into();
+        plan.extra.clear();
+        let name = &plan.crate_name;
+        let cached = plan.root.join("o/script");
+        fs::create_dir_all(&cached).unwrap();
+        fs::create_dir_all(&plan.out_dir).unwrap();
+        fs::create_dir_all(plan.root.join("m")).unwrap();
+        let bin = plan.out_dir.join(name);
+        let real = plan.out_dir.join(format!(".jr-real-{name}"));
+        let image = b"\xcf\xfa\xed\xfereal";
+        let hash = hash_file_bytes(image);
+        let source = cached.join(name);
+        fs::write(&source, image).unwrap();
+        crate::sys::set_mode(&source, 0o755).unwrap();
+        fs::write(cached.join("script.d"), "dep-info").unwrap();
+        let meta = serde_json::json!({
+            "files": [{"name":name, "hash":hash, "text":false},
+                      {"name":"script.d", "hash":"", "text":true}],
+            "stderr":["note"], "wall":1.0
+        });
+        fs::write(cached.join("meta.json"), meta.to_string()).unwrap();
+        fs::write(plan.manifest(), br#"{"inputs":[],"env":[],"out":"script"}"#).unwrap();
+
+        let install = || {
+            plan.restore(&mut Vec::new()).unwrap();
+            assert_eq!(fs::read(&bin).unwrap(), image);
+            crate::buildscript::wrap(&plan.out_dir, name, "").unwrap();
+        };
+        let id = |p: &Path| crate::sys::file_id(&fs::metadata(p).unwrap());
+        let modified = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+        let set_time = |p: &Path, t| fs::File::open(p).unwrap().set_modified(t).unwrap();
+        install();
+        let before = (id(&bin), id(&real), modified(&real));
+        set_time(&bin, UNIX_EPOCH);
+        fs::remove_file(plan.out_dir.join("script.d")).unwrap();
+        let mut stderr = Vec::new();
+        plan.restore_local(&mut stderr).unwrap();
+        assert_eq!(before, (id(&bin), id(&real), modified(&real)));
+        assert!(modified(&bin) > UNIX_EPOCH);
+        assert_eq!(
+            fs::read(plan.out_dir.join("script.d")).unwrap(),
+            b"dep-info"
+        );
+        assert_eq!(stderr, b"note\n");
+
+        let keep = || crate::buildscript::keep_installed(&source, &bin, &hash);
+        let m = modified(&real);
+        fs::write(&real, b"\xcf\xfa\xed\xfefake").unwrap();
+        set_time(&real, m);
+        assert!(keep().is_none(), "same-size edit with a restored mtime");
+        plan.restore_local(&mut Vec::new()).unwrap();
+        assert_eq!(fs::read(&bin).unwrap(), image, "ordinary replacement");
+        install();
+        let bad = format!("{}|wrong", stamp(&fs::metadata(&real).unwrap()));
+        xattr_set(&real, XATTR, &bad);
+        assert_eq!(xattr_get(&real, XATTR), Some(bad));
+        assert!(keep().is_none(), "conflicting active hash memo");
+        install();
+        assert!(keep().is_some());
+        for p in [&real, &bin] {
+            let alias = tmp.path().join("alias");
+            fs::hard_link(p, &alias).unwrap();
+            assert!(keep().is_none(), "shared inode");
+            fs::remove_file(p).unwrap();
+            symlink(&alias, p).unwrap();
+            let initial = modified(&alias);
+            assert!(keep().is_none(), "symlink");
+            assert_eq!(modified(&alias), initial);
+            fs::rename(&alias, p).unwrap();
+            crate::sys::set_mode(p, 0o644).unwrap();
+            assert!(keep().is_none(), "no longer executable");
+            crate::sys::set_mode(p, 0o755).unwrap();
+        }
+        assert!(keep().is_some());
+        fs::write(&bin, "#!/bin/sh\n# justrust build-script wrapper\nexit 0\n").unwrap();
+        assert!(keep().is_none(), "changed wrapper");
     }
 
     #[test]

@@ -202,9 +202,9 @@ fn target_bound_enabled() -> bool {
 }
 
 fn restore_with(plan: &Plan, err: &mut dyn Write, target_bound: bool) -> Option<depcache::Hit> {
-    plan.restore(err).or_else(|| {
+    plan.restore_local(err).or_else(|| {
         target_bound
-            .then(|| target_bound_plan(plan).restore(err))
+            .then(|| target_bound_plan(plan).restore_local(err))
             .flatten()
     })
 }
