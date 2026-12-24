@@ -512,7 +512,7 @@ pub(crate) fn shape_with(args: &[String], allow_incremental: bool) -> Option<Sha
 }
 
 /// `<P>/build/<pkg>/<hash>/out`: a per-unit out dir of the new layout.
-fn is_unit_out_dir(out_dir: &Path) -> bool {
+pub(crate) fn is_unit_out_dir(out_dir: &Path) -> bool {
     out_dir.file_name().is_some_and(|n| n == "out")
         && out_dir
             .parent()
