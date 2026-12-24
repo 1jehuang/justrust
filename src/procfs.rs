@@ -626,8 +626,26 @@ mod linux {
     }
 
     pub fn read_stat(pid: i32) -> Option<ProcStat> {
-        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        parse_stat(pid, &s)
+        read_stat_from(pid, std::fs::File::open(format!("/proc/{pid}/stat")).ok()?)
+    }
+
+    // /proc reports length zero. Avoid a metadata syscall and repeated
+    // allocation for every live PID, without assuming a single complete read
+    // or treating a newline inside the process name as the end of the record.
+    fn read_stat_from(pid: i32, mut input: impl std::io::Read) -> Option<ProcStat> {
+        let mut buf = [0u8; 1024];
+        let mut used = 0;
+        while used < buf.len() {
+            match input.read(&mut buf[used..]) {
+                Ok(0) => return parse_stat(pid, std::str::from_utf8(&buf[..used]).ok()?),
+                Ok(n) => used += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        let mut full = buf.to_vec();
+        input.read_to_end(&mut full).ok()?;
+        parse_stat(pid, std::str::from_utf8(&full).ok()?)
     }
 
     fn parse_stat(pid: i32, s: &str) -> Option<ProcStat> {
@@ -650,6 +668,20 @@ mod linux {
             start_ticks: field(6),          // field 22
             rss_pages: field(1),            // field 24
         })
+    }
+
+    #[test]
+    fn process_stat_reads_to_eof_including_long_and_split_names() {
+        use std::io::Read;
+        for n in [2, 1024] {
+            let comm = format!("a)\n{}", "x".repeat(n));
+            let header = format!("99 ({comm}");
+            let tail = b") S 7 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24\n";
+            let stat = read_stat_from(99, header.as_bytes().chain(&tail[..])).unwrap();
+            assert_eq!(stat.comm, comm);
+            assert_eq!((stat.ppid, stat.start_ticks, stat.rss_pages), (7, 22, 24));
+        }
+        assert!(read_stat_from(99, &b"99 (a) S 7\xff"[..]).is_none());
     }
 
     #[test]
