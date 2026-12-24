@@ -1397,6 +1397,150 @@ fn idle_before_first_slot(root: &Path, shared: &Path) -> bool {
     true
 }
 
+/// This can only decline a slot. Never use an inferred directory to allocate,
+/// seed or refresh a slot, cache Cargo metadata, or locate returned artifacts.
+/// The first check after `build` has no directory cache yet. At a plain
+/// workspace root we can prove the existing shared fallback without spawning
+/// `cargo metadata`. Any ambiguity takes the normal path, including contention.
+fn idle_default_workspace(
+    cwd: &Path,
+    args: &[OsString],
+    daemon_child: bool,
+    get: impl Fn(&str) -> Option<OsString>,
+    shares_idle_target: impl FnOnce(&Path) -> bool,
+) -> bool {
+    let mut argv = args.iter().take_while(|a| *a != "--");
+    if !matches!(
+        argv.next().and_then(|a| a.to_str()),
+        Some("check" | "test" | "c" | "t")
+    ) || !argv.all(|arg| {
+        arg.to_str().is_some_and(|s| {
+            !s.starts_with(['-', '+'])
+                || matches!(
+                    s,
+                    "--offline"
+                        | "--locked"
+                        | "--frozen"
+                        | "--lib"
+                        | "--tests"
+                        | "--no-run"
+                        | "--all-targets"
+                        | "--workspace"
+                        | "--release"
+                        | "-r"
+                        | "-p"
+                        | "--package"
+                )
+        })
+    }) {
+        return false;
+    }
+    // Linux buildd propagates even the implicit client SID. This exception
+    // only applies on filesystems that would keep an idle target shared anyway.
+    if !automatic_mac_request(args, |k| {
+        let v = get(k)?;
+        if daemon_child
+            && k == "JUSTRUST_SLOT_SESSION"
+            && v.to_str()
+                .and_then(|s| s.strip_prefix("sid-"))
+                .is_some_and(|sid| sid.parse::<u32>().is_ok())
+        {
+            return None;
+        }
+        Some(v)
+    }) || [
+        "JUSTRUST_REAL_CARGO",
+        "CARGO",
+        "CARGO_BUILD_TARGET",
+        "CARGO_BUILD_BUILD_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_TARGET_DIR",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        crate::buildd::GUESS_ENV,
+    ]
+    .iter()
+    .any(|k| get(k).is_some())
+    {
+        return false;
+    }
+    let target = cwd.join("target");
+    let root = target.join("justrust-slots");
+    let shared = target.join(profile_dir(args));
+    let absent = |p: &Path| matches!(p.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if !absent(&root) || crate::toolchain::project_pinned(cwd) {
+        return false;
+    }
+    let cargo_home = get("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| get("HOME").map(|home| PathBuf::from(home).join(".cargo")));
+    let clean = |dir: &Path| absent(&dir.join("config")) && absent(&dir.join("config.toml"));
+    if !cargo_home.is_some_and(|home| home.is_absolute() && clean(&home))
+        || !cwd.ancestors().all(|dir| clean(&dir.join(".cargo")))
+    {
+        return false;
+    }
+    // A member can have a stale local target. Require a real workspace
+    // table, or a standalone package with no possible parent workspace.
+    let manifest = cwd.join("Cargo.toml");
+    if !manifest
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 16 * 1024)
+    {
+        return false;
+    }
+    let Some(t) = std::fs::read_to_string(manifest)
+        .ok()
+        .and_then(|s| toml::from_str::<toml::Table>(&s).ok())
+    else {
+        return false;
+    };
+    if !t.get("workspace").is_some_and(toml::Value::is_table)
+        && !(t
+            .get("package")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|p| !p.contains_key("workspace"))
+            && cwd
+                .ancestors()
+                .skip(1)
+                .all(|d| absent(&d.join("Cargo.toml"))))
+    {
+        return false;
+    }
+    // Nothing can be seeded before the very first build. Do not create the
+    // target directory or even a lock file when checking an inferred path.
+    if absent(&target) {
+        return true;
+    }
+    if !target.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    if absent(&shared) {
+        return true;
+    }
+    if !shared.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !shares_idle_target(&target)
+        || !has_units(&shared)
+    {
+        return false;
+    }
+    let probe = |name: &str| -> Option<File> {
+        let path = shared.join(name);
+        if !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let f = std::fs::OpenOptions::new().write(true).open(path).ok()?;
+        f.try_lock().ok()?;
+        Some(f)
+    };
+    let Some(native) = probe(".cargo-build-lock") else {
+        return false;
+    };
+    let legacy = probe(".cargo-lock");
+    let _ = native.unlock();
+    legacy.is_some_and(|file| file.unlock().is_ok()) && absent(&root)
+}
+
 fn same_compile_request(a: &str, b: &str) -> bool {
     // Idle-slot locality only. In-flight joins still require exact equality.
     fn fields(key: &str) -> impl Iterator<Item = &str> {
@@ -1646,9 +1790,22 @@ fn acquire_with_probe(args: &[OsString], probe: impl FnOnce(&Path) -> bool) -> O
 fn acquire_with_probe_and_fs(
     args: &[OsString],
     probe: impl FnOnce(&Path) -> bool,
-    non_reflink_fs: impl FnOnce(&Path) -> bool,
+    non_reflink_fs: impl Fn(&Path) -> bool,
 ) -> Option<Slot> {
     if !eligible(args) {
+        return None;
+    }
+    if cfg!(any(target_os = "linux", target_os = "macos"))
+        && std::env::current_dir().is_ok_and(|cwd| {
+            idle_default_workspace(
+                &cwd,
+                args,
+                cfg!(target_os = "linux") && crate::buildd::is_child(),
+                |k| std::env::var_os(k),
+                |target| cfg!(target_os = "macos") || non_reflink_fs(target),
+            )
+        })
+    {
         return None;
     }
     let target = shared_target_dir(args)?;
@@ -2600,6 +2757,123 @@ mod tests {
             assert!(!idle_before_first_slot(&root, &shared), "{name}");
             writer.unlock().unwrap();
         }
+    }
+
+    #[test]
+    fn implicit_workspace_skips_only_an_idle_unclaimed_default_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().canonicalize().unwrap();
+        let shared = cwd.join("target/debug");
+        let root = cwd.join("target/justrust-slots");
+        std::fs::write(cwd.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let check = os(&["check", "--locked", "--offline"]);
+        let get = |k: &str| (k == "HOME").then(|| cwd.clone().into_os_string());
+        let idle = || idle_default_workspace(&cwd, &check, false, get, |_| true);
+        assert!(idle());
+        assert!(!cwd.join("target").exists());
+        std::fs::create_dir_all(shared.join(".fingerprint")).unwrap();
+        assert!(!idle());
+        for name in [".cargo-lock", ".cargo-build-lock"] {
+            assert!(!shared.join(name).exists());
+            std::fs::write(shared.join(name), b"").unwrap();
+        }
+        assert!(idle());
+        assert!(!root.exists());
+        assert!(!idle_default_workspace(&cwd, &check, false, get, |_| false));
+        for name in [".cargo-lock", ".cargo-build-lock"] {
+            let writer = try_lock(&shared.join(name)).unwrap();
+            assert!(!idle(), "{name}");
+            writer.unlock().unwrap();
+        }
+        assert!(idle());
+        std::fs::create_dir(&root).unwrap();
+        for name in ["0.json", "0.req", "0.lock"] {
+            std::fs::write(root.join(name), b"").unwrap();
+            assert!(!idle(), "{name}");
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        // A warmed session's sticky tree is never bypassed, even if shared is idle.
+        std::fs::create_dir_all(root.join("0/debug/.fingerprint")).unwrap();
+        std::fs::write(
+            root.join("0.json"),
+            serde_json::to_vec(&meta("sid-1", 1.0)).unwrap(),
+        )
+        .unwrap();
+        assert!(!idle());
+    }
+
+    #[test]
+    fn default_workspace_defers_to_cargo_on_overrides_and_non_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let cwd = home.join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        let manifest = cwd.join("Cargo.toml");
+        let probe = |argv: &[&str], child, key: &str, value: &str| {
+            idle_default_workspace(
+                &cwd,
+                &os(argv),
+                child,
+                |k| {
+                    if k == key {
+                        Some(value.into())
+                    } else {
+                        (k == "HOME").then(|| home.clone().into_os_string())
+                    }
+                },
+                |_| true,
+            )
+        };
+        let check = ["check"];
+        let plain = || probe(&check, false, "", "");
+        std::fs::write(&manifest, "[package]\nname='member'\n# [workspace]\n").unwrap();
+        std::fs::write(home.join("Cargo.toml"), "[workspace]\n").unwrap();
+        assert!(!plain());
+        std::fs::remove_file(home.join("Cargo.toml")).unwrap();
+        std::fs::write(&manifest, "[package]\nworkspace='../elsewhere'\n").unwrap();
+        assert!(!plain());
+        std::fs::write(&manifest, "[workspace]\n").unwrap();
+        assert!(plain());
+        assert!(probe(
+            &["test", "--lib", "filter"],
+            true,
+            "JUSTRUST_SLOT_SESSION",
+            "sid-1"
+        ));
+        assert!(!probe(&check, false, "JUSTRUST_SLOT_SESSION", "sid-1"));
+        for key in [
+            "JUSTRUST_SLOT_SESSION",
+            "JUSTRUST_SLOTS",
+            "JCODE_SESSION_ID",
+            crate::route::ON_AGENT,
+            "JUSTRUST_REAL_CARGO",
+            "CARGO_BUILD_TARGET",
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_BUILD_DIR",
+            "RUSTC_WRAPPER",
+        ] {
+            assert!(!probe(&check, true, key, "explicit"), "{key}");
+        }
+        for flag in [
+            "--config=test.toml",
+            "--manifest-path=elsewhere",
+            "-Cdir",
+            "--target=other",
+            "--profile=other",
+        ] {
+            assert!(!probe(&["check", flag], false, "", ""), "{flag}");
+        }
+        for f in [
+            cwd.join("justrust.toml"),
+            cwd.join(".cargo/config.toml"),
+            home.join(".cargo/config"),
+        ] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, "").unwrap();
+            assert!(!plain(), "{}", f.display());
+            std::fs::remove_file(f).unwrap();
+        }
+        assert!(plain());
     }
 
     #[test]
