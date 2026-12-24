@@ -866,6 +866,10 @@ pub(crate) fn rustc_identity(real: &Path) -> Option<String> {
     if bin.file_stem()?.to_str()? == "rustup" {
         return None;
     }
+    #[cfg(unix)]
+    if crate::paths::is_rustup_proxy(&bin) {
+        return None;
+    }
     // A script can start any compiler: only a native binary is its own answer.
     let mut magic = [0u8; 4];
     std::io::Read::read_exact(&mut std::fs::File::open(&bin).ok()?, &mut magic).ok()?;
@@ -2449,6 +2453,12 @@ mod tests {
         let rustup = bin.join("rustup");
         std::fs::write(&rustup, b"\x7fELF proxy").unwrap();
         assert_eq!(rustc_identity(&rustup), None);
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&rustc).unwrap();
+            std::fs::hard_link(&rustup, &rustc).unwrap();
+            assert_eq!(rustc_identity(&rustc), None);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
