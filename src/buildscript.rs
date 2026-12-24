@@ -252,7 +252,7 @@ fn local_enabled() -> bool {
 const LOCAL_MIN_SECS: f64 = 0.2;
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+    !needle.is_empty() && memchr::memmem::find(hay, needle).is_some()
 }
 
 fn cargo_home() -> PathBuf {
@@ -640,10 +640,16 @@ fn predates_script(path: &Path, started: f64) -> Option<()> {
 /// (extracted registry crates, git checkouts) are immutable once written, so
 /// size and mtime stand in for content. Directories cover every file below.
 fn input_sig(path: &Path, cargo_home: &Path) -> Option<String> {
-    input_sig_at(path, cargo_home, None)
+    input_sig_at(path, cargo_home, None, &|| Some(()))
 }
 
-fn input_sig_at(path: &Path, cargo_home: &Path, started: Option<f64>) -> Option<String> {
+fn input_sig_at(
+    path: &Path,
+    cargo_home: &Path,
+    started: Option<f64>,
+    check_budget: &impl Fn() -> Option<()>,
+) -> Option<String> {
+    check_budget()?;
     // Follows symlinks: the target's content is what the script reads.
     let m = std::fs::metadata(path).ok()?;
     if m.is_dir() {
@@ -656,7 +662,9 @@ fn input_sig_at(path: &Path, cargo_home: &Path, started: Option<f64>) -> Option<
         let mut stack = vec![path.to_path_buf()];
         let mut files = Vec::new();
         while let Some(d) = stack.pop() {
+            check_budget()?;
             for e in std::fs::read_dir(&d).ok()? {
+                check_budget()?;
                 let e = e.ok()?;
                 let p = e.path();
                 match e.file_type().ok()? {
@@ -670,10 +678,11 @@ fn input_sig_at(path: &Path, cargo_home: &Path, started: Option<f64>) -> Option<
                 predates_script(&d, start)?;
             }
         }
+        check_budget()?;
         files.sort();
         for f in files {
             h.field(f.strip_prefix(path).ok()?.to_str()?.as_bytes());
-            h.field(input_sig_at(&f, cargo_home, started)?.as_bytes());
+            h.field(input_sig_at(&f, cargo_home, started, check_budget)?.as_bytes());
         }
         return Some(h.hex());
     }
@@ -685,6 +694,7 @@ fn input_sig_at(path: &Path, cargo_home: &Path, started: Option<f64>) -> Option<
             let (s, ns) = crate::sys::mtime(&m);
             format!("m:{}:{s}.{ns}", m.len())
         } else {
+            check_budget()?;
             depcache::file_hash(path, false)?
         };
     if let Some(start) = started {
@@ -774,6 +784,17 @@ impl Plan {
     }
 
     fn store_since(&self, stdout: &[u8], stderr: &[u8], wall: f64, started: f64) -> Option<()> {
+        self.store_with_clock(stdout, stderr, wall, started, std::time::Instant::now)
+    }
+
+    fn store_with_clock(
+        &self,
+        stdout: &[u8],
+        stderr: &[u8],
+        wall: f64,
+        started: f64,
+        now: impl Fn() -> std::time::Instant,
+    ) -> Option<()> {
         let stdout = std::str::from_utf8(stdout).ok()?;
         let stderr = std::str::from_utf8(stderr).ok()?;
         let (changed, env_names) = directives(stdout);
@@ -790,7 +811,16 @@ impl Plan {
         {
             return None;
         }
-        let signing = std::time::Instant::now();
+        // A local script can name a whole tree. Once signing has spent over
+        // a quarter of the run, the final admission check cannot pass. Stop
+        // during enumeration or between hashes, never publish a partial key.
+        let signing = now();
+        let check_budget = || {
+            if self.local && now().duration_since(signing).as_secs_f64() > wall / 4.0 {
+                return None;
+            }
+            Some(())
+        };
         let mut entry = Entry {
             inputs: Vec::new(),
             env: Vec::new(),
@@ -803,24 +833,27 @@ impl Plan {
             if abs.starts_with(&self.norm.target) {
                 return None;
             }
-            let sig = input_sig_at(&abs, &self.cargo_home, self.local.then_some(started))?;
+            let sig = input_sig_at(
+                &abs,
+                &self.cargo_home,
+                self.local.then_some(started),
+                &check_budget,
+            )?;
             let np = self.norm.norm(&p);
             h.field(np.as_bytes());
             h.field(sig.as_bytes());
             entry.inputs.push((np, sig));
         }
         for k in env_names {
+            check_budget()?;
             let v = std::env::var(&k).ok().map(|v| self.norm.norm(&v));
             h.field(k.as_bytes());
             h.field(v.as_deref().unwrap_or("\0unset").as_bytes());
             entry.env.push((k, v));
         }
         entry.out = h.hex();
-        // A local script may name a whole source tree. If reading it costs
-        // a large share of the run, replaying would not pay.
-        if self.local && signing.elapsed().as_secs_f64() > wall / 4.0 {
-            return None;
-        }
+        // The last file alone can take us over budget.
+        check_budget()?;
 
         let final_dir = self.root.join("o").join(&entry.out);
         if final_dir.exists() {
@@ -1279,6 +1312,14 @@ mod tests {
     }
 
     #[test]
+    fn private_path_search_checks_binary_bytes_but_not_empty_paths() {
+        let bytes = b"\xff\0/work/pkg\0";
+        assert!(contains(bytes, b"/work/pkg"));
+        assert!(!contains(bytes, b"/work/pkg2"));
+        assert!(!contains(bytes, b""));
+    }
+
+    #[test]
     fn keys_toolchain_env_but_not_noise() {
         for k in [
             "CC",
@@ -1553,17 +1594,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn local_script_must_not_sign_a_newer_input_with_an_older_result() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+    fn local_tree_plan(root: &Path) -> Plan {
         let src = root.join("pkg");
         let profile = root.join("t/debug");
         let out_dir = profile.join("build/pkg-1/out");
-        let input = src.join("data/sub/in.txt");
-        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(src.join("data/sub")).unwrap();
         std::fs::create_dir_all(&out_dir).unwrap();
-        let plan = Plan {
+        Plan {
             real: root.join("real"),
             base: "e".repeat(32),
             root: root.join("cache"),
@@ -1574,7 +1611,61 @@ mod tests {
             hermetic: false,
             local: true,
             private: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn local_signing_stops_on_expiry_and_hits_at_the_budget_boundary() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let plan = local_tree_plan(dir.path());
+        let data = plan.cwd.join("data");
+        for i in 0..8 {
+            std::fs::write(data.join(format!("sub/{i}")), "A").unwrap();
+        }
+        let started = paths::now() + 1.0;
+        let polls = Cell::new(0);
+        input_sig_at(&data, &plan.cargo_home, Some(started), &|| {
+            polls.set(polls.get() + 1);
+            Some(())
+        })
+        .unwrap();
+        let walk = polls.get();
+        assert!(walk > 8, "check during traversal, not just at the end");
+
+        let epoch = Instant::now();
+        let sign = |expire_at| {
+            polls.set(0);
+            let stdout = b"cargo:rerun-if-changed=data\n";
+            plan.store_with_clock(stdout, b"note\n", 4.0, started, || {
+                let tick = polls.replace(polls.get() + 1);
+                match tick {
+                    0 => epoch,
+                    _ if tick < expire_at => epoch + Duration::from_secs(1),
+                    _ => epoch + Duration::from_millis(1001),
+                }
+            })
         };
+        // Expire before the walk, during enumeration and hashing, or only
+        // after the last hash. Stop at that poll and never publish anything.
+        for tick in [1, walk / 4, walk * 3 / 4, walk + 1] {
+            assert!(sign(tick).is_none());
+            assert_eq!(polls.get(), tick + 1);
+            assert!(!plan.root.exists());
+        }
+        sign(walk + 2).unwrap();
+        assert_eq!(plan.restore().unwrap().stderr, vec!["note"]);
+        std::fs::write(data.join("sub/7"), "B").unwrap();
+        assert!(plan.restore().is_none());
+    }
+
+    #[test]
+    fn local_script_must_not_sign_a_newer_input_with_an_older_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = local_tree_plan(dir.path());
+        let input = plan.cwd.join("data/sub/in.txt");
         let output = b"cargo:rerun-if-changed=data/sub/in.txt\ncargo:rustc-env=VERSION=1\n";
         let tree = b"cargo:rerun-if-changed=data\ncargo:rustc-env=VERSION=1\n";
         std::fs::write(&input, "1").unwrap();
