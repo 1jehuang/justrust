@@ -87,27 +87,10 @@ fn wrap_with(out_dir: &Path, crate_name: &str, extra: &str, me: &Path) -> Option
         .ok()?
         .read_exact(&mut magic)
         .ok()?;
-    // ELF, or Mach-O (thin 64-bit, or universal) on macOS.
-    if !matches!(
-        &magic,
-        b"\x7fELF" | b"\xcf\xfa\xed\xfe" | b"\xca\xfe\xba\xbe"
-    ) {
+    if !native_magic(&magic) {
         return None;
     }
-    let me = me.to_str()?;
-    if me.contains('\'') || name.contains('\'') {
-        return None;
-    }
-    // Cargo can hardlink the wrapper under another name. Take only its
-    // directory from $0, without spawning dirname on every run. Both paths
-    // we insert into shell source are single-quoted literals.
-    let script = format!(
-        "#!/bin/sh\n{WRAPPER_MARK} (src/buildscript.rs): replays cached runs.\n\
-         case \"$0\" in */*) r=\"${{0%/*}}\" ;; *) r=. ;; esac\n\
-         r=\"$r/\"'{REAL_PREFIX}{name}'\n\
-         [ -x '{me}' ] && exec '{me}' __build-script \"$r\" \"$@\"\n\
-         exec \"$r\" \"$@\"\n"
-    );
+    let script = wrapper_text(&name, me)?;
     let real = out_dir.join(format!("{REAL_PREFIX}{name}"));
     let tmp = out_dir.join(format!(".jr-wrap-{name}.{}", std::process::id()));
     std::fs::write(&tmp, script).ok()?;
@@ -123,6 +106,119 @@ fn wrap_with(out_dir: &Path, crate_name: &str, extra: &str, me: &Path) -> Option
         return None;
     }
     Some(())
+}
+
+// ELF, or Mach-O (thin 64-bit, or universal) on macOS.
+fn native_magic(magic: &[u8]) -> bool {
+    matches!(
+        magic,
+        b"\x7fELF" | b"\xcf\xfa\xed\xfe" | b"\xca\xfe\xba\xbe"
+    )
+}
+
+fn wrapper_text(name: &str, me: &Path) -> Option<String> {
+    let me = me.to_str()?;
+    if me.contains('\'') || name.contains('\'') {
+        return None;
+    }
+    // Cargo can hardlink the wrapper under another name. Take only its
+    // directory from $0, without spawning dirname on every run. Both paths
+    // we insert into shell source are single-quoted literals.
+    Some(format!(
+        "#!/bin/sh\n{WRAPPER_MARK} (src/buildscript.rs): replays cached runs.\n\
+         case \"$0\" in */*) r=\"${{0%/*}}\" ;; *) r=. ;; esac\n\
+         r=\"$r/\"'{REAL_PREFIX}{name}'\n\
+         [ -x '{me}' ] && exec '{me}' __build-script \"$r\" \"$@\"\n\
+         exec \"$r\" \"$@\"\n"
+    ))
+}
+
+/// A restored script is normally a new executable plus a new wrapper. On
+/// Apple Silicon, launching that pair for the first time can take >200 ms
+/// even when the bytes are identical to the last build. Keep the existing
+/// pair only after verifying it against this local compiler hit and this
+/// client's wrapper recipe. This does not imply a build-script *run* hit.
+#[cfg(target_os = "macos")]
+pub(crate) fn keep_installed(src: &Path, bin: &Path, hash: &str) -> Option<()> {
+    use std::fs::{File, Metadata};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    fn open(path: &Path, hash: Option<&str>) -> Option<(File, Metadata)> {
+        let f = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let m = f.metadata().ok()?;
+        // SAFETY: geteuid has no preconditions. Refuse shared inodes (also
+        // covers a stage still hardlinked by a detached cache finisher).
+        if !m.is_file()
+            || m.uid() != unsafe { libc::geteuid() }
+            || m.nlink() != 1
+            || m.mode() & 0o7777 != 0o755
+            || m.len() > 8 * 1024 * 1024
+        {
+            return None;
+        }
+        depcache::plain_script_attrs(&f, hash)?;
+        Some((f, m))
+    }
+
+    fn bytes(f: &File, m: &Metadata) -> Option<Vec<u8>> {
+        let mut data = vec![0; m.len() as usize];
+        crate::sys::read_exact_at(f, &mut data, 0).ok()?;
+        Some(data)
+    }
+
+    fn unchanged(path: &Path, before: &Metadata) -> Option<()> {
+        let m = std::fs::symlink_metadata(path).ok()?;
+        (crate::sys::file_id(before) == crate::sys::file_id(&m)
+            && before.len() == m.len()
+            && before.mode() == m.mode()
+            && m.nlink() == 1
+            && crate::sys::mtime(before) == crate::sys::mtime(&m)
+            && before.ctime() == m.ctime()
+            && before.ctime_nsec() == m.ctime_nsec())
+        .then_some(())
+    }
+
+    if !enabled() {
+        return None;
+    }
+    let name = bin.file_name()?.to_str()?;
+    let real = bin.with_file_name(format!("{REAL_PREFIX}{name}"));
+    let me = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let expected = wrapper_text(name, &me)?;
+    let (wrapper, wm) = open(bin, None)?;
+    if wm.len() != expected.len() as u64 || bytes(&wrapper, &wm)? != expected.as_bytes() {
+        return None;
+    }
+    let (installed, im) = open(&real, Some(hash))?;
+    let (cached, cm) = open(src, Some(hash))?;
+    if im.len() != cm.len() {
+        return None;
+    }
+    let image = bytes(&cached, &cm)?;
+    if !native_magic(image.get(..4)?)
+        || depcache::hash_file_bytes(&image) != hash
+        || bytes(&installed, &im)? != image
+    {
+        return None;
+    }
+    // Only the public wrapper is a Cargo output. Refresh that exact inode,
+    // not the hidden executable. Recheck after the timestamp change too.
+    unchanged(bin, &wm)?;
+    wrapper.set_modified(std::time::SystemTime::now()).ok()?;
+    let refreshed = wrapper.metadata().ok()?;
+    if refreshed.len() != wm.len()
+        || refreshed.mode() != wm.mode()
+        || bytes(&wrapper, &wm)? != expected.as_bytes()
+    {
+        return None;
+    }
+    unchanged(bin, &refreshed)?;
+    unchanged(&real, &im)?;
+    unchanged(src, &cm)
 }
 
 /// Env vars that are part of the base key.
