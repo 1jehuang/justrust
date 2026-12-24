@@ -827,24 +827,44 @@ impl Plan {
         self.root.join("m").join(format!("{}.jsonl", self.base))
     }
 
-    fn matches(&self, e: &Entry) -> bool {
-        e.env
+    fn matches(&self, e: &Entry, mismatch: &mut Option<(String, String)>) -> bool {
+        // A history of edits can otherwise walk and hash the same watched
+        // tree once per version. Remember one mismatch for this lookup only.
+        // A stale observation can cost a hit, never grant one: even a matching
+        // signature must be read again along with every other input.
+        if let Some((path, actual)) = mismatch.as_ref()
+            && e.inputs.iter().any(|(p, sig)| p == path && sig != actual)
+        {
+            return false;
+        }
+        if e.env
             .iter()
-            .all(|(k, v)| std::env::var(k).ok().map(|x| self.norm.norm(&x)).as_ref() == v.as_ref())
-            && e.inputs.iter().all(|(p, sig)| {
-                input_sig(&self.cwd.join(self.norm.denorm(p)), &self.cargo_home).as_deref()
-                    == Some(sig.as_str())
-            })
+            .any(|(k, v)| std::env::var(k).ok().map(|x| self.norm.norm(&x)).as_ref() != v.as_ref())
+        {
+            return false;
+        }
+        for (p, sig) in &e.inputs {
+            let Some(actual) = input_sig(&self.cwd.join(self.norm.denorm(p)), &self.cargo_home)
+            else {
+                return false;
+            };
+            if &actual != sig {
+                *mismatch = Some((p.clone(), actual));
+                return false;
+            }
+        }
+        true
     }
 
     /// Put a cached run's OUT_DIR in place. Returns the recorded output.
     fn restore(&self) -> Option<Meta> {
         let text = std::fs::read_to_string(self.manifest()).ok()?;
+        let mut mismatch = None;
         let entry = text
             .lines()
             .rev()
             .filter_map(|l| serde_json::from_str::<Entry>(l).ok())
-            .find(|e| self.matches(e))?;
+            .find(|e| self.matches(e, &mut mismatch))?;
         let dir = self.root.join("o").join(&entry.out);
         depcache::touch(&dir.join("meta.json"));
         let meta: Meta =
@@ -1218,7 +1238,7 @@ impl Plan {
         }
         let (out, line) = text.lines().rev().find_map(|l| {
             let e: Entry = serde_json::from_str(l).ok()?;
-            (pb::valid_key(&e.out) && self.matches(&e)).then(|| (e.out, l.to_owned()))
+            (pb::valid_key(&e.out) && self.matches(&e, &mut None)).then(|| (e.out, l.to_owned()))
         })?;
         let final_dir = root.join("o").join(&out);
         if !final_dir.join("meta.json").is_file() {
@@ -1754,6 +1774,42 @@ mod tests {
             local: true,
             private: Vec::new(),
         }
+    }
+
+    #[test]
+    fn watched_tree_mismatches_only_reject_within_one_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = local_tree_plan(dir.path());
+        let input = plan.cwd.join("data/sub/in");
+        let other = plan.cwd.join("data-extra");
+        std::fs::write(&other, "fixed").unwrap();
+        let stdout = b"cargo:rerun-if-changed=data\ncargo:rerun-if-changed=data-extra\n";
+        for version in ["a", "b", "c"] {
+            std::fs::write(&input, version).unwrap();
+            plan.store_since(stdout, version.as_bytes(), 3.0, paths::now() + 1.0)
+                .unwrap();
+        }
+        std::fs::write(&input, "a").unwrap();
+        assert_eq!(plan.restore().unwrap().stderr, ["a"]);
+        let entries: Vec<Entry> = std::fs::read_to_string(plan.manifest())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let mut mismatch = None;
+        assert!(!plan.matches(&entries[2], &mut mismatch));
+        assert_eq!(mismatch.as_ref(), Some(&entries[0].inputs[0]));
+
+        // Simulate an edit between two manifest lines. The earlier observation
+        // skips b but must not authorize a. A new lookup finds b immediately.
+        std::fs::write(&input, "b").unwrap();
+        assert!(!plan.matches(&entries[1], &mut mismatch));
+        assert!(!plan.matches(&entries[0], &mut mismatch));
+        assert_eq!(plan.restore().unwrap().stderr, ["b"]);
+        std::fs::write(&other, "other").unwrap();
+        assert!(plan.restore().is_none());
+        std::fs::remove_file(&other).unwrap();
+        assert!(plan.restore().is_none());
     }
 
     #[test]
