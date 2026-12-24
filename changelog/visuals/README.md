@@ -28,8 +28,9 @@ python3 scripts/release_visuals.py --tag v0.1.132 --highlights "$review/notes.md
 
 Inspect `justrust-update.png` at full size and phone width. Check that `release.md`
 describes exactly what is pictured. For `race`, watch `justrust-update.mp4`:
-the five-second, silent 720p clip scales durations (or inverse rates) to the
-same finish line, then holds the poster for one second. It is not screen footage.
+in the ten-second, silent 720p clip, marks bounce between two walls without
+stopping. One round trip is one run (or an inverse rate), and every lane shares
+one time scale, so faster lanes complete more trips. It is not screen footage.
 `--check` re-renders and compares the complete directory byte for byte. Use
 the same fonts, Pillow and encoder environment for reproduction.
 

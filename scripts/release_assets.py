@@ -111,11 +111,11 @@ def discord_media(repository: str, tag: str, release: dict, directory: str | Non
         if block != local or missing_assets(digests, files):
             raise RuntimeError('Release visuals changed before the announcement')
         name = MP4 if MP4 in files else PNG
-        description = ('Scaled race (5 s). ' if name == MP4 else '') + alt[1]
+        description = ('Scaled race (10 s). ' if name == MP4 else '') + alt[1]
         return {'attachment': Attachment(name, description, files[name])}
     # A read-only preview or a resumed announcement has no local render. Do
     # not fetch binaries with credentials or forward any URL from release prose.
     card = {'image': {'url': poster}, 'url': release['html_url'], 'title': f'justrust {tag}'}
     if MP4 in digests:
-        card.update(title='Watch the scaled race (5 s, MP4)', url=movie)
+        card.update(title='Watch the scaled race (10 s, MP4)', url=movie)
     return {'embeds': [card]}

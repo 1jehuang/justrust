@@ -167,28 +167,35 @@ class ArtworkTests(unittest.TestCase):
         for term in ('0.25× baseline', '2× baseline', '1×, unchanged', '1 run per side'):
             self.assertIn(term, text)
 
-    def test_race_finish_times_use_duration_or_inverse_rate_not_bar_length(self):
+    def test_round_trip_times_use_duration_or_inverse_rate_not_bar_length(self):
         for unit, times, better in [('ms', [1, .25], [False, True]), ('ops/s', [.25, 1], [True, False])]:
             recipe = dict(self.recipe, unit=unit, metrics=[dict(label='fixture', before=4, after=1)])
             _, lanes = ink.chart(TAG, recipe, race=True)
             self.assertEqual([lane[3] for lane in lanes], times)
             self.assertEqual([lane[4] for lane in lanes], better)
-        poster, _ = ink.chart(TAG, self.recipe)
         _, lanes = ink.chart(TAG, self.recipe, race=True)
         self.assertEqual([x[3] for x in lanes], [n / 467 for n in (149, 102, 204, 164, 467, 322)])
-        held = 0
-        for i, frame in enumerate(ink.race_frames(TAG, self.recipe, poster)):
-            if i == 0:
-                first = frame
-            if i == 24:
-                self.assertIsNotNone(ImageChops.difference(frame, first).getbbox())
-            if i >= 96:
-                self.assertIs(frame, poster)
-                held += 1
-        self.assertEqual(held, 24)
+        # One shared time scale keeps the measured ratios between lanes.
+        periods = ink.round_trips(lanes)
+        self.assertEqual(max(periods), 3)
+        for period, lane in zip(periods, lanes):
+            self.assertAlmostEqual(period / 3, lane[3])
+        wide = ink.round_trips([(0, 1, 0, .01, True), (0, 1, 0, 1, False)])
+        self.assertAlmostEqual(wide[0], .25)
+        self.assertAlmostEqual(wide[1], 25)
+
+    def test_race_bounces_between_both_walls_until_the_end(self):
+        path = [ink.bounce(t, 2) for t in (0, .5, 1, 1.5, 2, 2.5)]
+        self.assertEqual([x for x, _ in path], [0, .5, 1, .5, 0, .5])
+        self.assertEqual([d for _, d in path], [1, 1, -1, -1, 1, 1])
+        frames = list(ink.race_frames(TAG, self.recipe))
+        self.assertEqual(len(frames), 600)
+        self.assertIsNone(ImageChops.difference(frames[0], frames[30]).getbbox())
+        for i in (*range(60, 600, 60), 599):
+            self.assertIsNotNone(ImageChops.difference(frames[i], frames[i-1]).getbbox())
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'install ffmpeg and ffprobe')
-    def test_real_five_second_race_ends_on_the_poster(self):
+    def test_real_ten_second_race_keeps_moving(self):
         visuals.render_release(TAG, self.out, {}, 'fixture')
         self.assert_poster()
         self.assertEqual({p.name for p in self.out.iterdir()}, {PNG, MP4, 'release.md'})
@@ -201,14 +208,14 @@ class ArtworkTests(unittest.TestCase):
         self.assertEqual((stream['codec_name'], stream['width'], stream['height'], stream['pix_fmt']),
                          ('h264', 1280, 720, 'yuv420p'))
         self.assertEqual((stream['r_frame_rate'], int(stream['nb_frames']), float(stream['duration'])),
-                         ('24/1', 120, 5.0))
+                         ('60/1', 600, 10.0))
         raw = subprocess.check_output([
-            'ffmpeg', '-v', 'error', '-ss', '4.5', '-i', str(clip), '-frames:v', '1',
+            'ffmpeg', '-v', 'error', '-ss', '9.5', '-i', str(clip), '-frames:v', '1',
             '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1',
         ], timeout=20)
-        with Image.open(self.out / PNG) as poster:
-            last = Image.frombytes('L', poster.size, raw)
-            self.assertLess(ImageStat.Stat(ImageChops.difference(last, poster)).mean[0], 3)
+        expected = list(ink.race_frames(TAG, self.recipe))[570]
+        late = Image.frombytes('L', expected.size, raw)
+        self.assertLess(ImageStat.Stat(ImageChops.difference(late, expected)).mean[0], 3)
 
 
 if __name__ == '__main__':

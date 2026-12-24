@@ -72,7 +72,7 @@ def markdown(tag: str, recipe: dict | None, items: list[str]) -> str:
         evidence = recipe['evidence']
         links = [f'[Measurements at `{evidence[:9]}`]({root}/commit/{evidence})']
         if recipe['graphic'] == 'race':
-            links.insert(0, f'[Watch the scaled race (5 s, MP4)]({base}/{MOVIE})')
+            links.insert(0, f'[Watch the scaled race (10 s, MP4)]({base}/{MOVIE})')
         lines.extend(['', ' · '.join(links)])
     return '\n'.join([*lines, '<!-- justrust-visual:end -->', ''])
 
@@ -99,7 +99,7 @@ def render(tag: str, output: Path, recipe: dict | None, items: list[str], *, che
             poster, items = ink.update(tag, items)
         poster.save(stage / POSTER)
         if recipe and recipe['graphic'] == 'race':
-            ink.movie(stage / MOVIE, ink.race_frames(tag, recipe, poster))
+            ink.movie(stage / MOVIE, ink.race_frames(tag, recipe))
         (stage / 'release.md').write_text(markdown(tag, recipe, items), encoding='utf-8')
         if check:
             if (not output.is_dir() or {p.name for p in output.iterdir()} != {p.name for p in stage.iterdir()}

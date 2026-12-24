@@ -17,7 +17,8 @@ else:
 
 ASSETS = Path(__file__).resolve().parents[1] / 'assets/release-visuals'
 SIZE = (1280, 720)
-FPS = 24
+FPS = 60
+SECONDS = 10
 LEFT, RIGHT = 66, 1214
 INK, MUTED, RULE = 17, 90, 204
 SIDES = ('before', 'after')
@@ -155,7 +156,9 @@ def chart(tag, recipe, *, race=False):
     for y in (170, 608):
         pen.line((46, 2*y, 2514, 2*y), RULE, 3)
     higher = unit in metrics.RATES
-    key = 'Scaled race' if race else ('Higher' if higher else 'Lower') + ' is better'
+    key = ('Higher' if higher else 'Lower') + ' is better'
+    if race:
+        key = 'Scaled race' if higher else 'Round trip = 1 run'
     text(page, LEFT, 651, recipe['method'], 31, 828, color=MUTED)
     text(page, RIGHT, 651, key, 30, 297, anchor='rm', color=MUTED)
 
@@ -187,15 +190,13 @@ def chart(tag, recipe, *, race=False):
                  bold=best, color=ink, anchor='rm')
             if race:
                 stroke(pen, start, y, end, y, 190, 1, y)
-                for tick in range(8):
+                for tick in range(9):
                     x = start + round(tick * (end-start) / 8)
                     stroke(pen, x, y-6, x, y+6, 147, seed=x)
-                # A checkered post at the end of every lane is replaced by a
-                # hand-inked check mark when that run reaches the finish.
-                cell = WHEEL[count] // 6
-                for k in range(6):
-                    x, top = end + (k % 2 - 1) * cell, y + (k - 3) * cell
-                    pen.rectangle((2*x, 2*top, 2*(x+cell)-1, 2*(top+cell)-1), fill=ink)
+                # The mark's rim touches a wall at each end of its travel.
+                reach = WHEEL[count] // 2 + 2
+                for x in (start-reach, end+reach):
+                    stroke(pen, x, y-reach, x, y+reach, ink, 4, x)
                 duration = scale / row[side] if higher else row[side] / scale
                 lanes.append((start, end, y, duration, best))
             else:
@@ -206,43 +207,43 @@ def chart(tag, recipe, *, race=False):
     return page.resize(SIZE, Image.Resampling.LANCZOS), lanes
 
 
-def _arrival(side, ink):
-    mark = Image.new('L', (2*side, 2*side), 255)
-    pen = ImageDraw.Draw(mark)
-    pen.ellipse((2, 2, 2*side-3, 2*side-3), fill=ink)
-    stroke(pen, .23*side, .49*side, .43*side, .68*side, 255, .1*side)
-    stroke(pen, .39*side, .68*side, .76*side, .31*side, 255, .1*side)
-    return mark.resize((side, side), Image.Resampling.LANCZOS)
+def round_trips(lanes):
+    """Seconds per round trip for each lane, all slowed or sped up by one factor."""
+    durations = [lane[3] for lane in lanes]
+    # Three seconds for the slowest lane, or longer if the fastest would blur.
+    slowest = max(3, .25 / min(durations))
+    return [slowest * duration for duration in durations]
 
 
-def race_frames(tag, recipe, poster):
-    """One pass per lane. Race elapsed time is illustrative, not screen footage."""
+def bounce(seconds, period):
+    """Position from 0 to 1 and direction. Mirror at both walls, without easing."""
+    phase = seconds / period % 1
+    return 1 - abs(2*phase - 1), 1 if phase < .5 else -1
+
+
+def race_frames(tag, recipe):
+    """Bounce continuously, one round trip per run. Illustrative, not screen footage."""
     base, lanes = chart(tag, recipe, race=True)
+    periods = round_trips(lanes)
     side = WHEEL[len(recipe['metrics'])]
     wheel = _wheel(side)
-    arrived = {best: _arrival(side, INK if best else MUTED) for best in (False, True)}
-    for frame in range(4*FPS):
+    for frame in range(SECONDS*FPS):
         image = base.copy()
         pen = ImageDraw.Draw(image)
-        # Hold the start and finish for 1/4 second. No easing on the data axis.
-        elapsed = max(0, (frame - 6) / (4*FPS - 13))
-        for start, end, y, duration, best in lanes:
-            fraction = min(1, elapsed/duration)
-            distance = round(fraction * (end-start))
-            x = start + distance
-            color = INK if best else MUTED
-            pen.line((start, y, x, y), color, 4 if best else 2)
-            if fraction == 1:
-                marker = arrived[best]
-            else:
+        # Hold the shared start for half a second, then never stop.
+        seconds = max(0, frame/FPS - .5)
+        for (start, end, y, _, best), period in zip(lanes, periods):
+            fraction, direction = bounce(seconds, period)
+            distance = fraction * (end-start)
+            x = round(start + distance)
+            if seconds:
                 for dy, length in ((-7, side+22), (7, side+10)):
-                    pen.line((max(x-length, start), y+dy, x, y+dy), color, 2)
-                angle = -360 * distance / (math.pi * side)
-                marker = wheel.rotate(angle, resample=Image.Resampling.BICUBIC, fillcolor=255)
+                    tail = min(max(x - direction*length, start - side//2), end + side//2)
+                    pen.line((tail, y+dy, x, y+dy), INK if best else MUTED, 2)
+            angle = -360 * distance / (math.pi * side)
+            marker = wheel.rotate(angle, resample=Image.Resampling.BICUBIC, fillcolor=255)
             image.paste(marker, (x-side//2, y-side//2))
         yield image
-    for _ in range(FPS):
-        yield poster
 
 
 def movie(path, frames):
