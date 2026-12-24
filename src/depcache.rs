@@ -846,6 +846,34 @@ fn remember_version(path: &Path, bytes: &[u8]) -> Option<()> {
     Some(())
 }
 
+#[cfg(unix)]
+fn cargo_version_receipt(
+    real: &Path,
+    run_dir: &Path,
+    mut context: H128,
+) -> Option<(String, PathBuf)> {
+    let id = rustc_identity(real)?;
+    context.field(id.as_bytes());
+    Some((id, run_dir.join(format!(".rustc-vV-{}", context.hex()))))
+}
+
+#[cfg(unix)]
+fn valid_cargo_version(s: &str) -> bool {
+    s.starts_with("rustc ")
+        && s.ends_with('\n')
+        && s.contains("\nhost: ")
+        && s.contains("\nrelease: ")
+}
+
+/// Read only. In particular do not issue a second -vV, and never use the
+/// persistent depcache memo as evidence for a Cargo process.
+#[cfg(unix)]
+pub(crate) fn observed_cargo_version(real: &Path, run_dir: &Path, context: H128) -> Option<()> {
+    let (_, file) = cargo_version_receipt(real, run_dir, context)?;
+    let v = std::fs::read_to_string(file).ok()?;
+    valid_cargo_version(&v).then_some(())
+}
+
 /// Cargo can query the same rustup toolchain four times before the first
 /// compile in a clean target. Only reuse a quiet, successful reply from this
 /// Cargo process, in this run, with the same cwd, environment and compiler.
@@ -855,21 +883,13 @@ pub(crate) fn cargo_version_probe(
     real: &Path,
     run_dir: &Path,
     cache_root: Option<&Path>,
-    mut context: H128,
+    context: H128,
     query: impl FnOnce() -> std::io::Result<std::process::Output>,
 ) -> Option<std::process::Output> {
     use std::os::unix::process::ExitStatusExt;
-    let id = rustc_identity(real)?;
-    context.field(id.as_bytes());
-    let file = run_dir.join(format!(".rustc-vV-{}", context.hex()));
-    let valid = |s: &str| {
-        s.starts_with("rustc ")
-            && s.ends_with('\n')
-            && s.contains("\nhost: ")
-            && s.contains("\nrelease: ")
-    };
+    let (id, file) = cargo_version_receipt(real, run_dir, context)?;
     if let Ok(v) = std::fs::read_to_string(&file)
-        && valid(&v)
+        && valid_cargo_version(&v)
     {
         return Some(std::process::Output {
             status: std::process::ExitStatus::from_raw(0),
@@ -880,7 +900,7 @@ pub(crate) fn cargo_version_probe(
     let out = query().ok()?;
     if out.status.success()
         && out.stderr.is_empty()
-        && std::str::from_utf8(&out.stdout).is_ok_and(valid)
+        && std::str::from_utf8(&out.stdout).is_ok_and(valid_cargo_version)
         && rustc_identity(real).as_deref() == Some(id.as_str())
     {
         let _ = remember_version(&file, &out.stdout);
@@ -2632,9 +2652,13 @@ mod tests {
         noisy.stderr = b"compiler warning\n".to_vec();
         let mut short = good.clone();
         short.stdout = b"rustc 1.2.3\n".to_vec();
-        for out in [&failed, &noisy, &short, &good] {
+        let observed = || observed_cargo_version(&real, &run, H128::new()).is_some();
+        for out in [&failed, &noisy, &short] {
             assert_eq!(probe(out), *out);
+            assert!(!observed());
         }
+        assert_eq!(probe(&good), good);
+        assert!(observed());
         assert_eq!(probe(&failed), good);
         assert_eq!(
             rustc_version_on_disk(&real, Some(&cache))
@@ -2644,6 +2668,7 @@ mod tests {
         );
         // No persistent cache can impersonate the first probe in a new run.
         let next = tmp.path().join("second");
+        assert!(observed_cargo_version(&real, &next, H128::new()).is_none());
         let other = cargo_version_probe(&real, &next, Some(&cache), H128::new(), || {
             Ok(failed.clone())
         });
@@ -2655,6 +2680,7 @@ mod tests {
             noisy
         );
         std::fs::write(&driver, "two!").unwrap();
+        assert!(!observed());
         assert_eq!(probe(&noisy), noisy);
         let _ = cargo_version_probe(&real, &run, Some(&cache), H128::new(), || {
             std::fs::write(&driver, "another version")?;

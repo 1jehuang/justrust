@@ -1106,6 +1106,12 @@ fn record(
     if let sig @ 1.. = crate::test_pool::cancellation_signal() {
         forward_signal(sig);
     }
+    // A late or missing ticket just leaves rustup in the probe path. Never
+    // return a recording error after Cargo started, which could run it twice.
+    #[cfg(unix)]
+    if let Some(candidate) = &observe {
+        let _ = candidate.arm_host_print(&run_dir, pid);
+    }
 
     let out = child.stdout.take().context("stdout")?;
     let err = crate::live::SniffReader::new(

@@ -89,6 +89,49 @@ pub(crate) fn observe(dir: &Path, parent: u32) -> Option<()> {
     Some(())
 }
 
+// An empty, single-use ticket for the original child only. Merely seeing
+// `cargo` in a process name or inheriting a run directory is not evidence.
+fn print_ticket(dir: &Path, p: &crate::procfs::ProcStat, expected: &str) -> Option<PathBuf> {
+    (p.start_ticks != 0).then(|| {
+        dir.join(format!(
+            ".host-print-{}-{}-{}-{expected}",
+            p.ppid, p.pid, p.start_ticks
+        ))
+    })
+}
+
+pub(crate) fn consume_host_print(
+    dir: &Path,
+    parent: &crate::procfs::ProcStat,
+    proxy: &Path,
+    cargo: &Path,
+    env: &[(OsString, OsString)],
+) -> Option<()> {
+    if parent.comm != "cargo"
+        || env.iter().any(|(k, _)| {
+            blocked(k)
+                && !VARS.iter().any(|v| k.as_os_str() == OsStr::new(v))
+                && k != "RUSTC"
+                && k != "JUSTRUST_REAL_RUSTC"
+        })
+    {
+        return None;
+    }
+    let values = VARS
+        .into_iter()
+        .map(|name| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
+        .collect::<Option<Vec<_>>>()?;
+    let expected = observation(proxy, cargo, &values)?;
+    if fs::read_to_string(dir.join(format!(".selector-{}", parent.pid))).ok()? != expected {
+        return None;
+    }
+    fs::rename(
+        print_ticket(dir, parent, &expected)?,
+        dir.join(format!(".used-host-print-{}", parent.pid)),
+    )
+    .ok()
+}
+
 pub(crate) struct DefaultCargo {
     exe: PathBuf,
     env: [OsString; 7],
@@ -234,6 +277,16 @@ impl DefaultCargo {
         Some(cmd)
     }
 
+    pub(crate) fn arm_host_print(&self, dir: &Path, pid: i32) -> Option<()> {
+        let p = crate::procfs::read_stat(pid)?;
+        if p.ppid != std::process::id() as i32 {
+            return None;
+        }
+        fs::File::create_new(print_ticket(dir, &p, &self.expected)?)
+            .ok()
+            .map(drop)
+    }
+
     pub(crate) fn remember(&self, dir: &Path, parent: u32) -> Option<()> {
         let receipt = dir.join(format!(".selector-{parent}"));
         if fs::read_to_string(receipt).ok()? != self.expected {
@@ -330,6 +383,92 @@ mod tests {
         for k in ["RUSTUP_HOME", "HOME", "CARGO_HOME", "PATH"] {
             assert!(!blocked(k.as_ref()));
         }
+    }
+
+    #[test]
+    fn host_print_needs_the_original_cargo_observation_and_one_unused_ticket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let proxy = dir.join("rustc");
+        let cargo = dir.join("tc/cargo");
+        fs::create_dir(dir.join("tc")).unwrap();
+        for exe in [
+            dir.join("rustup"),
+            cargo.clone(),
+            cargo.with_file_name("rustc"),
+        ] {
+            fs::write(&exe, b"\x7fELF tool").unwrap();
+            sys::set_mode(&exe, 0o755).unwrap();
+        }
+        let p = crate::procfs::ProcStat {
+            pid: 7,
+            ppid: 3,
+            comm: "cargo".into(),
+            start_ticks: 91,
+            cpu_ticks: 0,
+            rss_pages: 0,
+        };
+        let values =
+            ["/ch", "/rh", "stable-host", "default", "1", "bin", "lib"].map(OsString::from);
+        let env: Vec<(OsString, OsString)> = VARS
+            .into_iter()
+            .map(OsString::from)
+            .zip(values.clone())
+            .collect();
+        let expected = observation(&proxy, &cargo, &values).unwrap();
+        let ticket = print_ticket(dir, &p, &expected).unwrap();
+        let claim = |parent: &crate::procfs::ProcStat, vars: &[(OsString, OsString)]| {
+            consume_host_print(dir, parent, &proxy, &cargo, vars).is_some()
+        };
+        fs::write(&ticket, b"").unwrap();
+        assert!(!claim(&p, &env));
+        fs::write(dir.join(".selector-7"), "different").unwrap();
+        assert!(!claim(&p, &env));
+        fs::write(dir.join(".selector-7"), &expected).unwrap();
+        fs::write(dir.join(".selector-8"), &expected).unwrap();
+        for other in [
+            crate::procfs::ProcStat {
+                pid: 8,
+                ..p.clone()
+            },
+            crate::procfs::ProcStat {
+                ppid: 5,
+                ..p.clone()
+            },
+            crate::procfs::ProcStat {
+                comm: "helper".into(),
+                ..p.clone()
+            },
+            crate::procfs::ProcStat {
+                start_ticks: 92,
+                ..p.clone()
+            },
+        ] {
+            assert!(!claim(&other, &env));
+        }
+        for hook in [
+            "CARGO",
+            "RUSTUP_LOG",
+            "RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+        ] {
+            let mut modified = env.clone();
+            modified.push((hook.into(), "custom".into()));
+            assert!(!claim(&p, &modified), "{hook}");
+        }
+        for i in 0..VARS.len() {
+            let mut modified = env.clone();
+            modified[i].1 = "changed".into();
+            assert!(!claim(&p, &modified));
+        }
+        assert!(claim(&p, &env));
+        assert!(!claim(&p, &env));
+        assert_eq!(
+            fs::read_to_string(dir.join(".selector-7")).unwrap(),
+            expected
+        );
     }
 
     #[test]

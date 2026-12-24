@@ -319,6 +319,84 @@ fn version_probe(real: &std::path::Path) -> Option<std::process::Output> {
     )
 }
 
+// Cargo's plain host TargetInfo probe, not a unit, custom target, flagged
+// query, build-script probe, or a generic --print invocation.
+#[cfg(unix)]
+const HOST_PRINT: &[&str] = &[
+    "-",
+    "--crate-name",
+    "___",
+    "--print=file-names",
+    "--crate-type",
+    "bin",
+    "--crate-type",
+    "rlib",
+    "--crate-type",
+    "dylib",
+    "--crate-type",
+    "cdylib",
+    "--crate-type",
+    "staticlib",
+    "--crate-type",
+    "proc-macro",
+    "--print=sysroot",
+    "--print=split-debuginfo",
+    "--print=crate-name",
+    "--print=cfg",
+    "-Wwarnings",
+];
+
+// Cargo sets CARGO explicitly for -vV, but not for this one command.
+// Reconstruct it for verification only. std::process materializes changed
+// environments in key order. Any other difference misses the receipt.
+#[cfg(unix)]
+fn print_version_context(
+    parent: u32,
+    cwd: &std::path::Path,
+    cargo: &std::path::Path,
+    env: &[(OsString, OsString)],
+) -> Option<crate::depcache::H128> {
+    if env.iter().any(|(k, _)| k == "CARGO") {
+        return None;
+    }
+    let mut projected = env.to_vec();
+    projected.push(("CARGO".into(), cargo.as_os_str().to_owned()));
+    projected.sort_unstable();
+    probe_context(parent, cwd, projected)
+}
+
+#[cfg(unix)]
+fn selected_host_print(proxy: &std::path::Path, args: &[OsString]) -> Option<PathBuf> {
+    if args != HOST_PRINT || !crate::depcache::enabled() {
+        return None;
+    }
+    let parent = std::os::unix::process::parent_id();
+    let p = crate::procfs::read_stat(parent as i32)?;
+    let dir = PathBuf::from(std::env::var_os("JUSTRUST_RUN_DIR")?);
+    if !dir.is_absolute()
+        || p.comm != "cargo"
+        || std::env::var_os("RUSTUP_TOOLCHAIN_SOURCE")? != "default"
+    {
+        return None;
+    }
+    let cargo = PathBuf::from(std::env::var_os("RUSTUP_HOME")?)
+        .join("toolchains")
+        .join(format!("stable-{}", crate::toolchain::TARGET))
+        .join("bin/cargo");
+    let env: Vec<_> = std::env::vars_os().collect();
+    let key = print_version_context(parent, &std::env::current_dir().ok()?, &cargo, &env)?;
+    let selected = selected_rustup_rustc(proxy, args, |k| {
+        if k == "CARGO" {
+            Some(cargo.as_os_str().to_owned())
+        } else {
+            std::env::var_os(k)
+        }
+    })?;
+    crate::depcache::observed_cargo_version(&selected, &dir, key)?;
+    crate::rustup::consume_host_print(&dir, &p, proxy, &cargo, &env)?;
+    Some(selected)
+}
+
 pub fn main() -> ! {
     let started = std::time::Instant::now();
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -339,7 +417,7 @@ pub fn main() -> ! {
         }
         selected
     } else {
-        real
+        selected_host_print(&real, &args).unwrap_or(real)
     };
     share_slot_incremental(&mut args);
     args.extend(cache_proc_macro_args(&real, &args));
@@ -1737,6 +1815,43 @@ mod tests {
             assert!(key(4, "/a", name, "0").is_none(), "{name}");
         }
         assert!(key(4, "/a", "CARGO_BUILD_RUSTC_WRAPPER", "").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn print_only_projects_the_missing_cargo_for_the_version_receipt() {
+        use std::path::Path;
+        let cwd = Path::new("/project");
+        let cargo = Path::new("/tc/bin/cargo");
+        let env = vec![("A".into(), "1".into()), ("PATH".into(), "bin".into())];
+        let check = |env: &[(OsString, OsString)]| {
+            print_version_context(4, cwd, cargo, env).map(|h| h.hex())
+        };
+        let mut original = env.clone();
+        original.insert(1, ("CARGO".into(), cargo.as_os_str().to_owned()));
+        let expected = probe_context(4, cwd, original.clone()).unwrap().hex();
+        assert_eq!(check(&env), Some(expected));
+        assert!(check(&original).is_none());
+        for (key, value) in [
+            ("CARGO", ""),
+            ("CARGO", "/other"),
+            ("RUSTC_WRAPPER", "hook"),
+            ("CARGO_CRATE_NAME", "___"),
+        ] {
+            let mut modified = env.clone();
+            modified.push((key.into(), value.into()));
+            assert!(check(&modified).is_none());
+        }
+        let mut modified = env.clone();
+        modified[1].1 = "elsewhere".into();
+        assert_ne!(check(&modified), check(&env));
+        let mut args: Vec<_> = HOST_PRINT.iter().map(OsString::from).collect();
+        assert_eq!(args.as_slice(), HOST_PRINT);
+        for extra in ["--target", "--cfg", "--emit", "-Copt-level=1"] {
+            args.push(extra.into());
+            assert!(selected_host_print(Path::new("/rustc"), &args).is_none());
+            args.pop();
+        }
     }
 
     #[cfg(unix)]
