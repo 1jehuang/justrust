@@ -889,7 +889,7 @@ mod macos {
     /// System boot time in seconds since the epoch (`kern.boottime`).
     pub fn boot_time() -> Option<f64> {
         let tv: libc::timeval = sysctl(&mut [libc::CTL_KERN, libc::KERN_BOOTTIME])?;
-        (tv.tv_sec > 0).then(|| tv.tv_sec as f64 + tv.tv_usec as f64 / 1e6)
+        (tv.tv_sec > 0).then_some(tv.tv_sec as f64 + tv.tv_usec as f64 / 1e6)
     }
 
     /// Machine-wide CPU ticks from `HOST_CPU_LOAD_INFO`.
@@ -1240,7 +1240,7 @@ mod windows {
         // SAFETY: no arguments.
         let up = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
         let now = crate::paths::now();
-        (now > 0.0).then(|| now - up as f64 / 1000.0)
+        (now > 0.0).then_some(now - up as f64 / 1000.0)
     }
 
     /// Kernel time includes idle time.
