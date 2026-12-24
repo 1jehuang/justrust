@@ -497,7 +497,16 @@ impl ProcessReader {
     pub(crate) fn boundary_snapshot(&mut self) -> Vec<ProcStat> {
         #[cfg(target_os = "linux")]
         {
-            linux::boundary_stats(&all_pids(), ncpu, read_stat)
+            boundary::boundary_stats(&all_pids(), ncpu, read_stat)
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(scale) = self.scale.for_boundary() {
+            // Each read gets the same successful conversion factors. If boot
+            // time was unavailable, fall back to the serial retry path below.
+            return boundary::boundary_stats(&all_pids(), ncpu, |pid| {
+                let mut local = scale;
+                macos::read_stat_with(pid, &mut local)
+            });
         }
         #[cfg(not(target_os = "linux"))]
         self.snapshot()
@@ -507,6 +516,70 @@ impl ProcessReader {
         #[cfg(target_os = "macos")]
         let read_stat = |pid| macos::read_stat_with(pid, &mut self.scale);
         all_pids().into_iter().filter_map(read_stat).collect()
+    }
+}
+
+#[cfg(unix)]
+mod boundary {
+    // Four readers including the caller, only with at least 128 PIDs each
+    // on average and enough CPUs to leave half the machine for other work.
+    pub(super) fn boundary_stats<T: Send>(
+        pids: &[i32],
+        cpus: impl FnOnce() -> usize,
+        read: impl Fn(i32) -> Option<T> + Sync,
+    ) -> Vec<T> {
+        if pids.len() < 512 || cpus() < 8 {
+            return pids.iter().copied().filter_map(read).collect();
+        }
+        let read = &read;
+        std::thread::scope(|scope| {
+            let (first, rest) = pids.split_at(pids.len().div_ceil(4));
+            let mut jobs = Vec::with_capacity(3);
+            for chunk in rest.chunks(first.len()) {
+                let job = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut rows = Vec::with_capacity(chunk.len());
+                    rows.extend(chunk.iter().copied().filter_map(read));
+                    rows
+                });
+                jobs.push((chunk, job));
+            }
+            // Append in enumeration order, not completion order. If a worker
+            // could not start or finish, read that chunk here instead.
+            let mut rows = Vec::with_capacity(pids.len());
+            rows.extend(first.iter().copied().filter_map(read));
+            for (chunk, job) in jobs {
+                match job.ok().and_then(|worker| worker.join().ok()) {
+                    Some(part) => rows.extend(part),
+                    None => rows.extend(chunk.iter().copied().filter_map(read)),
+                }
+            }
+            rows
+        })
+    }
+
+    #[test]
+    fn boundary_stats_keep_order_duplicates_and_missing_reads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let caller = std::thread::current().id();
+        for (count, cpus) in [(0, 8), (511, 96), (512, 7), (512, 8), (851, 96)] {
+            let pids: Vec<_> = (0..count).map(|i| i * 37 % 113).collect();
+            let readable = |pid| (pid % 5 != 0).then_some(pid);
+            let reads = AtomicUsize::new(0);
+            let rows = boundary_stats(
+                &pids,
+                || cpus,
+                |pid| {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    if count < 512 || cpus < 8 {
+                        assert_eq!(std::thread::current().id(), caller);
+                    }
+                    readable(pid)
+                },
+            );
+            assert_eq!(reads.into_inner(), pids.len());
+            let serial: Vec<_> = pids.iter().copied().filter_map(readable).collect();
+            assert_eq!(rows, serial);
+        }
     }
 }
 
@@ -634,67 +707,6 @@ mod linux {
             memory_us: psi_some_total("memory").unwrap_or(0),
             io_us: psi_some_total("io").unwrap_or(0),
         })
-    }
-
-    // Four readers including the caller, only with at least 128 PIDs each
-    // on average and enough CPUs to leave half the machine for other work.
-    pub(super) fn boundary_stats<T: Send>(
-        pids: &[i32],
-        cpus: impl FnOnce() -> usize,
-        read: impl Fn(i32) -> Option<T> + Sync,
-    ) -> Vec<T> {
-        if pids.len() < 512 || cpus() < 8 {
-            return pids.iter().copied().filter_map(read).collect();
-        }
-        let read = &read;
-        std::thread::scope(|scope| {
-            let (first, rest) = pids.split_at(pids.len().div_ceil(4));
-            let mut jobs = Vec::with_capacity(3);
-            for chunk in rest.chunks(first.len()) {
-                let job = std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let mut rows = Vec::with_capacity(chunk.len());
-                    rows.extend(chunk.iter().copied().filter_map(read));
-                    rows
-                });
-                jobs.push((chunk, job));
-            }
-            // Append in enumeration order, not completion order. If a worker
-            // could not start or finish, read that chunk here instead.
-            let mut rows = Vec::with_capacity(pids.len());
-            rows.extend(first.iter().copied().filter_map(read));
-            for (chunk, job) in jobs {
-                match job.ok().and_then(|worker| worker.join().ok()) {
-                    Some(part) => rows.extend(part),
-                    None => rows.extend(chunk.iter().copied().filter_map(read)),
-                }
-            }
-            rows
-        })
-    }
-
-    #[test]
-    fn boundary_stats_keep_order_duplicates_and_missing_reads() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let caller = std::thread::current().id();
-        for (count, cpus) in [(0, 8), (511, 96), (512, 7), (512, 8), (851, 96)] {
-            let pids: Vec<_> = (0..count).map(|i| i * 37 % 113).collect();
-            let readable = |pid| (pid % 5 != 0).then_some(pid);
-            let reads = AtomicUsize::new(0);
-            let rows = boundary_stats(
-                &pids,
-                || cpus,
-                |pid| {
-                    reads.fetch_add(1, Ordering::Relaxed);
-                    if count < 512 || cpus < 8 {
-                        assert_eq!(std::thread::current().id(), caller);
-                    }
-                    readable(pid)
-                },
-            );
-            assert_eq!(reads.into_inner(), pids.len());
-            let serial: Vec<_> = pids.iter().copied().filter_map(readable).collect();
-            assert_eq!(rows, serial);
-        }
     }
 
     pub fn read_stat(pid: i32) -> Option<ProcStat> {
@@ -965,13 +977,34 @@ mod macos {
         })
     }
 
-    #[derive(Default)]
+    #[derive(Clone, Copy, Default)]
     pub(super) struct StatScale {
         boot: Option<f64>,
         page_bytes: Option<u64>,
     }
 
     impl StatScale {
+        fn units(
+            &mut self,
+            read_boot: impl FnOnce() -> Option<f64>,
+            read_page_size: impl FnOnce() -> u64,
+        ) -> (Option<f64>, u64) {
+            // One epoch keeps (pid, start_ticks) comparable throughout the
+            // recording. Retry a failed sysctl instead of caching boot 0.
+            if self.boot.is_none() {
+                self.boot = read_boot();
+            }
+            (
+                self.boot,
+                *self.page_bytes.get_or_insert_with(read_page_size),
+            )
+        }
+
+        pub(super) fn for_boundary(&mut self) -> Option<Self> {
+            let (boot, _) = self.units(boot_time, super::page_size);
+            boot.map(|_| *self)
+        }
+
         fn convert(
             &mut self,
             started: f64,
@@ -979,13 +1012,8 @@ mod macos {
             read_boot: impl FnOnce() -> Option<f64>,
             read_page_size: impl FnOnce() -> u64,
         ) -> (u64, u64) {
-            // One epoch keeps (pid, start_ticks) comparable throughout the
-            // recording. Retry a failed sysctl instead of caching boot 0.
-            if self.boot.is_none() {
-                self.boot = read_boot();
-            }
-            let since_boot = (started - self.boot.unwrap_or(0.0)).max(0.0);
-            let page_bytes = *self.page_bytes.get_or_insert_with(read_page_size);
+            let (boot, page_bytes) = self.units(read_boot, read_page_size);
+            let since_boot = (started - boot.unwrap_or(0.0)).max(0.0);
             ((since_boot * NS) as u64, resident_bytes / page_bytes)
         }
     }
@@ -1012,6 +1040,35 @@ mod macos {
             next.convert(2.5, 32_769, || Some(2.0), || 4096),
             (500_000_000, 8)
         );
+    }
+
+    #[test]
+    fn boundary_workers_keep_one_recording_epoch_without_sharing_rows() {
+        let mut scale = StatScale::default();
+        assert_eq!(scale.units(|| None, || 16_384), (None, 16_384));
+        assert_eq!(
+            scale.units(|| Some(1.75), || unreachable!()),
+            (Some(1.75), 16_384)
+        );
+        let copy = scale.for_boundary().unwrap();
+        let pids: Vec<_> = (1..=512).collect();
+        let rows = super::boundary::boundary_stats(
+            &pids,
+            || 8,
+            |pid| {
+                let mut local = copy;
+                Some(local.convert(
+                    2.0,
+                    pid as u64 * 16_384,
+                    || unreachable!(),
+                    || unreachable!(),
+                ))
+            },
+        );
+        assert_eq!(rows.len(), pids.len());
+        for (pid, row) in pids.into_iter().zip(rows) {
+            assert_eq!(row, (250_000_000, pid as u64));
+        }
     }
 
     #[test]
