@@ -63,7 +63,9 @@ pub fn enabled() -> bool {
 /// Replace a freshly compiled build-script binary with the caching wrapper.
 /// Called by the shim after it compiled or restored a build script.
 pub fn wrap(out_dir: &Path, crate_name: &str, extra: &str) -> Option<()> {
-    if !enabled() {
+    // The shim also calls us for ordinary units. Do not resolve the current
+    // executable (or even read cache settings) for those.
+    if !crate_name.starts_with("build_script_") || !enabled() {
         return None;
     }
     let me = std::env::current_exe().ok()?.canonicalize().ok()?;
@@ -96,9 +98,13 @@ fn wrap_with(out_dir: &Path, crate_name: &str, extra: &str, me: &Path) -> Option
     if me.contains('\'') || name.contains('\'') {
         return None;
     }
+    // Cargo can hardlink the wrapper under another name. Take only its
+    // directory from $0, without spawning dirname on every run. Both paths
+    // we insert into shell source are single-quoted literals.
     let script = format!(
         "#!/bin/sh\n{WRAPPER_MARK} (src/buildscript.rs): replays cached runs.\n\
-         r=\"$(dirname \"$0\")/{REAL_PREFIX}{name}\"\n\
+         case \"$0\" in */*) r=\"${{0%/*}}\" ;; *) r=. ;; esac\n\
+         r=\"$r/\"'{REAL_PREFIX}{name}'\n\
          [ -x '{me}' ] && exec '{me}' __build-script \"$r\" \"$@\"\n\
          exec \"$r\" \"$@\"\n"
     );
@@ -1507,6 +1513,60 @@ mod tests {
         assert_eq!(out.status.code(), Some(3));
         assert_eq!(out.stdout, b"a b c\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_handles_renamed_scripts_without_path_tools() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out ' $HOME [x]");
+        std::fs::create_dir(&dir).unwrap();
+        let jr = tmp.path().join("fake jr $(printf changed)");
+        let extra = "-$(printf changed) $HOME \"*\"";
+        let name = format!("build_script_build{extra}");
+        let bin = dir.join(&name);
+        std::fs::copy("/bin/sh", &bin).unwrap();
+        wrap_with(&dir, "build_script_build", extra, &jr).unwrap();
+        let alias = dir.join("build-script-build");
+        std::fs::hard_link(&bin, &alias).unwrap();
+        let real = dir.join(format!("{REAL_PREFIX}{name}"));
+        crate::sys::set_mode(&real, 0o755).unwrap();
+        std::fs::write(&real, "#!/bin/sh\nprintf '<%s>\\n' \"$@\"\nexit 7\n").unwrap();
+
+        // The same hardlink works before and after justrust is installed.
+        for installed in [false, true] {
+            if installed {
+                std::fs::write(
+                    &jr,
+                    "#!/bin/sh\n[ \"$1\" = __build-script ] || exit 99\n\
+                     shift\nr=$1\nshift\nprintf 'via jr\\n' >&2\nexec \"$r\" \"$@\"\n",
+                )
+                .unwrap();
+                crate::sys::set_mode(&jr, 0o755).unwrap();
+            }
+            for bare in [false, true] {
+                let out = retry_busy(|| {
+                    let mut cmd = if bare {
+                        let mut sh = Command::new("/bin/sh");
+                        sh.arg("build-script-build").current_dir(&dir);
+                        sh
+                    } else {
+                        Command::new(&alias)
+                    };
+                    cmd.env("PATH", &dir) // no dirname
+                        .env("LC_ALL", "C")
+                        .args(["", "a b", "$HOME\"'*\n"])
+                        .arg(std::ffi::OsStr::from_bytes(b"\xff"))
+                        .output()
+                });
+                assert_eq!(out.status.code(), Some(7), "{out:?}");
+                assert_eq!(out.stdout, b"<>\n<a b>\n<$HOME\"'*\n>\n<\xff>\n");
+                let expected: &[u8] = if installed { b"via jr\n" } else { b"" };
+                assert_eq!(out.stderr, expected);
+            }
+        }
     }
 
     /// Run a wrapper this test just wrote, which execs a script it also just
