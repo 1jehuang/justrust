@@ -529,7 +529,11 @@ pub fn analyze(s: &Summary) -> Vec<Finding> {
         && b.wall >= 3.0
         && !s.tests.ran_only_one()
     {
-        let slowest = s.tests.slowest.first().filter(|t| t.secs >= 1.0);
+        let slowest = s
+            .tests
+            .slowest
+            .iter()
+            .find(|t| t.binary == b.name && t.secs >= 1.0);
         let msg = match slowest {
             // The longest single test bounds the binary's wall time.
             Some(t) => format!(
@@ -1076,6 +1080,30 @@ mod tests {
             ..Default::default()
         });
         s
+    }
+
+    #[test]
+    fn slow_tests_only_names_tests_from_the_selected_binary() {
+        let mut s = desktop_ui_test_run(&["test"]);
+        let message = |s: &Summary| {
+            analyze(s)
+                .into_iter()
+                .find(|f| f.kind == "slow_tests")
+                .unwrap()
+                .message
+        };
+        for (index, name, secs) in [(1, "unrelated", 16.1), (0, "matching", 2.5)] {
+            s.tests.slowest.push(crate::summary::TestTime {
+                binary: s.tests.binaries[index].name.clone(),
+                name: name.into(),
+                secs,
+                passed: true,
+            });
+            if index == 1 {
+                assert!(!message(&s).contains("slowest test"));
+            }
+        }
+        assert!(message(&s).contains("2.5s (matching)"));
     }
 
     #[test]
