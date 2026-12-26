@@ -56,6 +56,15 @@ def valid_snowflake(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(SNOWFLAKE, value) is not None and int(value) < 2**64
 
 
+def announcement_receipt(body: str, tag: str) -> str:
+    """Never accept a caller's message ID for a media-only refresh."""
+    receipt = re.search(rf"^<!-- {MESSAGE_MARKER_PREFIX}:{re.escape(tag)}:({SNOWFLAKE}) -->\r?$", body, re.M)
+    if (not receipt or not valid_snowflake(receipt[1]) or announcement_marker(tag) not in body.splitlines()
+            or body.count("<!-- justrust-discord-") != 2):
+        raise RuntimeError("Expected exactly one announcement and matching Discord message receipt")
+    return receipt[1]
+
+
 def is_stable_client(repository: str, tag: str, release: dict[str, Any]) -> bool:
     return (
         repository == SOURCE_REPOSITORY and STABLE_TAG.fullmatch(tag) is not None
@@ -503,16 +512,12 @@ def refresh_gallery(*, repository: str, tag: str, token: str, webhook_url: str) 
     release = fetch_release(repository=repository, tag=tag, token=token)
     if not is_stable_client(repository, tag, release):
         raise RuntimeError("Not the requested public stable client release")
-    body = release.get("body") or ""
-    receipt = re.search(rf"^<!-- {MESSAGE_MARKER_PREFIX}:{re.escape(tag)}:({SNOWFLAKE}) -->\r?$", body, re.M)
-    if (not receipt or announcement_marker(tag) not in body.splitlines()
-            or body.count(f"<!-- {MARKER_PREFIX}:") != 1 or body.count(f"<!-- {MESSAGE_MARKER_PREFIX}:") != 1):
-        raise RuntimeError("Expected exactly one announcement and matching Discord message receipt")
+    message_id = announcement_receipt(release.get("body") or "", tag)
     embeds = release_embeds(repository, tag, release)
     if not embeds:
         return False
     return edit_discord_message(
-        webhook_url=webhook_url, message_id=receipt[1], tag=tag, release_url=release["html_url"], embeds=embeds,
+        webhook_url=webhook_url, message_id=message_id, tag=tag, release_url=release["html_url"], embeds=embeds,
     ) is not None
 
 
