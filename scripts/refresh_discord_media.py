@@ -82,21 +82,23 @@ def media_for(tag: str, release: dict, recipe: dict, output: Path, *, prepare: b
     return media
 
 
-def run(tag: str, output: Path, *, apply: str | None = None) -> str:
+def run(tag: str, output: Path, *, apply: str | None = None, verify: bool = False) -> str:
+    prepare = apply is None and not verify
     repo = os.environ.get('GITHUB_REPOSITORY', assets.REPOSITORY)
     token = os.environ.get('GH_TOKEN')
     if (repo != assets.REPOSITORY or not token or not tag.startswith('v0.1.')
             or not assets.STABLE_TAG.fullmatch(tag) or os.environ.get('DISCORD_RELEASE_MESSAGE_ID')):
         raise RuntimeError('Expected a public JustRust client tag, GH_TOKEN and no explicit message ID')
-    if any(p.is_symlink() for p in (output, *output.parents)) or (apply is None and output.exists()):
+    if any(p.is_symlink() for p in (output, *output.parents)) or (prepare and output.exists()):
         raise RuntimeError('Use a new review directory without symlinks')
-    if apply is not None:
+    if not prepare:
         required = {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': assets.REPOSITORY,
                     'GITHUB_REF': 'refs/heads/stable', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
-                    'GITHUB_RUN_ATTEMPT': '1'}
-        if (not re.fullmatch('[0-9a-f]{64}', apply) or not os.environ.get('DISCORD_RELEASE_WEBHOOK')
+                    'GITHUB_RUN_ATTEMPT': '1', 'MODE': 'verify' if verify else 'apply'}
+        if ((apply is not None and (verify or not re.fullmatch('[0-9a-f]{64}', apply)))
+                or not os.environ.get('DISCORD_RELEASE_WEBHOOK')
                 or any(os.environ.get(k) != v for k, v in required.items())):
-            raise RuntimeError('Apply requires an approved digest and a fresh stable workflow dispatch')
+            raise RuntimeError('Expected a fresh stable dispatch and an approved digest for edits')
 
     recipe = visuals.load_recipe(tag)
     if not recipe:
@@ -106,7 +108,7 @@ def run(tag: str, output: Path, *, apply: str | None = None) -> str:
     head = publisher.tag_commit(tag, token)
     publisher.verify_evidence(recipe, head, token)
     content = discord.release_message(repository=repo, tag=tag, release=release, token=token)
-    media = media_for(tag, release, recipe, output, prepare=apply is None)
+    media = media_for(tag, release, recipe, output, prepare=prepare)
     retain_clip = recipe['graphic'] == 'race'
     review = {
         'repository': repo, 'revision': os.environ.get('GITHUB_SHA'), 'tag': tag, 'commit': head,
@@ -123,19 +125,20 @@ def run(tag: str, output: Path, *, apply: str | None = None) -> str:
     data = (json.dumps(review, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode()
     digest = sha256(data)
     manifest = output / 'review.json'
-    if apply is None:
+    if prepare:
         with manifest.open('xb') as f:
             f.write(data)
         print(f'Preview only: {tag} message {message_id}, review.json SHA-256 {digest}')
         return digest
     # Approval binds the target, receipt, exact text, evidence, media bytes and
     # edit operation. Never read instructions or a destination from an artifact.
-    if (apply != digest or manifest.is_symlink() or not manifest.is_file()
+    if ((not verify and apply != digest) or manifest.is_symlink() or not manifest.is_file()
             or manifest.stat().st_size != len(data) or manifest.read_bytes() != data):
         raise RuntimeError('Release, message or media changed since preview. Review a new preview')
     result = edit.update_media(webhook_url=os.environ['DISCORD_RELEASE_WEBHOOK'], tag=tag,
-                               message_id=message_id, content=content, retain_clip=retain_clip, **media)
-    print(f'{tag} message {message_id}: {result}. Verified clip and poster, text unchanged.')
+                               message_id=message_id, content=content, retain_clip=retain_clip,
+                               verify_only=verify, **media)
+    print(f'{tag} message {message_id}: {result}. Verified clip metadata and poster bytes on Discord, text unchanged.')
     return result
 
 
@@ -143,10 +146,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--tag', required=True)
     parser.add_argument('--output', type=Path, required=True, help='New preview directory, or same-run files for apply')
-    parser.add_argument('--apply', metavar='REVIEW_SHA256', help='Edit the recorded Discord message in place')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--apply', metavar='REVIEW_SHA256', help='Edit the recorded Discord message in place')
+    mode.add_argument('--verify', action='store_true', help='Check the recorded message using GET only')
     args = parser.parse_args()
     try:
-        run(args.tag, args.output, apply=args.apply)
+        run(args.tag, args.output, apply=args.apply, verify=args.verify)
     except RuntimeError as exc:
         print(f'Media refresh stopped: {exc}', file=sys.stderr)
         return 1

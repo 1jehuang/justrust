@@ -48,6 +48,7 @@ class MediaEditTests(unittest.TestCase):
                     attachments=[MP4, PNG], embeds=[EMBED])
         with (
             mock.patch.object(edit.http.client, "HTTPSConnection") as self.https,
+            mock.patch.object(edit, "_verify_poster") as self.poster,
             mock.patch.object(edit.discord, "multipart", return_value=(b"form", "multipart/form-data")) as self.form,
         ):
             self.client = self.https.return_value
@@ -98,6 +99,37 @@ class MediaEditTests(unittest.TestCase):
         for retain_clip in (True, False):
             self.assertEqual(self.update(COMPLETE, retain_clip=retain_clip), "unchanged")
             self.assert_methods(["GET"])
+
+    def test_verification_cannot_turn_a_partial_message_into_a_write(self):
+        self.refuse(BARE, verify_only=True)
+        self.refuse(CLIP, verify_only=True, retain_clip=True)
+        scanned = dict(COMPLETE, embeds=[dict(CARD, content_scan_version=3)])
+        with mock.patch("sys.stdout", io.StringIO()) as output:
+            self.assertEqual(self.update(scanned, verify_only=True), "verified")
+        self.assertNotIn(CDN, output.getvalue())
+        self.assertNotIn(TEXT, output.getvalue())
+        self.assert_methods(["GET"])
+        self.poster.assert_called_once_with(scanned, PNG.data)
+        self.refuse(dict(COMPLETE, embeds=[dict(CARD, content_scan_version="no")]))
+
+    def test_verify_png_bytes_only_from_expected_discord_cdn_without_credentials(self):
+        for message in (COMPLETE, dict(COMPLETE, embeds=[EMBED], attachments=[VIDEO, dict(IMAGE, url=CDN)])):
+            with mock.patch.object(edit.http.client, "HTTPSConnection") as conn:
+                client = conn.return_value
+                client.getresponse.return_value = response(PNG.data)
+                edit._verify_poster(message, PNG.data)
+                conn.assert_called_once_with("cdn.discordapp.com", timeout=20)
+                client.request.assert_called_once_with("GET", CDN.removeprefix("https://cdn.discordapp.com"))
+                client.close.assert_called_once()
+        for error in (b'other', PNG.data + b'x', (302, b''), TimeoutError(CDN)):
+            with mock.patch.object(edit.http.client, "HTTPSConnection") as conn, self.assertRaises(RuntimeError) as e:
+                conn.return_value.getresponse.side_effect = [response(error)]
+                edit._verify_poster(COMPLETE, PNG.data)
+            self.assertNotIn(CDN, str(e.exception))
+            self.assertIsNone(e.exception.__context__)
+        with mock.patch.object(edit.http.client, "HTTPSConnection") as conn, self.assertRaises(RuntimeError):
+            edit._verify_poster(dict(COMPLETE, embeds=[EMBED], attachments=[dict(IMAGE, url=URL)]), PNG.data)
+        conn.assert_not_called()
 
     def test_poster_only_edit_and_noop(self):
         poster = {**BARE, "embeds": [CARD]}

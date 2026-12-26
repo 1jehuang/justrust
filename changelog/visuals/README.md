@@ -127,9 +127,15 @@ The historical race uses the published **five-second** video and PNG, verified
 against GitHub's digests. Only the PNG is uploaded. Discord retains the video
 by attachment ID. For every edit the webhook must own the recorded message in
 Jcode `#release-notes` and its complete text must still match. The editor never
-sends content or enables mentions. A fresh read checks the result. An already
-complete message is a no-op. On any ambiguous error inspect the original post
-first. Do not retry an uncertain write or use the normal notifier to backfill.
+sends content or enables mentions. A fresh read checks the result, including
+the embedded PNG bytes. An already complete message is a no-op. On an
+ambiguous error inspect the original post, then use **verify** for GET-only
+readback. It cannot add missing files. Do not retry an uncertain write or use
+the normal notifier to backfill.
+
+```sh
+gh workflow run discord-media-refresh.yml --ref stable -f tag="$tag" -f mode=verify
+```
 
 ## Artwork
 

@@ -10,9 +10,9 @@ on:
         required: true
         options: [v0.1.131, v0.1.132, v0.1.133]
       mode:
-        description: Preview first. Apply edits only the recorded message in place.
+        description: Preview before applying. Verify reads the recorded post without editing it.
         type: choice
-        options: [preview, apply]
+        options: [preview, verify, apply]
         default: preview
         required: true
       review_sha256:
@@ -43,7 +43,7 @@ jobs:
       - name: Check review intent
         run: |
           [[ "$TAG" =~ ^v0\.1\.13[123]$ ]]
-          [[ ( "$MODE" == preview && -z "$APPROVAL" ) || ( "$MODE" == apply && "$APPROVAL" =~ ^[0-9a-f]{64}$ ) ]]
+          [[ ( ( "$MODE" == preview || "$MODE" == verify ) && -z "$APPROVAL" ) || ( "$MODE" == apply && "$APPROVAL" =~ ^[0-9a-f]{64}$ ) ]]
       # Use this stable dispatch's exact code, never a historical tag or a downloaded artifact.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,3 +91,10 @@ jobs:
           DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
         run: |
           /usr/bin/python3 scripts/refresh_discord_media.py --tag "$TAG" --output "$RUNNER_TEMP/review" --apply "$APPROVAL"
+      - name: Verify the recorded message without edits
+        if: inputs.mode == 'verify'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+        run: |
+          /usr/bin/python3 scripts/refresh_discord_media.py --tag "$TAG" --output "$RUNNER_TEMP/review" --verify

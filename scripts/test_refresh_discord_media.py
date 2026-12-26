@@ -54,7 +54,7 @@ class RefreshTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {
             'GH_TOKEN': 'mock-token', 'GITHUB_SHA': 'b' * 40, 'GITHUB_ACTIONS': 'true',
             'GITHUB_REPOSITORY': assets.REPOSITORY, 'GITHUB_RUN_ATTEMPT': '1',
-            'GITHUB_REF': 'refs/heads/stable', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
+            'GITHUB_REF': 'refs/heads/stable', 'GITHUB_EVENT_NAME': 'workflow_dispatch', 'MODE': 'apply',
         }, clear=True))
         self.enterContext(mock.patch('sys.stdout', io.StringIO()))
         self.fetch = self.enterContext(mock.patch.object(discord, 'fetch_release', return_value=release(TAG)))
@@ -65,6 +65,7 @@ class RefreshTests(unittest.TestCase):
         self.download = self.enterContext(mock.patch.object(refresh, 'public_asset',
                                                             side_effect=lambda tag, name, digest: FILES[name]))
         self.request = self.enterContext(mock.patch.object(edit, '_request', side_effect=AssertionError))
+        self.cdn = self.enterContext(mock.patch.object(edit, '_verify_poster'))
         self.enterContext(mock.patch.object(discord, 'post_to_discord', side_effect=AssertionError))
 
     def preview(self, tag=TAG):
@@ -100,10 +101,15 @@ class RefreshTests(unittest.TestCase):
                 bare = {'id': MESSAGE, 'webhook_id': HOOK, 'channel_id': edit.CHANNEL_ID,
                         'content': review['content'], 'embeds': [], 'attachments': [video] if race else []}
                 complete = dict(bare, attachments=[video, image], embeds=review['embeds'])
-                self.request.side_effect = [bare, {'id': MESSAGE}, complete, complete]
+                self.request.side_effect = [bare, {'id': MESSAGE}, complete, complete, complete]
                 self.assertEqual(refresh.run(tag, self.out, apply=digest), 'updated')
                 self.assertEqual(refresh.run(tag, self.out, apply=digest), 'unchanged')
-                self.assertEqual([len(c.args) for c in self.request.call_args_list], [2, 3, 2, 2])
+                with mock.patch.dict(os.environ, MODE='verify'):
+                    self.assertEqual(refresh.run(tag, self.out, verify=True), 'verified')
+                    with self.assertRaises(RuntimeError):
+                        refresh.run(tag, self.out, apply=digest)
+                self.assertEqual([len(c.args) for c in self.request.call_args_list], [2, 3, 2, 2, 2])
+                self.cdn.assert_called_with(complete, FILES[assets.PNG])
                 patch = self.request.call_args_list[1]
                 self.assertTrue(patch.args[1].endswith('/messages/' + MESSAGE))
                 form, mime = patch.args[2]
@@ -224,10 +230,11 @@ class PublicAssetTests(unittest.TestCase):
                 cdn.request.assert_called_once_with('GET', '/asset?signature=example')
                 cdn.getresponse.return_value.read.assert_called_once_with(assets.MAX_BYTES + 1)
 
-    def test_only_the_approved_step_has_a_webhook(self):
+    def test_only_apply_and_readback_have_a_webhook(self):
         path = Path(__file__).resolve().parents[1] / '.github/workflows/discord-media-refresh.yml'
         source = path.read_text()
         before, apply = source.split('      - name: Edit the recorded message and verify readback')
+        apply, verify = apply.split('      - name: Verify the recorded message without edits')
         self.assertNotIn('secrets.', before)
         for text in ('contents: read', 'workflow_dispatch:', "github.ref == 'refs/heads/stable'",
                      "github.run_attempt == '1'", 'persist-credentials: false', 'sha256sum --check --strict',
@@ -236,6 +243,9 @@ class PublicAssetTests(unittest.TestCase):
         self.assertIn("inputs.mode == 'apply'", apply)
         self.assertIn('secrets.DISCORD_RELEASE_WEBHOOK', apply)
         self.assertIn('--apply "$APPROVAL"', apply)
+        self.assertIn("inputs.mode == 'verify'", verify)
+        self.assertIn('--verify', verify)
+        self.assertNotIn('--apply', verify)
         for text in ('contents: write', 'post_discord_release.py', 'download-artifact', 'message_id:', 'workflow_run:'):
             self.assertNotIn(text, source)
 

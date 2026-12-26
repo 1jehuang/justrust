@@ -5,6 +5,7 @@ from contextlib import closing
 import http.client
 import json
 import re
+from urllib.parse import urlsplit
 
 if __package__:
     from . import post_discord_release as discord, release_assets as assets
@@ -74,7 +75,8 @@ def _desired(attachments: list, embeds: list) -> dict[str, assets.Attachment]:
 
 def _matches_poster(actual: object, expected: dict, ids: dict[str, str]) -> bool:
     if (not isinstance(actual, dict) or actual.get("type", "rich") != "rich"
-            or set(actual) - {"type", "flags"} != set(expected)
+            or type(actual.get("content_scan_version", 0)) is not int
+            or set(actual) - {"type", "flags", "content_scan_version"} != set(expected)
             or any(actual.get(k) != expected.get(k) for k in ("title", "description"))
             or not isinstance(actual.get("image"), dict)):
         return False
@@ -118,8 +120,46 @@ def _state(message: dict, files: dict[str, assets.Attachment], embed: dict) -> t
     return True, video_id
 
 
+def _verify_poster(message: dict, expected: bytes) -> None:
+    """Check the embedded file itself, not just its title. Never send webhook credentials."""
+    url = message["embeds"][0]["image"]["url"]
+    if url == f"attachment://{assets.PNG}":
+        url = next((a.get("url") for a in message["attachments"] if a["filename"] == assets.PNG), None)
+    if not isinstance(url, str) or not POSTER.fullmatch(url):
+        raise RuntimeError("Missing canonical Discord poster URL")
+    target = urlsplit(url)
+    status = None
+    try:
+        with closing(http.client.HTTPSConnection(target.netloc, timeout=20)) as cdn:
+            cdn.request("GET", target.path + ("?" + target.query if target.query else ""))
+            response = cdn.getresponse()
+            status = response.status
+            if status == 200 and response.read(len(expected) + 1) == expected:
+                return
+    except Exception:
+        # Signed URLs, including query strings, are never diagnostic copy.
+        pass
+    detail = f" (HTTP {status})" if type(status) is int else ""
+    raise RuntimeError(f"Discord poster did not match the reviewed PNG{detail}")
+
+
+def _describe(message: dict) -> None:
+    """Only schema names and match results, never media URLs or message text."""
+    def keys(obj):
+        return ','.join(sorted(k for k in obj if re.fullmatch('[a-z_]{1,32}', k)))
+
+    cards = message.get("embeds")
+    if isinstance(cards, list) and len(cards) == 1 and isinstance(cards[0], dict):
+        card = cards[0]
+        image = card.get("image")
+        if isinstance(image, dict):
+            url = image.get("url")
+            canonical = isinstance(url, str) and POSTER.fullmatch(url) is not None
+            print(f"Discord embed keys: {keys(card)}. Image keys: {keys(image)}. Canonical CDN: {canonical}.")
+
+
 def update_media(*, webhook_url: str, message_id: str, tag: str, content: str,
-                 attachments: list, embeds: list, retain_clip: bool = False) -> str:
+                 attachments: list, embeds: list, retain_clip: bool = False, verify_only: bool = False) -> str:
     """The caller verifies the release, message receipt, text, and reviewed native media."""
     hook = WEBHOOK.fullmatch(webhook_url) if isinstance(webhook_url, str) else None
     if not hook or not discord.valid_snowflake(hook[3]) or not discord.valid_snowflake(message_id):
@@ -141,9 +181,18 @@ def update_media(*, webhook_url: str, message_id: str, tag: str, content: str,
                 or not isinstance(author, dict) or author.get("id", webhook_id) != webhook_id
                 or author.get("bot", True) is not True):
             raise RuntimeError("Discord announcement identity or text does not match")
-        return _state(message, files, embeds[0])
+        if verify_only:
+            _describe(message)
+        state = _state(message, files, embeds[0])
+        if state[0]:
+            _verify_poster(message, files[assets.PNG].data)
+        return state
 
     complete, video_id = read_state()
+    if verify_only:
+        if not complete:
+            raise RuntimeError("Discord media not complete. Verification never edits messages")
+        return "verified"
     if complete:
         return "unchanged"
     if bool(video_id) is not retain_clip:
