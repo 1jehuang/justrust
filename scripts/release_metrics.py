@@ -1,4 +1,4 @@
-"""Offline validation and labels for reviewed JustRust release measurements."""
+"""Offline validation for reviewed JustRust release measurements and walkthroughs."""
 
 from __future__ import annotations
 
@@ -21,6 +21,16 @@ COSTS = ("B", "KB", "KiB", "MB", "MiB", "GB", "GiB", "requests", "allocations",
          "instructions", "cycles", "syscalls")
 _FIELDS = {"title", "method", "before", "after", "unit", "statistic", "runs", "graphic",
            "evidence", "metrics"}
+
+# Illustrations, not recordings. Only use literal examples from the public client
+# and its docs. Never accept a command, path or terminal output from a feed.
+EXAMPLES = {
+    "show": ("$", "justrust show RUN_ID"),
+    "header": ("Diagnosis", "macOS SDK header not found"),
+    "framework": ("Diagnosis", "macOS framework not found at link time"),
+    "build": ("$", "justrust build --remote --locked --bin jcode \\", "  --target aarch64-apple-darwin"),
+    "binary": ("Output", "target/aarch64-apple-darwin/debug/jcode"),
+}
 
 
 def _public_text(fields, key, maximum, minimum=1):
@@ -50,17 +60,40 @@ def _measurement(number) -> Decimal:
     return result
 
 
+def _walkthrough(recipe):
+    if (recipe.keys() != {"graphic", "title", "alt", "evidence", "poster", "scenes"}
+            or not isinstance(recipe["scenes"], list) or len(recipe["scenes"]) != 3):
+        raise ValueError("Expected a poster and three illustrated steps")
+    _public_text(recipe, "title", 24)
+    _public_text(recipe, "alt", 420, 24)
+    for scene in [recipe["poster"], *recipe["scenes"]]:
+        if (not isinstance(scene, dict) or scene.keys() != {"art", "headline", "detail", "example"}
+                or scene["art"] not in ("microphone", "chip", "laptop", "search", "header", "linker")
+                or not isinstance(scene["example"], str) or scene["example"] not in EXAMPLES):
+            raise ValueError("Expected a known illustration and example")
+        for key, width in (("headline", 18), ("detail", 32)):
+            if not isinstance(scene[key], str) or scene[key].count("\n") > 1:
+                raise ValueError("Expected one or two lines of public copy")
+            for line in scene[key].split("\n"):
+                _public_text({key: line}, key, width)
+
+
 def validate(recipe: dict) -> None:
-    """Check one public comparison. The cited commit and its scope require human review."""
-    if not isinstance(recipe, dict) or recipe.keys() != _FIELDS:
+    """Check the public recipe. The cited commit and its scope require human review."""
+    if not isinstance(recipe, dict):
+        raise ValueError("Expected a release visual recipe")
+    sha = recipe.get("evidence")
+    if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha) or sha == "0" * 40:
+        raise ValueError("Cite a full lowercase public JustRust commit SHA")
+    if recipe.get("graphic") == "walkthrough":
+        _walkthrough(recipe)
+        return
+    if recipe.keys() != _FIELDS:
         raise ValueError("Unexpected release measurement fields")
     _public_text(recipe, "title", 36)
     _public_text(recipe, "method", 48, 10)
     if _public_text(recipe, "before", 20) == _public_text(recipe, "after", 20):
         raise ValueError("Use distinct comparison labels")
-    sha = recipe["evidence"]
-    if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha) or sha == "0" * 40:
-        raise ValueError("Cite a full lowercase public JustRust commit SHA")
     runs, statistic = recipe["runs"], recipe["statistic"]
     if (type(runs) is not int or not 1 <= runs <= 999_999
             or statistic not in ("single", "median", "mean", "peak", "p95", "p99")

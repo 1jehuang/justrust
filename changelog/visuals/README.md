@@ -1,19 +1,30 @@
 # JustRust release visuals
 
 **No benchmark? No recipe needed.** The announcement workflow turns up to three
-shipped changes into an illustrated **What changed** card. Write short, complete
+shipped changes into a **What changed** poster and a ten-second silent clip.
+Each point gets its own illustrated scene. Write short, complete
 bullets under `## Highlights` in the release notes, most important first. With
 only a generated changelog link, the notifier finds client changes in that tag's
 comparison, not unrelated compiler experiments. The card skips unsafe or long
 copy rather than cutting a sentence in half. It never infers timings from prose.
 
-For measured work, commit `changelog/visuals/vX.Y.Z.json` to `stable` before
-tagging. Start from [the Mac edit example](v0.1.133.json), not a past chart's
-image. Generated files belong in a fresh review directory, **not** in Git.
+To demonstrate a feature or compare measurements, commit a reviewed
+`changelog/visuals/vX.Y.Z.json` to `stable` before tagging. Generated files
+belong in a fresh review directory, **not** in Git.
+
+- For a feature, see [macOS diagnostics](v0.1.131.json) and
+  [building Jcode on Linux for Apple Silicon](v0.1.132.json). A `walkthrough`
+  has a title, a public `evidence` commit in the tag, accessible `alt` copy,
+  a complementary `poster` and three `scenes`. Each uses an illustration,
+  a headline, a detail and a [built-in example](../../scripts/release_metrics.py).
+  These are original illustrations, not build captures. No terminal input,
+  user logs, paths, recordings or arbitrary commands come from the release.
+- For measurements, start from [the Mac edit example](v0.1.133.json). Neither
+  a walkthrough's animation speed nor its duration represents a benchmark.
 
 ## Preview before shipping
 
-Run from the repository root with Python 3.11+, Pillow 9.2+ and, for races,
+Run from the repository root with Python 3.11+, Pillow 9.2+ and, for clips,
 FFmpeg with libx264. On Ubuntu with `python3-pil` and `ffmpeg` installed, use
 `/usr/bin/python3`. The following previews run offline without credentials:
 
@@ -21,14 +32,15 @@ FFmpeg with libx264. On Ubuntu with `python3-pil` and `ffmpeg` installed, use
 review=$(mktemp -d)
 python3 scripts/release_visuals.py --tag v0.1.133 --output "$review/race"
 python3 scripts/release_visuals.py --tag v0.1.133 --output "$review/race" --check
+python3 scripts/release_visuals.py --tag v0.1.132 --output "$review/walkthrough"
 
 printf '%s\n' '## Highlights' '- Match the Darwin C and C++ CPU baseline to Apple Silicon' > "$review/notes.md"
-python3 scripts/release_visuals.py --tag v0.1.132 --highlights "$review/notes.md" --output "$review/card"
+python3 scripts/release_visuals.py --tag v0.1.130 --highlights "$review/notes.md" --output "$review/card"
 ```
 
 Inspect `justrust-update.png` at full size and phone width. Check that `release.md`
-describes exactly what is pictured. For `race`, watch `justrust-update.mp4`:
-in the ten-second, silent 720p clip, marks bounce between two walls without
+describes exactly what is pictured. Watch `justrust-update.mp4` and check each
+scene at phone width. For `race`, marks bounce between two walls without
 stopping. One round trip is one run (or an inverse rate), and every lane shares
 one time scale, so faster lanes complete more trips. It is not screen footage.
 `--check` re-renders and compares the complete directory byte for byte. Use
@@ -78,8 +90,10 @@ replacement, verifies GitHub's SHA-256 digests and appends one marked Markdown
 block after rechecking the notes. Existing visual or Discord markers stop new
 publication. Investigate conflicting assets instead of deleting or replacing them.
 
-Discord receives one native clip or still with an accessible description when
-the same run's files match GitHub. Without local files it can link to the
+Discord receives a native clip **and** a poster embedded in one message, with
+accessible attachment descriptions, when the same run's files match GitHub.
+`bars` uses just the poster. Up to nine additional reviewed gallery cards fit
+after the poster. Without local files the notifier can link to the
 published assets. Text edits leave media alone. If delivery is uncertain,
 inspect the channel and the release receipt before retrying. Use the existing
 message ID to edit a delivered post instead of sending another one.

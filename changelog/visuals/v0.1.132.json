@@ -1,0 +1,32 @@
+{
+  "graphic": "walkthrough",
+  "title": "Linux to macOS",
+  "evidence": "3343f7281a5efabc41d364c4ff7cda546cf0fce7",
+  "alt": "Build Jcode with Core Audio on hosted Linux. In the Jcode workspace run justrust build --remote --locked --bin jcode --target aarch64-apple-darwin to get a native Apple Silicon binary.",
+  "poster": {
+    "art": "microphone",
+    "headline": "Build Jcode\nwith Core Audio",
+    "detail": "Compile on hosted Linux.\nRun on Apple Silicon.",
+    "example": "build"
+  },
+  "scenes": [
+    {
+      "art": "microphone",
+      "headline": "Build Jcode\nwith voice.",
+      "detail": "In the Jcode workspace,\ntarget Apple Silicon.",
+      "example": "build"
+    },
+    {
+      "art": "chip",
+      "headline": "Build on Linux.",
+      "detail": "JustRust supplies the\nCore Audio headers Jcode uses.",
+      "example": "build"
+    },
+    {
+      "art": "laptop",
+      "headline": "Run on a Mac.",
+      "detail": "The build returns a native\nApple Silicon executable.",
+      "example": "binary"
+    }
+  ]
+}

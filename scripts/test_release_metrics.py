@@ -51,6 +51,25 @@ class ReleaseMetricsTests(unittest.TestCase):
             with self.subTest(old=old, new=new, unit=unit):
                 self.assertEqual(metrics.multiple({"before": old, "after": new}, unit), expected)
 
+    def test_walkthroughs_use_bounded_public_copy_and_built_in_examples_only(self):
+        for tag, evidence in [('v0.1.131', '91f854ef014040356bb0a9b8db93b2eb5d34a230'),
+                              ('v0.1.132', '3343f7281a5efabc41d364c4ff7cda546cf0fce7')]:
+            recipe = metrics.load_recipe(tag)
+            self.assertEqual(recipe['evidence'], evidence)
+            self.assertEqual(recipe['graphic'], 'walkthrough')
+            self.assertEqual(len(recipe['scenes']), 3)
+            for change in (dict(alt='A claim of 50% faster compilation'), dict(evidence='0' * 40),
+                           dict(scenes=[]), dict(scenes=recipe['scenes'][:2]), dict(metrics=[]),
+                           dict(poster=None), dict(title='@everyone'), dict(alt='x' * 421)):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    metrics.validate(dict(recipe, **change))
+            for bad in (dict(art='../../private'), dict(art='https://example.org'),
+                        dict(example='cat file'), dict(example=['show']), dict(headline='x' * 19),
+                        dict(detail='one\ntwo\nthree'), dict(detail='12x faster'), dict(detail='@name'),
+                        dict(headline='notes\n'), dict(detail='ghp_not_a_real_key')):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    metrics.validate(dict(recipe, scenes=[dict(recipe['poster'], **bad)] * 3))
+
     def test_supported_units_and_samples(self):
         for unit in metrics.TIMES + metrics.RATES + metrics.COSTS:
             metrics.validate(dict(self.recipe, unit=unit, graphic="bars", metrics=[self.row]))

@@ -1,0 +1,32 @@
+{
+  "graphic": "walkthrough",
+  "title": "macOS diagnostics",
+  "evidence": "91f854ef014040356bb0a9b8db93b2eb5d34a230",
+  "alt": "Use justrust show with the run ID to inspect a failed macOS build. The saved log can distinguish a missing SDK header at compile time from a missing framework at link time. No rebuild is needed.",
+  "poster": {
+    "art": "header",
+    "headline": "Missing header\nor framework?",
+    "detail": "Inspect a failed macOS build\nwithout running it again.",
+    "example": "show"
+  },
+  "scenes": [
+    {
+      "art": "search",
+      "headline": "Check a failed\nmacOS build.",
+      "detail": "Read the saved log locally.\nNo rebuild needed.",
+      "example": "show"
+    },
+    {
+      "art": "header",
+      "headline": "Missing header?",
+      "detail": "The compiler needs the file.\nLinking later won't help.",
+      "example": "header"
+    },
+    {
+      "art": "linker",
+      "headline": "Missing\nframework?",
+      "detail": "Check the framework name\nand linker search paths.",
+      "example": "framework"
+    }
+  ]
+}

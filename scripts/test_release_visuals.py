@@ -21,13 +21,14 @@ except ModuleNotFoundError:
     Image = None
 else:
     if __package__:
-        from . import release_ink as ink
+        from . import release_ink as ink, release_motion as motion
     else:
         import release_ink as ink
+        import release_motion as motion
 
 
 TAG = 'v0.1.133'
-NOTES_TAG = 'v0.1.132'
+NOTES_TAG = 'v0.1.130'
 PNG, MP4 = 'justrust-update.png', 'justrust-update.mp4'
 ROOT = 'https://github.com/1jehuang/justrust'
 
@@ -85,7 +86,8 @@ class CopyTests(unittest.TestCase):
         self.assertEqual(notes('First\r\n' + block.replace('\n', '\r\n') + 'Second').split(), ['First', 'Second'])
 
     def test_cli_cannot_replace_measurements_or_invent_them(self):
-        for args in (['--tag', TAG, '--highlights', 'file'], ['--tag', NOTES_TAG], ['--tag', '../v1.2.3']):
+        for args in (['--tag', TAG, '--highlights', 'file'], ['--tag', 'v0.1.132', '--highlights', 'file'],
+                     ['--tag', NOTES_TAG], ['--tag', '../v1.2.3']):
             with self.subTest(args=args), mock.patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit):
                 visuals.main(['--output', 'unused', *args])
 
@@ -107,7 +109,7 @@ class ArtworkTests(unittest.TestCase):
             self.assertFalse(image.info)
 
     def test_ordinary_tag_uses_shipped_client_subjects_not_release_metadata(self):
-        base = f'**Full Changelog**: {ROOT}/compare/v0.1.131...{NOTES_TAG}\n'
+        base = f'**Full Changelog**: {ROOT}/compare/v0.1.129...{NOTES_TAG}\n'
         release = {'body': base + visuals.markdown(NOTES_TAG, None, ['Do not repeat an old picture.'])}
         changes = {'status': 'ahead', 'total_commits': 2, 'commits': [
             {'sha': 'one', 'commit': {'message': 'fix: show better errors'}},
@@ -115,15 +117,63 @@ class ArtworkTests(unittest.TestCase):
         ]}
         with mock.patch.object(visuals.discord, 'github_request', side_effect=[
             changes, {'files': [{'filename': 'toolchain/rustc/file.rs'}]}, {'files': [{'filename': 'src/remote.rs'}]},
-        ]), mock.patch.object(ink, 'movie') as movie:
+        ]), mock.patch.object(ink, 'movie', side_effect=lambda path, frames: path.write_bytes(b'clip')) as movie:
             visuals.render_release(NOTES_TAG, self.out, release, 'fixture')
-        movie.assert_not_called()
-        self.assertEqual({p.name for p in self.out.iterdir()}, {PNG, 'release.md'})
+        movie.assert_called_once()
+        self.assertEqual(movie.call_args.args[0].name, MP4)
+        frame = next(movie.call_args.args[1])
+        self.assertEqual((frame.mode, frame.size), ('L', ink.SIZE))
+        self.assertEqual({p.name for p in self.out.iterdir()}, {PNG, MP4, 'release.md'})
         self.assert_poster()
         self.assertEqual((self.out / 'release.md').read_text(),
                          visuals.markdown(NOTES_TAG, None, ['Show better errors']))
+        self.assertIn('Watch the illustrated update', (self.out / 'release.md').read_text())
+
+    def test_public_walkthroughs_use_real_examples_and_do_not_infer_measurements(self):
+        for tag in ('v0.1.131', 'v0.1.132'):
+            recipe = visuals.load_recipe(tag)
+            self.assertEqual(recipe['graphic'], 'walkthrough')
+            with mock.patch.object(visuals.discord, 'github_request') as api, \
+                    mock.patch.object(ink, 'movie') as movie:
+                visuals.render_release(tag, self.root / tag, {'body': 'unrelated copy'}, 'fixture')
+            api.assert_not_called()
+            poster = self.root / tag / PNG
+            block = (self.root / tag / 'release.md').read_text()
+            self.assertIn(f'{ROOT}/commit/{recipe["evidence"]}', block)
+            self.assertIn(recipe['alt'], block)
+            self.assertIn('Watch the illustrated update (10 s, MP4)', block)
+            for term in ('Measurements', 'scaled race', 'unrelated copy'):
+                self.assertNotIn(term, block)
+            self.assertEqual(visuals.discord.release_notes_for_discord(block), '')
+            with Image.open(poster) as still:
+                self.assertEqual(still.size, ink.SIZE)
+                self.assertFalse(still.info)
+                self.assertIsNone(ImageChops.difference(still, motion.poster(tag, recipe)).getbbox())
+            for step in recipe['scenes']:
+                art = step['art']
+                self.assertIsNotNone(ImageChops.difference(motion.illustration(art, 0),
+                                                          motion.illustration(art, .8)).getbbox())
+            self.assertEqual(movie.call_args.args[0].name, MP4)
+            self.assertEqual(next(movie.call_args.args[1]).size, ink.SIZE)
+
+    def test_illustrated_clip_turns_pages_keeps_heading_and_finishes(self):
+        tag = 'v0.1.132'
+        # Sample the entire timeline at a reduced rate, including both wipes.
+        with mock.patch.object(ink, 'FPS', 6):
+            frames = list(motion.frames(tag, visuals.load_recipe(tag), []))
+        self.assertEqual(len(frames), 60)
+        title, text, art = (64, 40, 1214, 124), (70, 160, 720, 499), (749, 148, 1213, 508)
+        for first in (0, 20, 40):
+            page = frames[first]
+            self.assertEqual(page.crop(title).tobytes(), frames[0].crop(title).tobytes())
+            self.assertEqual(page.crop(text).tobytes(), frames[first+10].crop(text).tobytes())
+            self.assertTrue(ImageChops.difference(page, frames[first+10]).crop(art).getbbox())
+            if first:
+                self.assertTrue(ImageChops.difference(page, frames[first-10]).crop(text).getbbox())
+        self.assertEqual(frames[-1].getpixel((ink.RIGHT, 136)), ink.INK)
 
     def test_offline_preview_is_immutable_and_detects_drift(self):
+        self.enterContext(mock.patch.object(ink, 'movie', side_effect=lambda path, frames: path.write_bytes(b'clip')))
         path = self.root / 'notes'
         path.write_text('- Show better errors.\n')
         args = ['--tag', NOTES_TAG, '--highlights', str(path), '--output', str(self.out)]
@@ -140,7 +190,8 @@ class ArtworkTests(unittest.TestCase):
 
     def test_long_points_are_never_truncated_or_described_if_omitted(self):
         items = [str(i) + ' ' + ' '.join(['a' * 26] * 4) for i in range(3)]
-        visuals.render(NOTES_TAG, self.out, None, items)
+        with mock.patch.object(ink, 'movie'):
+            visuals.render(NOTES_TAG, self.out, None, items)
         self.assertEqual((self.out / 'release.md').read_text(), visuals.markdown(NOTES_TAG, None, items[:2]))
 
     def test_symlink_and_failed_encode_cannot_leave_partial_files(self):
