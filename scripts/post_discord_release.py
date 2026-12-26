@@ -28,6 +28,8 @@ else:
 
 
 DISCORD_LIMIT = 2_000
+MAX_EMBEDS = 10
+MAX_ATTACHMENTS = 10
 SOURCE_REPOSITORY = assets.REPOSITORY
 STABLE_TAG = assets.STABLE_TAG
 GALLERY_LIMIT = 2 * 1024 * 1024
@@ -50,6 +52,10 @@ def already_announced(body: str, tag: str) -> bool:
     return announcement_marker(tag) in body
 
 
+def valid_snowflake(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(SNOWFLAKE, value) is not None and int(value) < 2**64
+
+
 def is_stable_client(repository: str, tag: str, release: dict[str, Any]) -> bool:
     return (
         repository == SOURCE_REPOSITORY and STABLE_TAG.fullmatch(tag) is not None
@@ -69,7 +75,7 @@ def gallery_embeds(index: Any, tag: str) -> list[dict[str, Any]]:
     if not isinstance(versions, dict) or tag not in versions:
         return []
     cards = versions[tag]
-    if not isinstance(cards, list) or not 1 <= len(cards) <= 10:
+    if not isinstance(cards, list) or not 1 <= len(cards) <= MAX_EMBEDS:
         raise ValueError("Expected one to ten comparison cards")
     embeds = []
     seen = set()
@@ -306,39 +312,73 @@ def discord_webhook_url(webhook_url: str) -> str:
 
 
 def announcement_media(repository: str, tag: str, release: dict[str, Any]) -> dict[str, Any]:
-    if cards := release_embeds(repository, tag, release):
-        return {"embeds": cards}
     try:
-        return assets.discord_media(repository, tag, release, os.environ.get("JUSTRUST_RELEASE_VISUAL_DIR"))
+        media = assets.discord_media(repository, tag, release, os.environ.get("JUSTRUST_RELEASE_VISUAL_DIR"))
     except (OSError, RuntimeError, ValueError):
-        print("Release visual verification failed. Using text only.", file=sys.stderr)
-        return {}
+        print("Release visual verification failed. Skipping release files.", file=sys.stderr)
+        media = {}
+    # Reserve the first card for the poster. A reviewed gallery can fill the
+    # remaining slots in order, but must never displace a playable upload.
+    if cards := release_embeds(repository, tag, release):
+        media["embeds"] = [*media.get("embeds", []), *cards][:MAX_EMBEDS]
+    return media
 
 
-def multipart(payload: dict[str, Any], attachment: assets.Attachment) -> tuple[bytes, str]:
+def check_embed_limits(embeds: list[dict[str, Any]]) -> None:
+    """Discord counts text across all rich embeds, including preserved ones on edits."""
+    if not isinstance(embeds, list) or len(embeds) > MAX_EMBEDS:
+        raise ValueError("Expected at most ten Discord embeds")
+    text = []
+    for embed in embeds:
+        text.extend((embed.get("title", ""), embed.get("description", ""),
+                     embed.get("author", {}).get("name", ""), embed.get("footer", {}).get("text", "")))
+        for field in embed.get("fields", []):
+            text.extend((field["name"], field["value"]))
+    if sum(len(value.encode("utf-16-le")) for value in text) > 6_000 * 2:
+        raise ValueError("Discord embed text exceeds 6000 characters")
+
+
+def multipart(
+    payload: dict[str, Any], attachments: list[assets.Attachment], *, retained: list[str] | tuple[str, ...] = (),
+) -> tuple[bytes, str]:
+    """Use existing snowflakes only as IDs. New IDs always index the files[] parts."""
+    if (not isinstance(attachments, list) or not 1 <= len(attachments) <= len(assets.MIME)
+            or any(not isinstance(item, assets.Attachment) for item in attachments)):
+        raise ValueError("Expected one or two release attachments")
+    if (not isinstance(retained, (list, tuple)) or len(retained) + len(attachments) > MAX_ATTACHMENTS
+            or not all(map(valid_snowflake, retained)) or len(set(retained)) != len(retained)):
+        raise ValueError("Invalid retained Discord attachment IDs")
+    check_embed_limits(payload.get("embeds", []))
+    metadata: list[dict[str, Any]] = [{"id": item} for item in retained]
+    metadata.extend(item.metadata(i) for i, item in enumerate(attachments))
+    if len({item.name for item in attachments}) != len(attachments):
+        raise ValueError("Duplicate release attachment")
     boundary = "----justrust-" + secrets.token_hex(16)
-    mime = {assets.PNG: "image/png", assets.MP4: "video/mp4"}[attachment.name]
-    payload["attachments"] = [attachment.metadata()]
-    data = b"".join([
+    parts = [
         f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\n'
-        'Content-Type: application/json\r\n\r\n'.encode(), json.dumps(payload).encode(),
-        f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="files[0]"; '
-        f'filename="{attachment.name}"\r\nContent-Type: {mime}\r\n\r\n'.encode(),
-        attachment.data, f'\r\n--{boundary}--\r\n'.encode(),
-    ])
-    return data, f"multipart/form-data; boundary={boundary}"
+        'Content-Type: application/json\r\n\r\n'.encode(),
+        json.dumps({**payload, "attachments": metadata}).encode(),
+    ]
+    for i, item in enumerate(attachments):
+        mime = assets.MIME[item.name]
+        parts.extend((
+            f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="files[{i}]"; '
+            f'filename="{item.name}"\r\nContent-Type: {mime}\r\n\r\n'.encode(), item.data,
+        ))
+    parts.append(f'\r\n--{boundary}--\r\n'.encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
 def post_to_discord(
     *, webhook_url: str, content: str, embeds: list[dict[str, Any]] | None = None,
-    attachment: assets.Attachment | None = None,
+    attachments: list[assets.Attachment] | None = None,
 ) -> dict[str, Any]:
     # Never allow release copy or commit subjects to ping channel members.
     payload: dict[str, Any] = {"content": content, "allowed_mentions": {"parse": []}}
     if embeds:
         payload["embeds"] = embeds
-    if attachment:
-        data, mime = multipart(payload, attachment)
+    if attachments:
+        data, mime = multipart(payload, attachments)
     else:
         data, mime = json.dumps(payload).encode("utf-8"), "application/json"
     request = urllib.request.Request(
@@ -351,12 +391,12 @@ def post_to_discord(
     except urllib.error.HTTPError as error:
         # Only an explicit rejection permits a fresh request. A timeout or
         # server error might follow a successful post. Never replay those.
-        if not (attachment or embeds) or error.code not in (400, 403, 413):
+        if not (attachments or embeds) or error.code not in (400, 403, 413):
             raise
         error.close()
         print("Discord rejected the release media. Sending text only.", file=sys.stderr)
         return post_to_discord(webhook_url=webhook_url, content=content)
-    if not result.get("id"):
+    if not isinstance(result, dict) or not result.get("id"):
         raise RuntimeError("Discord accepted the webhook but returned no message id")
     return result
 
@@ -388,7 +428,7 @@ def merged_gallery(previous: Any, embeds: list[dict[str, Any]]) -> list[dict[str
             changed = True
         merged.append(card)
     merged.extend(pending.values())
-    if len(merged) > 10:
+    if len(merged) > MAX_EMBEDS:
         raise RuntimeError("Not enough room for all reviewed comparisons")
     return merged if changed or pending else None
 
@@ -546,7 +586,8 @@ def announce_release(
             webhook_url=webhook_url, content=content, **announcement_media(repository, tag, release),
         )
         message_id = str(message["id"])
-    print(f"{'Updated' if editing else 'Posted'} {tag} on Discord as message {message_id}")
+    receipt = f" as message {message_id}" if re.fullmatch(r"[0-9]{1,22}", message_id) else ""
+    print(f"{'Updated' if editing else 'Posted'} {tag} on Discord{receipt}")
 
     # Re-fetch immediately before patching so an edit made while the Discord
     # request was in flight is not overwritten with the initially fetched body.
@@ -561,7 +602,7 @@ def announce_release(
         # A marker write failure must not turn a successful public post into a
         # failed workflow that an operator is likely to rerun and duplicate.
         print(
-            f"::warning::Discord post succeeded, but the release marker failed: {error}",
+            f"::warning::Discord post succeeded, but the release marker failed ({type(error).__name__}).",
             file=sys.stderr,
         )
     return message_id
@@ -581,8 +622,8 @@ def main() -> int:
             release = fetch_release(repository=repository, tag=tag, token=token)
             print(release_message(repository=repository, tag=tag, release=release, token=token))
             if not args.edit_message_id and (media := announcement_media(repository, tag, release)):
-                if "attachment" in media:
-                    media = {"attachments": [media["attachment"].metadata()]}
+                if "attachments" in media:
+                    media["attachments"] = [item.metadata(i) for i, item in enumerate(media["attachments"])]
                 print(json.dumps(media, ensure_ascii=False, indent=2))
             return 0
         webhook_url = required(os.environ.get("DISCORD_RELEASE_WEBHOOK"), "DISCORD_RELEASE_WEBHOOK")
@@ -604,11 +645,13 @@ def main() -> int:
         )
         return 0
     except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", errors="replace")
-        print(f"HTTP {error.code} while announcing {tag}: {detail}", file=sys.stderr)
+        # Neither error bodies nor transport diagnostics are safe to print:
+        # both can echo the webhook URL, including its token.
+        error.close()
+        print(f"HTTP {error.code} while announcing {tag}.", file=sys.stderr)
         return 1
-    except (RuntimeError, urllib.error.URLError) as error:
-        print(f"Could not announce {tag}: {error}", file=sys.stderr)
+    except (RuntimeError, OSError, http.client.HTTPException, ValueError) as error:
+        print(f"Could not confirm {tag} announcement ({type(error).__name__}). Check before retrying.", file=sys.stderr)
         return 1
 
 

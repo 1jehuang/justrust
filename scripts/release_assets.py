@@ -15,7 +15,13 @@ API = f'https://api.github.com/repos/{REPOSITORY}'
 WEB = f'https://github.com/{REPOSITORY}/releases'
 STABLE_TAG = re.compile(r'v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}')
 PNG, MP4 = 'justrust-update.png', 'justrust-update.mp4'
+MIME = {PNG: 'image/png', MP4: 'video/mp4'}
 MAX_BYTES = 8 * 1024 * 1024
+VIDEO_LABELS = {
+    'Watch the scaled race (5 s, MP4)': 'Scaled race (5 s)',
+    'Watch the scaled race (10 s, MP4)': 'Scaled race (10 s)',
+    'Watch the illustrated update (10 s, MP4)': 'Illustrated update (10 s)',
+}
 VISUAL = '<!-- justrust-visual:'
 BLOCK = re.compile(r'<!-- justrust-visual:start -->.*?<!-- justrust-visual:end -->', re.DOTALL)
 
@@ -80,17 +86,48 @@ def missing_assets(digests: dict[str, str], files: dict[str, bytes]) -> list[str
     return [name for name in files if name not in digests]
 
 
+def _check_upload(name: str, data: bytes) -> None:
+    if (type(name) is not str or name not in MIME
+            or not isinstance(data, bytes) or not 0 < len(data) <= MAX_BYTES):
+        raise ValueError('Invalid release attachment name or size')
+
+
 class Attachment(NamedTuple):
     name: str
     description: str
     data: bytes
 
-    def metadata(self):
-        return {'id': 0, 'filename': self.name, 'description': self.description}
+    def metadata(self, index: int = 0) -> dict:
+        _check_upload(self.name, self.data)
+        if (not isinstance(self.description, str) or not self.description.strip()
+                or len(self.description.encode('utf-16-le')) > 1024 * 2):
+            raise ValueError('Invalid release attachment description')
+        return {'id': index, 'filename': self.name, 'description': self.description}
+
+
+def native_media(alt: str, video_label: str, files: dict[str, bytes]) -> dict:
+    """Keep a verified clip playable and show its poster as a full-width image."""
+    if (not isinstance(alt, str) or not alt.strip() or len(alt.encode('utf-16-le')) > 900 * 2
+            or re.search(r'[\[\]\x00-\x1f<>@]', alt)):
+        raise ValueError('Invalid release poster description')
+    if ((video_label != '' and video_label not in VIDEO_LABELS.values())
+            or not isinstance(files, dict) or set(files) != ({PNG, MP4} if video_label else {PNG})):
+        raise ValueError('Release files do not match the video label')
+    for name, data in files.items():
+        _check_upload(name, data)
+    attachments = []
+    if video_label:
+        attachments.append(Attachment(MP4, f'{video_label}. {alt}', files[MP4]))
+    attachments.append(Attachment(PNG, alt, files[PNG]))
+    title = 'Measured results' if video_label.startswith('Scaled race (') else 'What changed'
+    return {
+        'attachments': attachments,
+        'embeds': [{'title': title, 'image': {'url': f'attachment://{PNG}'}}],
+    }
 
 
 def discord_media(repository: str, tag: str, release: dict, directory: str | None) -> dict:
-    """Send one full-size native clip or still. Already published media can also be linked."""
+    """Use same-run verified files, or canonical links when no local render is available."""
     if repository != REPOSITORY or not public_release(tag, release):
         return {}
     body = (release['body'] or '').replace('\r\n', '\n')
@@ -102,20 +139,22 @@ def discord_media(repository: str, tag: str, release: dict, directory: str | Non
     base = f'{WEB}/download/{tag}'
     poster = f'{base}/{PNG}'
     movie = f'{base}/{MP4}'
-    alt = re.search(rf'^!\[(justrust {re.escape(tag)}\. [^\[\]\r\n<>@]+)\]\({re.escape(poster)}\)$', block, re.M)
-    if (not alt or len(alt[1]) > 900 or PNG not in digests
-            or (MP4 in digests) != (f']({movie})' in block)):
+    alts = re.findall(rf'^!\[(justrust {re.escape(tag)}\. [^\[\]\r\n<>@]+)\]\({re.escape(poster)}\)$', block, re.M)
+    titles = re.findall(rf'\[([^\[\]\r\n]*)\]\({re.escape(movie)}\)', block)
+    if (len(alts) != 1 or len(alts[0]) > 900 or PNG not in digests
+            or len(titles) != int(MP4 in digests) or block.count(movie) != len(titles)
+            or (titles and titles[0] not in VIDEO_LABELS)):
         return {}
     if directory and Path(directory).exists():
         local, files = rendered_files(Path(directory))
-        if block != local or missing_assets(digests, files):
+        if (block != local or missing_assets(digests, files)
+                or any(item['size'] != len(files[item['name']]) for item in release['assets']
+                       if item['name'] in files)):
             raise RuntimeError('Release visuals changed before the announcement')
-        name = MP4 if MP4 in files else PNG
-        description = ('Scaled race (10 s). ' if name == MP4 else '') + alt[1]
-        return {'attachment': Attachment(name, description, files[name])}
+        return native_media(alts[0], VIDEO_LABELS[titles[0]] if titles else '', files)
     # A read-only preview or a resumed announcement has no local render. Do
     # not fetch binaries with credentials or forward any URL from release prose.
     card = {'image': {'url': poster}, 'url': release['html_url'], 'title': f'justrust {tag}'}
-    if MP4 in digests:
-        card.update(title='Watch the scaled race (10 s, MP4)', url=movie)
+    if titles:
+        card.update(title=titles[0], url=movie)
     return {'embeds': [card]}
