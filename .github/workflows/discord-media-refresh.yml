@@ -1,0 +1,93 @@
+name: Review JustRust Discord media
+run-name: ${{ inputs.mode }} JustRust media for ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Previously announced release with a reviewed visual recipe
+        type: choice
+        required: true
+        options: [v0.1.131, v0.1.132, v0.1.133]
+      mode:
+        description: Preview first. Apply edits only the recorded message in place.
+        type: choice
+        options: [preview, apply]
+        default: preview
+        required: true
+      review_sha256:
+        description: For apply only, SHA-256 of the reviewed preview's review.json
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+# Also serialize with the ordinary announcement and text editor.
+concurrency:
+  group: justrust-discord-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  media:
+    if: >-
+      github.repository == '1jehuang/justrust' && github.ref == 'refs/heads/stable' &&
+      github.event.repository.default_branch == 'stable' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TAG: ${{ inputs.tag }}
+      MODE: ${{ inputs.mode }}
+      APPROVAL: ${{ inputs.review_sha256 }}
+    steps:
+      - name: Check review intent
+        run: |
+          [[ "$TAG" =~ ^v0\.1\.13[123]$ ]]
+          [[ ( "$MODE" == preview && -z "$APPROVAL" ) || ( "$MODE" == apply && "$APPROVAL" =~ ^[0-9a-f]{64}$ ) ]]
+      # Use this stable dispatch's exact code, never a historical tag or a downloaded artifact.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows
+            scripts
+            changelog/visuals
+            assets
+      - name: Test renderer and delivery without credentials
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-pil ffmpeg
+          /usr/bin/python3 -c 'from PIL import Image'
+          ffmpeg -hide_banner -h encoder=libx264 | grep '^Encoder libx264 '
+          /usr/bin/python3 -m unittest scripts.test_release_metrics scripts.test_release_visuals \
+            scripts.test_publish_release_visuals scripts.test_release_media scripts.test_post_discord_release \
+            scripts.test_discord_media_edit scripts.test_refresh_discord_media
+      - name: Rebuild exact review from public release and trusted source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          /usr/bin/python3 scripts/refresh_discord_media.py --tag "$TAG" --output "$RUNNER_TEMP/review"
+          cd "$RUNNER_TEMP/review"
+          sha256sum review.json justrust-update.png justrust-update.mp4
+          if [[ "$MODE" == apply ]]; then
+            printf '%s  review.json\n' "$APPROVAL" | sha256sum --check --strict -
+          fi
+      - name: Provide preview for inspection
+        if: inputs.mode == 'preview'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: justrust-discord-${{ inputs.tag }}
+          path: |
+            ${{ runner.temp }}/review/review.json
+            ${{ runner.temp }}/review/justrust-update.png
+            ${{ runner.temp }}/review/justrust-update.mp4
+          if-no-files-found: error
+          retention-days: 7
+      - name: Edit the recorded message and verify readback
+        if: inputs.mode == 'apply' && inputs.review_sha256 != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+        run: |
+          /usr/bin/python3 scripts/refresh_discord_media.py --tag "$TAG" --output "$RUNNER_TEMP/review" --apply "$APPROVAL"

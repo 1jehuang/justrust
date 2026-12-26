@@ -129,9 +129,13 @@ and ties too. Keep hosted-service and toolchain changes separate. A focused test
 does not establish an overall speedup.
 
 Follow `../jcode-website/tools/changelog/PERFORMANCE.md` and its `performance.py`
-tool to review the `justrust` update and cards for that exact tag. Discord uses
-the published cards or keeps the usual text. The notification workflow checks
-out the trusted **default branch**, so local `stable` changes alone do not enable it.
+tool to review the `justrust` update and cards for that exact tag. On first
+publication, the [release visuals workflow](../changelog/visuals/README.md)
+turns usable client highlights into a ten-second illustrated clip and a still
+poster in the same Discord announcement. A reviewed walkthrough or benchmark
+can replace the generic illustration. Comparison cards follow the poster.
+Rendering failures do not block text. The notifier checks out the trusted
+**default branch**, so push recipe changes to `stable` before tagging.
 
 If cards arrive later, preview with a read-only `GH_TOKEN` and `$TAG` set to the
 exact release. The second command requires `DISCORD_RELEASE_WEBHOOK` and **edits

@@ -98,6 +98,39 @@ published assets. Text edits leave media alone. If delivery is uncertain,
 inspect the channel and the release receipt before retrying. Use the existing
 message ID to edit a delivered post instead of sending another one.
 
+### Add media to an existing announcement
+
+Use the separate [Discord media review workflow](../../.github/workflows/discord-media-refresh.yml)
+on `stable`, **not** a rerun of the announcement workflow. It only handles the
+reviewed text-only v0.1.131 and v0.1.132 posts and the original v0.1.133 race.
+It does not publish assets to GitHub releases, edit their notes or send new messages.
+
+1. Dispatch **preview** for one tag. Inspect the MP4, PNG and `review.json` from
+   that run's artifact. Check the existing text, channel, message, cited change
+   and which files will be uploaded or retained. The preview has no webhook.
+2. Dispatch **apply** on the same `stable` commit with the SHA-256 of that exact
+   `review.json` (not the zip). The workflow rebuilds the preview from trusted
+   sources. It never executes or publishes files uploaded by an operator.
+
+```sh
+tag=v0.1.132
+gh workflow run discord-media-refresh.yml --ref stable -f tag="$tag" -f mode=preview
+# After the preview succeeds, use its run ID and review all three files.
+gh run download "$PREVIEW_RUN" -n "justrust-discord-$tag" -D "$review/$tag"
+sha256sum "$review/$tag"/review.json "$review/$tag"/justrust-update.*
+# Only after approval, enter the reviewed manifest digest as REVIEW_SHA256.
+gh workflow run discord-media-refresh.yml --ref stable -f tag="$tag" -f mode=apply \
+  -f review_sha256="$REVIEW_SHA256"
+```
+
+The historical race uses the published **five-second** video and PNG, verified
+against GitHub's digests. Only the PNG is uploaded. Discord retains the video
+by attachment ID. For every edit the webhook must own the recorded message in
+Jcode `#release-notes` and its complete text must still match. The editor never
+sends content or enables mentions. A fresh read checks the result. An already
+complete message is a no-op. On any ambiguous error inspect the original post
+first. Do not retry an uncertain write or use the normal notifier to backfill.
+
 ## Artwork
 
 The header is a grayscale crop of Jcode's `public/posters/gear.png`. The racers
