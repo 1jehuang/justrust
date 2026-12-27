@@ -346,7 +346,7 @@ fn copy_run_recipe_reconstructs_exactly_and_rejects_a_changed_base_before_instal
     bytes.splice(40_000..40_000, [7, 9, 11]);
     bytes[90_000] ^= 0x81;
     std::fs::write(&new, &bytes).unwrap();
-    prediction::compress_v2(&old, &new, bytes.len() as u64, &wire).unwrap();
+    prediction::compress_v2(&old, &new, bytes.len() as u64, &wire, prediction::MAX).unwrap();
     let mut data = std::fs::read(&wire).unwrap();
     // Four of thirteen blocks are unchanged at their old place: not sent.
     assert!(data.len() < 80_000, "{}", data.len());
@@ -421,7 +421,7 @@ fn return_cost_of_a_real_pair() {
             if version == 1 {
                 prediction::compress(old, new, size, &wire).unwrap();
             } else {
-                prediction::compress_v2(old, new, size, &wire).unwrap();
+                prediction::compress_v2(old, new, size, &wire, prediction::MAX).unwrap();
             }
             let encode = t.elapsed().as_secs_f64();
             let data = std::fs::read(&wire).unwrap();
@@ -457,6 +457,8 @@ fn legacy_request_and_frame_do_not_negotiate_prediction() {
             .unwrap();
     assert!(!req.prediction_v1);
     assert!(!req.stream_full_v1);
+    assert!(!req.large_prediction_v2);
+    assert_eq!(req.v2_limit(), prediction::MAX);
     let frame: Frame = serde_json::from_str(
         r#"{"t":"File","name":"x","id":"i","mode":420,"size":1,"patch":true,"len":1}"#,
     )
@@ -469,6 +471,18 @@ fn legacy_request_and_frame_do_not_negotiate_prediction() {
             ..
         }
     ));
+}
+
+#[test]
+fn large_artifact_recipes_require_both_capabilities() {
+    let mut req: Request =
+        serde_json::from_str(r#"{"cwd":"/p","args":[],"start":0,"have":[],"prediction_v2":true}"#)
+            .unwrap();
+    assert_eq!(req.v2_limit(), 512 << 20);
+    req.large_prediction_v2 = true;
+    assert_eq!(req.v2_limit(), 1 << 30);
+    req.prediction_v2 = false;
+    assert_eq!(req.v2_limit(), 512 << 20);
 }
 
 #[cfg(unix)]
@@ -868,6 +882,7 @@ impl Fixture {
             test_run: None,
             prediction_v1: false,
             prediction_v2: false,
+            large_prediction_v2: false,
             anchors: false,
             stream_full_v1: false,
         };

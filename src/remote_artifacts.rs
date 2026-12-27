@@ -76,6 +76,20 @@ struct Request {
     /// and checks the digest against the file it wrote, read back.
     #[serde(default)]
     prediction_v2: bool,
+    /// The original v2 decoder rejects files above 512 MiB. Never send it
+    /// a larger result (or ask it to read a larger basis).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    large_prediction_v2: bool,
+}
+
+impl Request {
+    fn v2_limit(&self) -> u64 {
+        if self.large_prediction_v2 && self.prediction_v2 {
+            prediction::MAX_V2
+        } else {
+            prediction::MAX
+        }
+    }
 }
 
 /// An artifact the client already has.
@@ -996,12 +1010,20 @@ fn produce_files(
         };
         // Older zstd versions and memory-constrained hosts keep the existing
         // compatible encoder. No frame is emitted until compression succeeds.
-        let predictable = enough_memory && req.prediction_v1 && m.len() <= prediction::MAX;
+        let predictable = enough_memory && req.prediction_v1;
+        let v2_limit = if m.len() <= prediction::MAX {
+            prediction::MAX
+        } else {
+            req.v2_limit()
+        };
         let predicted_v2 = predictable
             && req.prediction_v2
-            && prediction::compress_v2(&sent, &snap, m.len(), &zst).is_ok();
+            && m.len() <= v2_limit
+            && (m.len() <= prediction::MAX || prediction::is_elf(&snap))
+            && prediction::compress_v2(&sent, &snap, m.len(), &zst, v2_limit).is_ok();
         let predicted = !predicted_v2
             && predictable
+            && m.len() <= prediction::MAX
             && prediction::compress(&sent, &snap, m.len(), &zst).is_ok();
         if !predicted && !predicted_v2 && !encode(dense)? && (!dense || !encode(false)?) {
             bail!("zstd failed on {name}");
@@ -1600,8 +1622,9 @@ fn apply_frame(
         let mut frame = (&mut input).take(len);
         // The whole-file digest check of a version 2 recipe is verification.
         let mut checked = 0.0;
-        if let Some(Basis::PredictedV2(old)) = from {
-            checked = prediction::expand_v2(old, size, frame, file)
+        if let Some(Basis::PredictedV2(path)) = from {
+            let old = std::fs::File::open(path).context("reading artifact basis (delta)")?;
+            checked = prediction::expand_v2(&old, size, frame, file)
                 .context("could not decode artifact (delta)")?;
         } else if let Some(Basis::Predicted(old)) = from {
             prediction::expand(old, size, frame, file)
@@ -1956,6 +1979,7 @@ fn fetch_inner(
         prediction_v1: !force_full
             && crate::procfs::meminfo().is_some_and(|mem| mem.available_mb >= 1024),
         prediction_v2: !force_full,
+        large_prediction_v2: !force_full && test_run.is_none() && cfg!(target_os = "linux"),
         stream_full_v1: true,
         anchors: !force_full,
     };
@@ -2108,7 +2132,7 @@ fn fetch_inner(
                     if (prediction_v1 || prediction_v2)
                         && ((prediction_v1 && prediction_v2)
                             || !(if prediction_v2 {
-                                req.prediction_v2
+                                req.prediction_v2 && size <= req.v2_limit()
                             } else {
                                 req.prediction_v1
                             })
@@ -2923,6 +2947,7 @@ mod tests {
                 test_run: None,
                 prediction_v1: false,
                 prediction_v2: false,
+                large_prediction_v2: false,
                 anchors: true,
                 stream_full_v1: false,
             };
@@ -3019,6 +3044,7 @@ mod tests {
             stream_full_v1: false,
             prediction_v1: false,
             prediction_v2: false,
+            large_prediction_v2: false,
         };
         let run = |names: &[&str], req: &Request, mixed: bool| {
             let scratch = TestScratch::new(&root.0).unwrap();
@@ -3135,6 +3161,7 @@ mod tests {
             test_run: None,
             prediction_v1: false,
             prediction_v2: false,
+            large_prediction_v2: false,
             anchors: true,
             stream_full_v1: false,
         };

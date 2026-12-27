@@ -12,12 +12,15 @@ mod unwind;
 
 const BLOCK: usize = 8192;
 const LITERAL: u32 = u32::MAX;
+// v1 and older v2 receivers both require the original limit.
 pub(super) const MAX: u64 = 512 << 20;
+pub(super) const MAX_V2: u64 = 1 << 30;
 
 pub(super) fn medium_elf(path: &Path, size: u64) -> bool {
-    if !((16 << 20)..(256 << 20)).contains(&size) {
-        return false;
-    }
+    ((16 << 20)..(256 << 20)).contains(&size) && is_elf(path)
+}
+
+pub(super) fn is_elf(path: &Path) -> bool {
     let mut magic = [0; 4];
     File::open(path)
         .and_then(|mut f| f.read_exact(&mut magic))
@@ -255,23 +258,19 @@ fn aligned(basis: &[u8], block: &[u8], pos: usize, shift: i64) -> Option<usize> 
 
 fn encode_v2(
     basis: &[u8],
-    new: &[u8],
+    chunks: impl IntoIterator<Item = impl AsRef<[u8]>>,
     mut out: impl Write,
     hints: Option<&unwind::Unwind>,
 ) -> Result<()> {
-    ensure!(
-        new.len() as u64 <= MAX && basis.len() as u64 <= MAX,
-        "oversized prediction"
-    );
-    // Built on the first block that has moved: an unchanged layout never
-    // pays for 16 MB of random writes.
+    ensure!(basis.len() as u64 <= MAX_V2, "oversized prediction");
+    // An unchanged file never pays for the index (up to 64 MiB).
     let mut index: Option<(u32, Vec<u32>)> = None;
     let mut previous_shift = 0i64;
     let mut referenced = 0;
     // An open run of blocks equal to the basis: (source, length).
     let mut run: Option<(usize, usize)> = None;
     let mut residual = [0u8; BLOCK];
-    for (pos, block) in (0..).step_by(BLOCK).zip(new.chunks(BLOCK)) {
+    let mut encode_block = |pos: usize, block: &[u8]| -> Result<()> {
         let len = block.len();
         if let Some(at) = aligned(basis, block, pos, previous_shift) {
             referenced += len;
@@ -316,6 +315,18 @@ fn encode_v2(
         if pos + len == 8 * 1024 * 1024 && referenced < 2 * 1024 * 1024 {
             bail!("insufficient aligned basis matches");
         }
+        Ok(())
+    };
+    let mut pos = 0usize;
+    for chunk in chunks {
+        let chunk = chunk.as_ref();
+        // Only the final block may be short. Runs and shifts span chunks.
+        ensure!(pos.is_multiple_of(BLOCK), "partial prediction block");
+        ensure!(chunk.len() <= MAX_V2 as usize - pos, "oversized prediction");
+        for block in chunk.chunks(BLOCK) {
+            encode_block(pos, block)?;
+            pos += block.len();
+        }
     }
     copy_record(&mut out, run)?;
     Ok(())
@@ -347,76 +358,143 @@ fn basis_index(basis: &[u8]) -> Result<(u32, Vec<u32>)> {
     Ok((bits, table))
 }
 
-fn read_exactly(path: &Path, size: Option<u64>) -> Result<Vec<u8>> {
-    let mut f = File::open(path)?;
+fn v2_len(f: &File, limit: u64) -> Result<u64> {
     let metadata = f.metadata()?;
     ensure!(metadata.is_file(), "delta input is not a regular file");
     let len = metadata.len();
-    ensure!(len <= MAX, "oversized delta input");
-    ensure!(size.is_none_or(|s| s == len), "delta input changed size");
+    ensure!(len <= limit.min(MAX_V2), "oversized delta input");
+    Ok(len)
+}
+
+fn read_exactly(f: impl Read, len: u64) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     data.try_reserve_exact(len as usize + 1)?;
     // One byte past the end shows a file that grew while being read.
-    (&mut f).take(len + 1).read_to_end(&mut data)?;
+    f.take(len + 1).read_to_end(&mut data)?;
     ensure!(data.len() as u64 == len, "delta input changed size");
     Ok(data)
 }
 
-/// Machine side of version 2. The digest is of the whole new file.
-pub(super) fn compress_v2(old: &Path, new: &Path, size: u64, compressed: &Path) -> Result<()> {
-    let (basis, new) = std::thread::scope(|scope| {
-        let basis = scope.spawn(|| read_exactly(old, None));
-        let new = read_exactly(new, Some(size));
-        (basis.join(), new)
-    });
-    let basis = basis.map_err(|_| anyhow::anyhow!("basis reader failed"))??;
+const V2_CHUNK: usize = 1 << 20;
+
+// Hash the very bytes given to the encoder, not a second read of a possibly
+// mutable file. At most three chunks are live: reading, queued and encoding.
+fn stream_v2(
+    basis: &[u8],
+    mut input: impl Read + Send,
+    size: u64,
+    mut out: impl Write,
+    hints: Option<&unwind::Unwind>,
+) -> Result<()> {
+    ensure!(size <= MAX_V2, "oversized prediction");
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let reader = std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
+            let mut hash = Sha256::new();
+            for pos in (0..size).step_by(V2_CHUNK) {
+                let len = (size - pos).min(V2_CHUNK as u64);
+                let chunk = read_exactly((&mut input).take(len), len)?;
+                hash.update(&chunk);
+                ensure!(tx.send(chunk).is_ok(), "prediction encoder stopped");
+            }
+            ensure!(input.read(&mut [0])? == 0, "artifact grew");
+            Ok(hash.finalize())
+        })?;
+        // On early rejection drop the receiver before joining the reader.
+        let encoded = encode_v2(basis, rx, &mut out, hints);
+        let digest = reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("prediction reader failed"))?;
+        encoded?;
+        out.write_all(&digest?)?;
+        Ok(())
+    })
+}
+
+/// Machine side of version 2. The peer's limit applies to both files.
+pub(super) fn compress_v2(
+    old: &Path,
+    new: &Path,
+    size: u64,
+    compressed: &Path,
+    limit: u64,
+) -> Result<()> {
+    ensure!(size <= limit.min(MAX_V2), "oversized prediction");
+    let old = File::open(old)?;
+    let old_len = v2_len(&old, limit)?;
+    let mut new = File::open(new)?;
+    ensure!(v2_len(&new, limit)? == size, "delta input changed size");
+    if size > MAX || old_len > MAX {
+        // Keep just the random-access basis, at most a 64 MiB index and a
+        // bounded set of buffers. Also cap zstd workers on very wide hosts.
+        let basis = read_exactly(old, old_len)?;
+        let hints = unwind::Unwind::detect(&basis, &mut new, size as usize);
+        new.rewind()?;
+        return zstd_v2(compressed, "-T8", |out| {
+            stream_v2(&basis, new, size, out, hints.as_ref())
+        });
+    }
+    let basis = std::thread::Builder::new().spawn(move || read_exactly(old, old_len))?;
+    let new = read_exactly(new, size);
+    let basis = basis
+        .join()
+        .map_err(|_| anyhow::anyhow!("basis reader failed"))??;
     let new = new?;
     let hints = unwind::Unwind::detect(&basis, &mut std::io::Cursor::new(&new[..]), new.len());
+    zstd_v2(compressed, "-T0", |out| {
+        std::thread::scope(|scope| {
+            let digest =
+                std::thread::Builder::new().spawn_scoped(scope, || Sha256::digest(&new))?;
+            let encoded = encode_v2(&basis, [&new], &mut *out, hints.as_ref());
+            let digest = digest
+                .join()
+                .map_err(|_| anyhow::anyhow!("digest worker failed"))?;
+            encoded?;
+            out.write_all(&digest)?;
+            Ok(())
+        })
+    })
+}
+
+fn zstd_v2(
+    compressed: &Path,
+    workers: &str,
+    encode: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
     let mut child = Command::new("zstd")
-        .args(["-q", "-f", "-7", "-T0", "-", "-o"])
+        .args(["-q", "-f", "-7", workers, "-", "-o"])
         .arg(compressed)
         .stdin(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()?;
     let stdin = child.stdin.take().context("zstd stdin")?;
-    // SHA-256 is one core's work for the whole file: run it beside the encoder.
-    let res = std::thread::scope(|scope| -> Result<()> {
-        let digest = scope.spawn(|| Sha256::digest(&new));
-        let mut out = std::io::BufWriter::with_capacity(1 << 20, stdin);
-        let encoded = encode_v2(&basis, &new, &mut out, hints.as_ref());
-        let digest = digest
-            .join()
-            .map_err(|_| anyhow::anyhow!("digest worker failed"))?;
-        encoded?;
-        out.write_all(&digest)?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, stdin);
+    let res = encode(&mut out).and_then(|()| {
         out.flush()?;
         Ok(())
     });
     if res.is_err() {
         let _ = child.kill();
     }
+    drop(out);
     let status = child.wait()?;
     res?;
     ensure!(status.success(), "prediction compression failed");
     Ok(())
 }
 
-/// Apply a version 2 recipe to `old`, writing `tmp` (which must not exist).
+/// Apply a version 2 recipe to an open basis, writing the staged output.
 /// Returns the seconds spent on the final check: the digest the machine
 /// computed over its file must be the digest of `tmp` as read back.
 pub(super) fn expand_v2<R: Read>(
-    old: &Path,
+    basis: &File,
     size: u64,
     mut frame: std::io::Take<R>,
     mut output: File,
 ) -> Result<f64> {
-    ensure!(size <= MAX, "oversized prediction");
-    let basis = File::open(old)?;
-    ensure!(
-        basis.metadata()?.is_file(),
-        "delta basis is not a regular file"
-    );
+    ensure!(size <= MAX_V2, "oversized prediction");
     let decoder = zstd::Decoder::new(&mut frame)?;
-    let expected = decode_v2(&basis, size, BufReader::new(decoder), &output)?;
+    let expected = decode_v2(basis, size, BufReader::new(decoder), &output)?;
     ensure!(frame.limit() == 0, "truncated prediction frame");
     // End to end: hash what is in the file now, not what was meant to go in.
     let checking = std::time::Instant::now();
@@ -427,6 +505,7 @@ pub(super) fn expand_v2<R: Read>(
     );
     let mut hash = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
+    let mut output = output.take(size + 1);
     loop {
         let n = output.read(&mut buffer)?;
         if n == 0 {
@@ -434,6 +513,7 @@ pub(super) fn expand_v2<R: Read>(
         }
         hash.update(&buffer[..n]);
     }
+    ensure!(output.limit() == 1, "reconstructed artifact size mismatch");
     ensure!(
         hash.finalize()[..] == expected,
         "reconstructed artifact checksum mismatch"
@@ -444,6 +524,7 @@ pub(super) fn expand_v2<R: Read>(
 /// Writes the output and returns the digest the recipe ends with. Every
 /// range is checked against the basis as it is now and the declared size.
 fn decode_v2(basis: &File, size: u64, mut input: impl Read, mut output: &File) -> Result<[u8; 32]> {
+    let basis_len = v2_len(basis, MAX_V2)?;
     let mut basis = basis;
     let mut block = [0u8; BLOCK];
     let mut old = [0u8; BLOCK];
@@ -456,10 +537,17 @@ fn decode_v2(basis: &File, size: u64, mut input: impl Read, mut output: &File) -
             COPY => {
                 let mut words = [0; 8];
                 input.read_exact(&mut words)?;
-                let source = u32::from_le_bytes(words[..4].try_into().unwrap());
+                let source = u64::from(u32::from_le_bytes(words[..4].try_into().unwrap()));
                 let run = u64::from(u32::from_le_bytes(words[4..].try_into().unwrap()));
                 ensure!(run > 0 && run <= size - pos, "delta range overflow");
-                basis.seek(std::io::SeekFrom::Start(source.into()))?;
+                // Apart from the final block every record advances by at
+                // least BLOCK bytes. Don't accept a byte-at-a-time recipe.
+                ensure!(
+                    run == size - pos || run.is_multiple_of(BLOCK as u64),
+                    "partial copy run"
+                );
+                ensure!(source + run <= basis_len, "delta basis out of bounds");
+                basis.seek(std::io::SeekFrom::Start(source))?;
                 // File to file: the kernel copies, or shares extents, without
                 // the bytes passing through this process.
                 let copied = std::io::copy(&mut basis.take(run), &mut output)?;
@@ -469,9 +557,14 @@ fn decode_v2(basis: &File, size: u64, mut input: impl Read, mut output: &File) -
             RESIDUAL => {
                 let mut source = [0; 4];
                 input.read_exact(&mut source)?;
+                let source = u64::from(u32::from_le_bytes(source));
+                ensure!(
+                    source + len as u64 <= basis_len,
+                    "delta basis out of bounds"
+                );
                 let (block, old) = (&mut block[..len], &mut old[..len]);
                 input.read_exact(block)?;
-                basis.seek(std::io::SeekFrom::Start(u32::from_le_bytes(source).into()))?;
+                basis.seek(std::io::SeekFrom::Start(source))?;
                 basis.read_exact(old).context("delta basis out of bounds")?;
                 for (v, &b) in block.iter_mut().zip(&*old) {
                     *v = v.wrapping_add(b);
@@ -505,7 +598,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut recipe = Vec::new();
-        encode_v2(old, new, &mut recipe, None).unwrap();
+        encode_v2(old, [new], &mut recipe, None).unwrap();
         let sent = recipe.clone();
         recipe.extend_from_slice(&Sha256::digest(new));
         std::fs::write(dir.join("old"), old).unwrap();
@@ -560,6 +653,106 @@ mod tests {
     }
 
     #[test]
+    fn v2_stream_preserves_runs_and_checks_the_exact_input() -> Result<()> {
+        let old = vec![17; 2 * V2_CHUNK + 37];
+        let mut new = old.clone();
+        new[3] ^= 1;
+        new[2 * V2_CHUNK + 3] ^= 2;
+        let mut expected = Vec::new();
+        encode_v2(&old, [&new], &mut expected, None)?;
+        expected.extend_from_slice(&Sha256::digest(&new));
+        let mut recipe = Vec::new();
+        stream_v2(&old, &new[..], new.len() as u64, &mut recipe, None)?;
+        assert_eq!(recipe, expected);
+        // Short, growing, and over-limit streams must not commit a digest.
+        for size in [1, 3, MAX_V2 + 1] {
+            let mut wire = Vec::new();
+            assert!(stream_v2(b"", &b"ab"[..], size, &mut wire, None).is_err());
+            assert!(wire.len() < 32);
+        }
+        // A failed writer must release the blocked reader, not wait on it.
+        let error = stream_v2(b"", std::io::repeat(0), MAX_V2, &mut [][..], None).unwrap_err();
+        assert_eq!(
+            error.downcast::<std::io::Error>()?.kind(),
+            std::io::ErrorKind::WriteZero
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_large_offsets_are_negotiated_bounded_and_verified() -> Result<()> {
+        // A sparse basis exercises the last legal offset without allocating it.
+        let mut old = tempfile::NamedTempFile::new()?;
+        old.seek(std::io::SeekFrom::Start(MAX_V2 - 4))?;
+        old.write_all(b"last")?;
+        let small = tempfile::NamedTempFile::new()?;
+        let wire = tempfile::NamedTempFile::new()?;
+        assert_eq!(MAX, 512 << 20);
+        assert_eq!(MAX_V2, 1 << 30);
+        assert!(compress_v2(old.path(), small.path(), 0, wire.path(), MAX).is_err());
+        assert!(compress_v2(small.path(), old.path(), MAX_V2, wire.path(), MAX).is_err());
+
+        let mut recipe = Vec::new();
+        copy_record(&mut recipe, Some((MAX_V2 as usize - 4, 4)))?;
+        recipe.extend_from_slice(&Sha256::digest(b"last"));
+        let apply = |size, recipe: &[u8]| -> Result<()> {
+            let data = zstd::stream::encode_all(recipe, 1)?;
+            let frame = data.as_slice().take(data.len() as u64);
+            expand_v2(old.as_file(), size, frame, tempfile::tempfile()?)?;
+            Ok(())
+        };
+        apply(4, &recipe)?;
+        let failure = |size, recipe: &[u8]| apply(size, recipe).unwrap_err().to_string();
+        assert!(failure(MAX_V2 + 1, &recipe).contains("oversized"));
+        let mut corrupt = recipe.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(failure(4, &corrupt).contains("checksum"));
+        let mut f = old.reopen()?;
+        f.seek(std::io::SeekFrom::Start(MAX_V2 - 1))?;
+        f.write_all(b"!")?;
+        assert!(failure(4, &recipe).contains("checksum"));
+        f.set_len(MAX_V2 + 1)?;
+        assert!(failure(4, &recipe).contains("oversized"));
+        assert!(compress_v2(old.path(), small.path(), 0, wire.path(), u64::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set JR_V2_OLD and JR_V2_NEW to two builds of the same executable"]
+    fn v2_real_files() -> Result<()> {
+        let old = std::path::PathBuf::from(std::env::var_os("JR_V2_OLD").context("JR_V2_OLD")?);
+        let new = std::path::PathBuf::from(std::env::var_os("JR_V2_NEW").context("JR_V2_NEW")?);
+        let dir = tempfile::tempdir()?;
+        let wire = dir.path().join("wire.zst");
+        let size = new.metadata()?.len();
+        let started = std::time::Instant::now();
+        compress_v2(&old, &new, size, &wire, MAX_V2)?;
+        let encode = started.elapsed().as_secs_f64();
+        let len = wire.metadata()?.len();
+        let frame = File::open(&wire)?.take(len);
+        let mut output = tempfile::tempfile_in(dir.path())?;
+        let started = std::time::Instant::now();
+        let verify = expand_v2(&File::open(&old)?, size, frame, output.try_clone()?)?;
+        let decode = started.elapsed().as_secs_f64() - verify;
+        // Independent byte comparison outside the timed section, still bounded.
+        output.rewind()?;
+        let mut input = File::open(new)?;
+        let (mut a, mut b) = (vec![0; V2_CHUNK], vec![0; V2_CHUNK]);
+        for pos in (0..size).step_by(V2_CHUNK) {
+            let n = (size - pos).min(V2_CHUNK as u64) as usize;
+            input.read_exact(&mut a[..n])?;
+            output.read_exact(&mut b[..n])?;
+            ensure!(a[..n] == b[..n], "mismatch in chunk at {pos}");
+        }
+        eprintln!(
+            "v2 old={} new={size} wire={len} encode={encode:.3}s decode={decode:.3}s verify={verify:.3}s",
+            old.metadata()?.len()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn v2_recipe_never_reads_beyond_basis_or_writes_beyond_declared_size() {
         let dir = std::env::temp_dir().join(format!("jr-recipe2-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -586,6 +779,7 @@ mod tests {
         assert!(run(50, &[copy(60, 50), digest.to_vec()].concat()).is_err());
         assert!(run(50, &[copy(0, 51), digest.to_vec()].concat()).is_err());
         assert!(run(50, &[copy(0, 0), digest.to_vec()].concat()).is_err());
+        assert!(run(50, &[copy(0, 1), copy(1, 49), digest.to_vec()].concat()).is_err());
         assert!(run(50, &[vec![9], digest.to_vec()].concat()).is_err());
         assert!(run(50, &ok[..ok.len() - 1]).is_err());
         assert!(run(50, &[ok.clone(), vec![0]].concat()).is_err());
