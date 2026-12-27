@@ -870,10 +870,17 @@ fn produce_files(
             && sent.is_file();
         // Snapshot first: the build tree may be rewritten under us, and the
         // delta base must be exactly what was sent.
-        let stream_scratch =
-            (scratch.is_none() && stream_full && !patch && m.len() >= stream::MIN_SIZE)
-                .then(|| TestScratch::new(sent_root))
-                .transpose()?;
+        let try_large = scratch.is_none()
+            && stream_full
+            && req.prediction_v1
+            && m.len() > prediction::MAX
+            && m.len() <= req.v2_limit();
+        let stream_scratch = (scratch.is_none()
+            && stream_full
+            && (!patch || try_large)
+            && m.len() >= stream::MIN_SIZE)
+            .then(|| TestScratch::new(sent_root))
+            .transpose()?;
         let snap = scratch.as_ref().or(stream_scratch.as_ref()).map_or_else(
             || sent_root.join(format!("{key}.new")),
             |s| s.0.join(format!("{index}.new")),
@@ -928,11 +935,19 @@ fn produce_files(
             let _ = std::fs::remove_file(&snap);
             continue;
         }
-        let zst = scratch.as_ref().map_or_else(
+        let zst = scratch.as_ref().or(stream_scratch.as_ref()).map_or_else(
             || sent_root.join(format!("{key}.zst")),
             |s| s.0.join(format!("payload-{index}.zst")),
         );
-        let base = (!patch && req.anchors)
+        // A compiler/linker switch can make the previous executable a worse
+        // dictionary than no basis. Don't pay for either the large index or
+        // a dense --patch-from when the same-path layout is unrelated.
+        let unrelated = patch
+            && try_large
+            && prediction::is_elf(&snap)
+            && !prediction::similar_layout(&sent, &snap).unwrap_or(false);
+        patch &= !unrelated;
+        let base = (!patch && !unrelated && req.anchors)
             .then(|| anchor(&streamed, m.len()))
             .flatten();
         let reference = if patch {

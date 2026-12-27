@@ -488,6 +488,57 @@ fn large_artifact_recipes_require_both_capabilities() {
 
 #[cfg(unix)]
 #[test]
+fn unrelated_large_elf_uses_full_stream_even_with_a_same_path_id() -> Result<()> {
+    // Inspect the header before reading the payload. Simulate a disconnect
+    // there to check that the rejected dictionary is not advanced early.
+    use std::os::unix::fs::FileExt;
+    let mut f = Fixture::new("new-layout", b"\x7fELF");
+    let size = prediction::MAX + 1;
+    f.req.prediction_v1 = true;
+    f.req.prediction_v2 = true;
+    f.req.large_prediction_v2 = true;
+    f.req.stream_full_v1 = true;
+    let src = f.remote.join("app");
+    let output = std::fs::File::options().write(true).open(&src)?;
+    output.set_len(size)?;
+    std::fs::File::options()
+        .write(true)
+        .open(&f.saved)?
+        .set_len(size)?;
+    for i in (1..64).step_by(2) {
+        output.write_all_at(&[1; 4096], i * size / 64)?;
+    }
+    let old_id = std::fs::read(&f.id_path)?;
+    let err = produce_files(
+        &f.remote,
+        &f.req,
+        &f.sent,
+        None,
+        candidates(&f.remote),
+        &mut |frame, data| {
+            assert!(matches!(
+                frame,
+                Frame::File {
+                    len: stream::TAG,
+                    patch: false,
+                    base: None,
+                    checkout_v1: false,
+                    ..
+                }
+            ));
+            assert_eq!(data.metadata()?.len(), size);
+            bail!("disconnect after header")
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "disconnect after header");
+    assert_eq!(std::fs::read(&f.id_path)?, old_id);
+    assert_eq!(std::fs::read_dir(&f.sent)?.count(), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 #[ignore = "uses a 256 MiB source and basis to exercise the real encoder-selection threshold"]
 fn large_negotiated_prediction_reaches_verified_install() {
     const SIZE: u64 = 256 << 20;

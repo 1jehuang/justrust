@@ -28,6 +28,43 @@ pub(super) fn is_elf(path: &Path) -> bool {
         && magic == *b"\x7fELF"
 }
 
+/// The same manifests can produce completely different ELF layouts, e.g.
+/// after changing linkers. On a 903 MB example, predicting from the other
+/// layout cost 164 MB vs 155 MB for a full stream. Sample the whole file
+/// before allocating a large basis or building its index. This is a codec
+/// choice only: a match never authorizes a copy or a skipped transfer.
+pub(super) fn similar_layout(old: &Path, new: &Path) -> Result<bool> {
+    let mut old = File::open(old)?;
+    let mut new = File::open(new)?;
+    let (old_len, new_len) = (v2_len(&old, MAX_V2)?, v2_len(&new, MAX_V2)?);
+    if old_len.min(new_len) < 32 << 20 {
+        return Ok(false);
+    }
+    // Search four short anchors around proportional positions. Nearby
+    // builds shared 9-22 of 32 samples, different toolchains only 0-1.
+    let mut window = vec![0; 1 << 20];
+    let mut sample = [0; 4096];
+    let mut hits = 0;
+    for i in (1..64).step_by(2) {
+        old.seek(std::io::SeekFrom::Start(i * old_len / 64 - (1 << 19)))?;
+        new.seek(std::io::SeekFrom::Start(i * new_len / 64))?;
+        old.read_exact(&mut window)?;
+        new.read_exact(&mut sample)?;
+        if sample
+            .as_chunks::<1024>()
+            .0
+            .iter()
+            .any(|s| memchr::memmem::find(&window, &s[..64]).is_some())
+        {
+            hits += 1;
+            if hits == 4 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn read_basis(path: &Path) -> Result<Vec<u8>> {
     read_prefix(path, MAX)
 }
@@ -653,6 +690,31 @@ mod tests {
     }
 
     #[test]
+    fn layout_probe_tolerates_sparse_edits_but_not_just_a_shared_prefix() -> Result<()> {
+        let old = tempfile::NamedTempFile::new()?;
+        let mut new = tempfile::NamedTempFile::new()?;
+        let size = 32 << 20;
+        old.as_file().set_len(size)?;
+        new.as_file().set_len(size)?;
+        // Every sampled block differs, but has useful aligned residuals.
+        for i in (1..64).step_by(2) {
+            new.seek(std::io::SeekFrom::Start(i * size / 64))?;
+            new.write_all(b"changed")?;
+        }
+        assert!(similar_layout(old.path(), new.path())?);
+        // Only the first three windows still match. No large allocation or
+        // digest should be needed to decline this unrelated layout.
+        for i in (7..64).step_by(2) {
+            new.seek(std::io::SeekFrom::Start(i * size / 64))?;
+            new.write_all(&[1; 4096])?;
+        }
+        assert!(!similar_layout(old.path(), new.path())?);
+        old.as_file().set_len(MAX_V2 + 1)?;
+        assert!(similar_layout(old.path(), new.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn v2_stream_preserves_runs_and_checks_the_exact_input() -> Result<()> {
         let old = vec![17; 2 * V2_CHUNK + 37];
         let mut new = old.clone();
@@ -726,6 +788,14 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let wire = dir.path().join("wire.zst");
         let size = new.metadata()?.len();
+        if size > MAX {
+            let started = std::time::Instant::now();
+            let similar = similar_layout(&old, &new)?;
+            eprintln!(
+                "v2 layout match={similar} probe={:.3}s",
+                started.elapsed().as_secs_f64()
+            );
+        }
         let started = std::time::Instant::now();
         compress_v2(&old, &new, size, &wire, MAX_V2)?;
         let encode = started.elapsed().as_secs_f64();

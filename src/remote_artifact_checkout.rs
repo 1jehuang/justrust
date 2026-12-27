@@ -118,6 +118,7 @@ impl Offer {
             || meta.len().abs_diff(size) > size / 8
             || !delta_memory_available(size.max(meta.len()))
             || !prediction::is_elf(&basis)
+            || (size > prediction::MAX && !prediction::similar_layout(&basis, snap).ok()?)
         {
             return None;
         }
@@ -127,7 +128,14 @@ impl Offer {
         prediction::compress_v2(&basis, snap, size, &out, limit).ok()?;
         let file = File::open(out).ok()?;
         let len = file.metadata().ok()?.len();
-        (len < size / 5).then_some((file, len))
+        // Large mobile debug files streamed in full cost ~17% of their
+        // expanded size. Don't ship a near-full recipe after paying to pack it.
+        let budget = if size > prediction::MAX {
+            size / 8
+        } else {
+            size / 5
+        };
+        (len < budget).then_some((file, len))
     }
 }
 
