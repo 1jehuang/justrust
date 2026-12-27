@@ -926,7 +926,9 @@ fn record(
     let out_lock: Arc<Mutex<()>> = Arc::default();
     let mut pool = None;
     if crate::test_runner::wanted(&meta.subcommand, &cargo_args) {
-        if matches!(meta.subcommand.as_str(), "test" | "t") && crate::test_pool::enabled(opts.agent)
+        if matches!(meta.subcommand.as_str(), "test" | "t")
+            && crate::test_pool::enabled(opts.agent)
+            && !direct_tests_only(&cargo_args)
         {
             let sink = Arc::new(PoolSink {
                 lines: lines.clone(),
@@ -1433,6 +1435,117 @@ mod journal_tests {
     use super::*;
 
     #[test]
+    fn only_unconditionally_direct_test_modes_bypass_pool_startup() {
+        let direct =
+            |args: &[&str]| direct_tests_only(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        assert!(direct(&["test", "--lib", "--no-run"]));
+        for flag in ["--nocapture", "--no-capture"] {
+            assert!(direct(&["test", "--test", "api", "--", "filter", flag]));
+            assert!(!direct(&["test", flag]));
+        }
+        assert!(!direct(&["test", "--", "--no-run"]));
+        assert!(!direct(&["test", "--", "--show-output"]));
+    }
+
+    #[test]
+    fn unfiltered_tee_preserves_arbitrary_byte_boundaries() {
+        let mut input = b"\nsmall\n\n\xff\r\n".to_vec();
+        input.extend(vec![b'x'; 256 * 1024]);
+        input.extend_from_slice("\nmore 🦀\npartial".as_bytes());
+        for step in [1, 3, 4096, 65536, input.len()] {
+            let mut pending = Vec::new();
+            let mut expected = input.split(|&b| b == b'\n');
+            for chunk in input.chunks(step) {
+                tee_lines(chunk, &mut pending, |line| {
+                    assert_eq!(Some(line), expected.next())
+                });
+            }
+            assert_eq!(Some(pending.as_slice()), expected.next());
+            assert!(expected.next().is_none());
+        }
+    }
+
+    #[test]
+    fn direct_live_output_flushes_before_next_read_and_journals_hidden_lines() {
+        use std::cell::RefCell;
+        #[derive(Default)]
+        struct Writer {
+            visible: Vec<u8>,
+            flushes: usize,
+        }
+        struct Sink<'a>(&'a RefCell<Writer>);
+        impl Write for Sink<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().visible.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.borrow_mut().flushes += 1;
+                Ok(())
+            }
+        }
+        struct Reader<'a>(&'a RefCell<Writer>, usize);
+        impl Read for Reader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                let bytes: &[u8] = match self.1 {
+                    1 => b"running 1 test\ntest x ... ok\n\x1b[32mhello\x1b[0m\r\nfoo\rbar\ncut \xf0\x9f",
+                    2 => return Err(std::io::ErrorKind::Interrupted.into()),
+                    3 => {
+                        let w = self.0.borrow();
+                        assert_eq!(w.flushes, 1);
+                        assert_eq!(w.visible, b"hello\nfoo\rbar\n");
+                        b"\xa6\x80\n\xffunfinished"
+                    }
+                    _ => b"",
+                };
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("output.jsonl");
+        let lines = Mutex::new(OutputCapture {
+            lines: Vec::new(),
+            journal: crate::log_journal::Journal::new(&log),
+        });
+        let writer = RefCell::new(Writer::default());
+        tee_filtered(
+            Reader(&writer, 0),
+            Sink(&writer),
+            "o",
+            &lines,
+            &Mutex::new(agent_output::Filter::new(true, true, 5)),
+            &Mutex::new(()),
+        );
+        let writer = writer.into_inner();
+        assert_eq!(writer.flushes, 3);
+        assert_eq!(
+            writer.visible,
+            "hello\nfoo\rbar\ncut 🦀\n�unfinished\n".as_bytes()
+        );
+        let mut result = lines.into_inner().unwrap();
+        assert!(result.journal.flush());
+        let journal = std::fs::read_to_string(log).unwrap();
+        let recorded: Vec<_> = journal
+            .lines()
+            .map(|s| serde_json::from_str::<OutputLine>(s).unwrap().l)
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                "running 1 test",
+                "test x ... ok",
+                "hello",
+                "bar",
+                "cut 🦀",
+                "�unfinished"
+            ]
+        );
+        assert_eq!(result.lines.len(), recorded.len());
+    }
+
+    #[test]
     fn failed_journal_keeps_capture_and_atomic_repair_preserves_prefix() {
         let dir = std::env::temp_dir().join(format!(
             "jr-journal-{}-{}",
@@ -1511,6 +1624,41 @@ fn wait_child(child: &mut std::process::Child, job: Option<&crate::sys::Job>) ->
     (u.code, user, sys)
 }
 
+/// No binary can use the pool in these modes. Still install the timing
+/// runner, but don't load and rewrite test history or bind a socket.
+fn direct_tests_only(args: &[OsString]) -> bool {
+    let mut harness = false;
+    for arg in args {
+        if harness {
+            if arg == "--nocapture" || arg == "--no-capture" {
+                return true;
+            }
+        } else if arg == "--" {
+            harness = true;
+        } else if arg == "--no-run" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan each byte once. In particular, never scan a long unfinished line
+/// again or move the rest of a pipe read for each newline it contains.
+fn tee_lines(chunk: &[u8], partial: &mut Vec<u8>, mut emit: impl FnMut(&[u8])) {
+    let mut start = 0;
+    for end in memchr::memchr_iter(b'\n', chunk) {
+        if partial.is_empty() {
+            emit(&chunk[start..end]);
+        } else {
+            partial.extend_from_slice(&chunk[start..end]);
+            emit(partial);
+            partial.clear();
+        }
+        start = end + 1;
+    }
+    partial.extend_from_slice(&chunk[start..]);
+}
+
 fn spawn_tee<R: Read + Send + 'static, W: Write + Send + 'static>(
     mut src: R,
     mut dst: W,
@@ -1538,11 +1686,9 @@ fn spawn_tee<R: Read + Send + 'static, W: Write + Send + 'static>(
                 let _ = dst.flush();
             }
             let t = paths::now();
-            pending.extend_from_slice(&buf[..n]);
-            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
-                let raw: Vec<u8> = pending.drain(..=pos).collect();
-                push_line(&lines, t, stream, &raw[..raw.len() - 1]);
-            }
+            tee_lines(&buf[..n], &mut pending, |raw| {
+                push_line(&lines, t, stream, raw)
+            });
         }
         if !pending.is_empty() {
             push_line(&lines, paths::now(), stream, &pending);
@@ -1553,34 +1699,54 @@ fn spawn_tee<R: Read + Send + 'static, W: Write + Send + 'static>(
 /// Line-buffered tee that only forwards lines the agent filter keeps. Every
 /// line is still recorded.
 fn tee_filtered<R: Read, W: Write>(
-    src: R,
+    mut src: R,
     mut dst: W,
     stream: &str,
     lines: &Mutex<OutputCapture>,
     filter: &Mutex<agent_output::Filter>,
     out_lock: &Mutex<()>,
 ) {
-    use std::io::BufRead;
-    let mut reader = std::io::BufReader::new(src);
-    let mut raw = Vec::new();
+    let mut chunk = [0; 8192];
+    let mut partial = Vec::new();
+    let mut visible = Vec::new();
     loop {
-        raw.clear();
-        match reader.read_until(b'\n', &mut raw) {
-            Ok(0) => break,
-            Ok(_) => {}
+        let n = match src.read(&mut chunk) {
+            Ok(0) if partial.is_empty() => break,
+            Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
-        }
-        let body = raw.strip_suffix(b"\n").unwrap_or(&raw);
-        let body = body.strip_suffix(b"\r").unwrap_or(body);
-        let text = strip_ansi(&String::from_utf8_lossy(body));
+        };
+        // Batch only bytes already returned by this read. Do not wait for
+        // another byte before publishing complete --nocapture lines.
         let _g = out_lock.lock();
-        if filter.lock().unwrap().keep(&text) {
-            let _ = dst.write_all(text.as_bytes());
-            let _ = dst.write_all(b"\n");
+        let mut filter = filter.lock().unwrap();
+        visible.clear();
+        let mut emit = |raw: &[u8]| {
+            let body = raw.strip_suffix(b"\r").unwrap_or(raw);
+            let text = strip_ansi(&String::from_utf8_lossy(body));
+            if filter.keep(&text) {
+                visible.extend_from_slice(text.as_bytes());
+                visible.push(b'\n');
+            }
+            if memchr::memchr(b'\r', body).is_some() {
+                // Progress bars display all rewrites but record the last.
+                push_line(lines, paths::now(), stream, body);
+            } else {
+                push_text(lines, paths::now(), stream, text);
+            }
+        };
+        if n == 0 {
+            emit(&partial);
+        } else {
+            tee_lines(&chunk[..n], &mut partial, emit);
+        }
+        if !visible.is_empty() {
+            let _ = dst.write_all(&visible);
             let _ = dst.flush();
         }
-        push_line(lines, paths::now(), stream, body);
+        if n == 0 {
+            break;
+        }
     }
 }
 
@@ -1627,7 +1793,10 @@ fn push_line(lines: &Mutex<OutputCapture>, t: f64, stream: &str, raw: &[u8]) {
         .rsplit(|&b| b == b'\r')
         .find(|seg| !seg.is_empty())
         .unwrap_or(&[]);
-    let text = strip_ansi(&String::from_utf8_lossy(raw));
+    push_text(lines, t, stream, strip_ansi(&String::from_utf8_lossy(raw)));
+}
+
+fn push_text(lines: &Mutex<OutputCapture>, t: f64, stream: &str, text: String) {
     if text.trim().is_empty() {
         return;
     }
@@ -1680,6 +1849,9 @@ fn note_lock_holders() {
 }
 
 pub fn strip_ansi(s: &str) -> String {
+    if memchr::memchr(0x1b, s.as_bytes()).is_none() {
+        return s.to_owned();
+    }
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
