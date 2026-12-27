@@ -159,6 +159,43 @@ class ReleaseOrderTests(unittest.TestCase):
         publisher = (ROOT / "ci/publish-platform-release.py").read_text()
         self.assertIn('"--latest=false"', publisher)
 
+    def test_intel_recovery_is_native_and_does_not_republish_other_targets(self):
+        import json
+        import os
+        import subprocess
+        import textwrap
+
+        build = self.job('build')
+        cases = re.findall(r"'(\[\{.*?\}\])'", build, re.DOTALL)
+        intel, linux, normal = map(json.loads, cases)
+        self.assertEqual(intel, [dict(target='x86_64-apple-darwin', os='macos-15-intel', zig=False)])
+        self.assertEqual(linux, [dict(target='x86_64-unknown-linux-musl', os='ubuntu-latest', zig=True)])
+        self.assertEqual(len(normal), 5)
+        self.assertIn('fromJSON(inputs.recover_macos_x86 &&', build)
+        self.assertIn('Recovery requires a native Intel Mac', build)
+        self.assertIn('!inputs.recover_macos_x86', self.job('linux-published'))
+        self.assertNotIn('recover_macos_x86', self.job('release'))
+        step = self.job('preflight').split('- name: Check native Intel recovery', 1)[1].split('\n      - ', 1)[0]
+        guard = textwrap.dedent(step.split('run: |\n', 1)[1].split('\n      #', 1)[0])
+        mock = 'gh() { case "$1" in api) echo "$RELEASE";; release) echo "$PROOF";; *) return 1;; esac; }\n'
+        assets = [dict(name='compiler-x86_64-unknown-linux-musl.json', state='uploaded')]
+        release = dict(tag_name='v1.2.3', draft=False, prerelease=False, assets=assets)
+        proof = dict(source_revision='a'*40, policy_sha256='b'*64, place='hosted',
+                     target='x86_64-unknown-linux-musl')
+        env = dict(PATH=os.environ['PATH'], GITHUB_REF='refs/heads/stable', RECOVER_LINUX='false',
+                   GITHUB_REPOSITORY='owner/repo', TAG=release['tag_name'], SHA=proof['source_revision'],
+                   POLICY_SHA256=proof['policy_sha256'], RELEASE=json.dumps(release), PROOF=json.dumps(proof))
+        for change in [{}, {'RECOVER_LINUX': 'true'}, {'GITHUB_REF': 'refs/heads/main'},
+                       {'SHA': 'c'*40}, {'POLICY_SHA256': 'd'*64}, {'TAG': 'v1.2.4'},
+                       {'RELEASE': json.dumps(dict(release, draft=True))},
+                       {'RELEASE': json.dumps(dict(release, assets=[]))},
+                       {'RELEASE': json.dumps(dict(release, assets=assets + [dict(name='compiler-x86_64-apple-darwin.txt')]))},
+                       {'PROOF': ''}, {'PROOF': json.dumps(proof) * 2},
+                       {'PROOF': json.dumps(dict(proof, place='local'))}]:
+            with self.subTest(change=change):
+                result = subprocess.run(['bash', '-c', mock + guard], env=env | change, capture_output=True)
+                self.assertEqual(result.returncode == 0, not change, result.stderr)
+
     def test_platform_build_inputs_do_not_share_test_mirror_paths(self):
         build = self.job("build")
         workspace = "${{ matrix.zig && format('{0}/client-release-v2/{1}', runner.temp, matrix.target) || format('{0}/release-client/{1}', github.workspace, matrix.target) }}"
