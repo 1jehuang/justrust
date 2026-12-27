@@ -1038,6 +1038,28 @@ impl Diff {
     pub fn is_empty(&self) -> bool {
         self.changed.is_empty() && self.deleted.is_empty()
     }
+
+    /// A file becoming a directory (or the reverse) cannot be applied as
+    /// independent writes followed by deletes. The old entry blocks the
+    /// write, and a later delete could remove a newly installed subtree.
+    /// Both lists are ordered by path components, not by string prefix.
+    pub fn needs_rsync(&self) -> bool {
+        if self.changed.len() + self.deleted.len() > RSYNC_ABOVE {
+            return true;
+        }
+        let (mut new, mut old) = (self.changed.as_slice(), self.deleted.as_slice());
+        while let ([added, rest_new @ ..], [removed, rest_old @ ..]) = (new, old) {
+            if added.starts_with(removed) || removed.starts_with(added) {
+                return true;
+            }
+            if added < removed {
+                new = rest_new;
+            } else {
+                old = rest_old;
+            }
+        }
+        false
+    }
 }
 
 pub fn diff(old: &Manifest, new: &Manifest) -> Diff {
@@ -1132,13 +1154,10 @@ pub fn prepare_script(remote: &str) -> String {
 fn full_mirror_script(remote: &str) -> String {
     let prepare = prepare_script(remote);
     let root = shell_quote(remote);
-    let token = shell_quote(&format!(
-        "{remote}/{}",
-        crate::remote_checkpoint::TOKEN_FILE
-    ));
+    let invalidate = crate::remote_resume::invalidate_script(remote);
     format!(
         "{prepare} || exit 1; \
-         test ! -L {root}/.justrust && rm -f {token} || exit 2; \
+         {invalidate} || exit 2; \
          if other=$(find {root} -mindepth 1 -maxdepth 1 ! -name target ! -name .justrust -print -quit) \
          && test -z \"$other\"; then printf seed; fi"
     )
@@ -2142,6 +2161,44 @@ mod tests {
         ] {
             assert!(scripted_rsync(&[(255, &stderr)]).is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_directory_swaps_use_checksum_mirror_in_both_directions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("src");
+        let mirror = Mirror {
+            target: None,
+            prefix: tmp.path().join("machine").display().to_string(),
+        };
+        std::fs::create_dir(&root).unwrap();
+        let entry = root.join("entry");
+        let remote = PathBuf::from(mirror.remote(&root)).join("entry");
+        std::fs::write(&entry, b"one").unwrap();
+        let initial = scan(&root).unwrap().files;
+        mirror.prepare(&root).unwrap();
+        mirror.rsync(&root).unwrap();
+        std::fs::remove_file(&entry).unwrap();
+        std::fs::create_dir(&entry).unwrap();
+        std::fs::write(entry.join("child"), b"two").unwrap();
+        std::fs::write(root.join("earlier"), b"three").unwrap();
+        let nested = scan(&root).unwrap().files;
+        assert!(diff(&initial, &nested).needs_rsync());
+        mirror.rsync(&root).unwrap();
+        assert_eq!(std::fs::read(remote.join("child")).unwrap(), b"two");
+        std::fs::remove_file(entry.join("child")).unwrap();
+        std::fs::remove_dir(&entry).unwrap();
+        std::fs::write(&entry, b"four").unwrap();
+        assert!(diff(&nested, &scan(&root).unwrap().files).needs_rsync());
+        mirror.rsync(&root).unwrap();
+        assert_eq!(std::fs::read(remote).unwrap(), b"four");
+        let ordinary = Diff {
+            changed: vec!["entry.rs".into(), "more".into()],
+            deleted: vec!["entry".into(), "other/file".into()],
+            ..Default::default()
+        };
+        assert!(!ordinary.needs_rsync());
     }
 
     // Hosted receivers run Linux rsync. macOS ships openrsync, which ignores

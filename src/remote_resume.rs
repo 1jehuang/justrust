@@ -276,16 +276,22 @@ pub fn take(
     take_in(&dir().ok_or("no state dir")?, backend, mirror, root)
 }
 
-/// Before a full mirror: no saved state for `root` survives it.
-pub fn invalidate(mirror: &Mirror, root: &Path) {
+pub fn invalidate_script(remote: &str) -> String {
     let q = crate::remote_build::shell_quote;
-    let _ = run_remote(
-        mirror,
-        &format!(
-            "rm -f {}",
-            q(&format!("{}/{TOKEN_FILE}", mirror.remote(root)))
-        ),
-    );
+    format!(
+        "test ! -L {}/.justrust && rm -f {}",
+        q(remote),
+        q(&format!("{remote}/{TOKEN_FILE}"))
+    )
+}
+
+/// A failed invalidation cannot authorize an out-of-band bulk mirror.
+pub fn invalidate(mirror: &Mirror, root: &Path) -> anyhow::Result<()> {
+    run_remote(mirror, &invalidate_script(&mirror.remote(root)))
+        .map(|_| ())
+        .ok_or_else(|| {
+            anyhow::anyhow!("cannot invalidate source checkpoint for {}", root.display())
+        })
 }
 
 fn take_in(
@@ -399,7 +405,7 @@ mod tests {
             save_in(&home, "hosted", &mirror, &[(&root, &manifest, &[])]),
             1
         );
-        invalidate(&mirror, &root);
+        invalidate(&mirror, &root).unwrap();
         assert!(take_in(&home, "hosted", &mirror, &root).is_err());
         // Consumed: a second daemon cannot reuse it.
         assert!(take_in(&home, "hosted", &mirror, &root).is_err());

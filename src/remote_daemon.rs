@@ -3697,10 +3697,10 @@ fn push_scanned(
             r.mark.dirty.extend(diff.changed.iter().cloned());
             r.mark.dirty.extend(diff.deleted.iter().cloned());
         }
-        if diff.changed.len() + diff.deleted.len() > remote_sync::RSYNC_ABOVE {
-            // A branch switch or a big generated change: one rsync is cheaper.
+        if diff.needs_rsync() {
+            // A large change or a file/directory swap needs one coherent mirror.
             // It bypasses the agent, so drop saved mirror state here.
-            remote_resume::invalidate(&link.mirror, root);
+            remote_resume::invalidate(&link.mirror, root)?;
             let mut hashes = if link.checkpoint {
                 snapshot_hashes(root, &scan.files)
             } else {
