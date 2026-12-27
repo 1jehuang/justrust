@@ -1,0 +1,8 @@
+# ABI between source, semantic checks and the two execution paths. All fields
+# are unsigned. A missing definition has result 0. A present one returns
+# 1 = u32 or 2 = bool and takes args 0 = () or 1 = (x: u32).
+# op: 0 identity, 1 +, 2 -, 3 *, 4 ^, 5 &, 6 |, 7 ==, 8 <, 9 !=, 10 <=, 11 >, 12 >=.
+# left/right kind: 0 absent, 1 u32 literal, 2 bool literal, 3 x,
+# 4 fN(), 5 fN(x). a/b contain literal value or function ID, otherwise 0.
+# pos is a byte offset for diagnostics, never part of code identity.
+layout Item where result : 8; args : 8; op : 8; left : 8; a : 8; right : 8; b : 8; pos : 8
