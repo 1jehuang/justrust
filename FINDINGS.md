@@ -1,5 +1,169 @@
 # Findings: where agent build time goes
 
+## 2026-12-27: hosted test queues, direct output and fresh clients (0.1.135)
+
+**Customer outcome.** The queue fixture took 37.5% less test time, but we
+could not establish a customer speedup. In the first 45 minutes after
+publication (16:08:55 to 16:53:55 UTC), excluding the owner, 0.1.135 had 34
+hosted attempts: 13 prebuilds and 21 foreground runs across two accounts.
+The 20 completed foreground profiles totaled 481.09 s of wall time, including
+372.05 s compiling, 28.59 s testing and 38.30 s syncing. Of the sync time,
+26.07 s was in `sync.barrier`, the interval from push to confirmation. This
+includes submission and acknowledgement, not just file transfer. Three
+confirmations exceeded 1 s.
+
+Matching these profiles to pre-release 0.1.134 runs since 02:52 UTC by
+account, project and command produced only two groups: 14 baseline runs
+and three on 0.1.135. Giving each group equal weight, mean sync was 3.43 vs
+2.56 s, compilation 7.82 vs 8.54 s and wall time 14.15 vs 14.00 s. Just one
+additional run shifted the 0.1.135 wall mean from 14.93 s at 16:50 UTC to
+14.00 s. Setup differed: one new run paid for a connection and push where
+its baseline recorded neither. Only one group had repeats on both versions.
+**Neither matched group had any test time.** This sample cannot establish
+a change in test speed, end-to-end performance or failure rate.
+
+The remaining foreground attempt was labeled `disk_full`. That can mean
+the guest fell below the 5 GiB admission floor after eviction, or a failed
+write due to space or quota. Ten one-minute physical host samples within
+five minutes of the event peaked at 29.9% used. They do not measure free
+space inside the guest. A different foreground command completed in the
+same workspace within ten minutes. This label does not explain the earlier
+unknown failures.
+
+**Where the time went.** The owner-excluded 24 hours ending Dec 27 at
+02:52 UTC had 284 hosted attempts, including 39 infrastructure abandonments.
+On the 210 profiled runs, tests took 86.2% of wall time, source sync 6.8%,
+compilation 5.3% and artifact return 0.3%. In 138 of 143 profiled foreground
+test runs over ten seconds, only one test ran. No scheduler can parallelize a
+single test. The direct path avoids starting an unused pool, scans output
+once and flushes complete lines before the next read. It does not skip work.
+
+The mix changed. Between 02:52 and 16:05 UTC, 376 profiled foreground Linux
+0.1.134 runs spent 4,807 s compiling, 667 s testing and 511 s syncing.
+Of 238 test commands, 195 were small ordinary selections, 171 of them
+filtered. The 18 large ordinary selections accounted for 613 s of test time.
+These are different workloads, not a before/after comparison. The scheduler
+uses the current binary's filtered listing and historical timings, not cached
+outcomes. It advances at most two late tests in one disjoint group when the
+estimated saving is at least 250 ms and 10%. It respects thread/order controls.
+
+**Method.** Interleave binaries on the same hosted Linux fixture, using a
+fresh client home and daemon per trial, local compilation off, no test-result
+reuse, the same warm receiver and `jr-afdcc9e0400de110eed96d54f98f232ff9788de1`.
+Exclude initial installation and fixture compilation from the timed repeats.
+Use the worker's test phase for test comparisons, not WAN or build time.
+
+- Queue: `test --remote --locked --lib selected::` on 288 alphabetically
+  early 300 ms tests and two late 1.5 s tests, plus 2,000 filtered tests.
+  Check the output multiset against all 290 expected names, each exactly
+  once, and check aggregate counts. Repeat with `-- --test-threads=96`.
+- Direct: `test --remote --locked --lib -- --nocapture` on a single test
+  writing 8,192 numbered lines and a 512 KiB line. Check both the live
+  stream and the journal for exact order, no omissions and no duplicates.
+- Fresh client: `test --remote --locked --test remote_required -- --nocapture`
+  in an export of `781512a95` made with `exact_client_gate.materialize`.
+  Require three passes. Sum `sync.*` segments. Compare install plus session
+  together because the verified executable check now includes the platform
+  probe. A full mirror still performs checksum and delete reconciliation.
+
+**Candidate, before publication.** Built `212d8d9df` on hosted in
+`20261227-075916087-303614`. Strict workspace Clippy passed in
+`20261227-075952426-310090`, 1,889 tests passed with the candidate in
+`20261227-080059566-322368`, and the separate release gate passed 1,890
+including the on-host byte and executable-bit witness in `20261227-080607539-391424`.
+
+| Metric (median, trials per binary) | Published 0.1.134 | Candidate | Example runs, in order |
+| --- | ---: | ---: | --- |
+| Queue test phase (3) | 2.403 s | 1.502 s | `20261227-080245283-343972`, `20261227-080252542-345496` |
+| Explicit 96 threads (2) | 2.403 s | 2.408 s | `20261227-080323801-353309`, `20261227-080345521-360660` |
+| Direct test phase (3) | 12.7 ms | 7.0 ms | `20261227-080513092-381989`, `20261227-080522916-383958` |
+| Fresh-client sync (4) | 2.920 s | 2.810 s | `20261227-080444105-374800`, `20261227-080448215-376920` |
+
+Candidate install plus session fell from 549 to 341 ms and push from 882 to
+703 ms. Total sync was noisy, including a 10.66 s candidate outlier. The
+fixture timings do not measure a fleet-wide speedup.
+
+**Published binaries.** Repeated the comparisons with the released Linux
+x86-64 client, not a version-matched local build. The v0.1.135 tag points to
+`212d8d9df380707e6637c38685c72b11fbb853fd`. The production-selected executable
+had SHA-256 `cbaf873156a45f09d854b8991eb6a19d19c528f7fb2dc780317749ed50f3d727`
+and passed the installed-client hosted smoke in `20261227-081029972-435723`.
+The independent published-client acceptance job in Actions `52135004016`
+also passed on hosted (`20261227-161128690-2685`).
+
+GitHub canceled both Intel Mac cross-build attempts in that workflow before
+assigning an ARM runner. Recovery `52139193312` built only the missing Intel
+target on a native runner from the same tag, with a byte-identical compiler
+policy snapshot. Its native executable smoke passed. The five-platform check
+completed at 16:54:54 UTC and GitHub's global latest became v0.1.135.
+Verified the production selection, archive SHA-256, compiler provenance and
+executable architecture for Linux x86-64 and ARM64, macOS x86-64 and ARM64,
+and Windows x86-64. These are package checks, not five performance tests.
+
+| Metric (median, trials per binary) | Published 0.1.134 | Published 0.1.135 | Example runs, in order |
+| --- | ---: | ---: | --- |
+| Queue test phase (3) | 2.403 s | 1.502 s | `20261227-081126141-452596`, `20261227-081132764-454011` |
+| Explicit 96 threads (2) | 2.403 s | 2.403 s | `20261227-081218759-463579`, `20261227-081230257-466116` |
+| Direct test phase (3) | 12.5 ms | 8.1 ms | `20261227-081541792-518054`, `20261227-081546464-519447` |
+| Fresh-client sync (5) | 5.506 s | 2.782 s | `20261227-081450723-503830`, `20261227-081459675-506027` |
+
+The queue fixture took 37.5% less test time, with all 290 tests still run
+exactly once. Explicit thread counts removed that advantage. The direct
+fixture saved about 4 ms at the median, but one 0.1.135 trial took 13.2 ms.
+Sync ranged from 2.77 to 18.08 s on 0.1.134 and 2.56 to 18.33 s on 0.1.135.
+Neither the sync median nor the small direct-output sample establishes an
+end-to-end customer gain.
+
+An earlier fresh-client series stopped on its first 0.1.134 control
+(`20261227-081256489-472898`). The strict routing test reported
+`DirectoryNotEmpty` at teardown. The table uses a new interleaved series,
+not a replacement for a single failed sample. Both releases have identical
+fixture source. A separate hosted probe (`20261227-081605874-526471`)
+confirmed build daemon state in the disposable home after the refusals,
+consistent with a teardown race but not proof of the original writer.
+The follow-up test-only change `8cceea57f` disables the detached daemon,
+checks that no daemon state was created and still requires cleanup to succeed.
+Three hosted reruns passed all three cases, including a serial run
+(`20261227-081818422-568589`). Neither benchmark export was changed.
+
+**Real repository control.** On the same `781512a95` export, run
+`test --remote --locked -p justrust --lib remote_`. Independent filtered
+and full `--list` runs established 511 selected names and 1,019 filtered
+out. Both published clients reported each selected name once in all six
+interleaved runs, including 16 declared ignores. Three runs correctly
+returned 101: a mirror cleanup assertion failed once on 0.1.134
+(`20261227-082318577-638952`) and twice on 0.1.135
+(`20261227-082150541-620915`, `20261227-082330009-641887`). Both single-thread
+controls passed all 495 runnable tests. This is not a clean speed comparison.
+
+Both failing cases involved acquiring the same directory lock a second time.
+Another thread's fork can retain the first lock until exec. After the tag,
+`dc8551a5b` explicitly unlocks the simulated holder and waits only for the
+lock between sweeps, without rerunning a sweep or changing eviction policy.
+On that newer source, six parallel runs each passed 503 tests with 16 ignored
+(`20261227-082647492-681060` through `20261227-082805128-692926`). The full
+hosted workspace passed 1,889 tests (`20261227-082806043-693064`).
+
+**Reliability.** In the 0.1.134 sample, 31 of 32 unknown execution incidents
+lasted under two seconds. All had a completed attempt in the same workspace
+within ten minutes. The old label was set before source acknowledgement, so
+it cannot prove that Cargo started or identify the cause. Retain typed lost
+acknowledgements, distinguish failed source application, activity protection,
+displacement, disk and spawn errors with fixed labels, and never infer retry
+safety from them. Bounded retries apply only to transient host connections,
+not charges or build submissions. Mock gateway and deadline tests passed in
+`20261227-075458002-256603`.
+
+One independent reproduction: replace a file used by `include_str!` with a
+directory and nested input, then reverse it. On 0.1.134, the first swap
+failed before the test ran because an incremental write conflicted with the
+old file. The candidate switched to checksum reconciliation and verified all
+three distinct contents (`20261227-080837114-418971`, `20261227-080840681-419474`,
+`20261227-080841481-419707`). Published 0.1.135 verified the same transitions
+(`20261227-081120149-451165`, `20261227-081123552-451839`,
+`20261227-081124417-452145`). This does not attribute the historical incidents
+to that particular failure.
+
 ## 2026-12-27: fresh hosted Linux checkouts of a large debug binary
 
 The initial 386-build, 24-hour sample put roughly a third of recorded wait
