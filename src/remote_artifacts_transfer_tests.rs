@@ -458,6 +458,7 @@ fn legacy_request_and_frame_do_not_negotiate_prediction() {
     assert!(!req.prediction_v1);
     assert!(!req.stream_full_v1);
     assert!(!req.large_prediction_v2);
+    assert!(req.checkout_v1.is_none());
     assert_eq!(req.v2_limit(), prediction::MAX);
     let frame: Frame = serde_json::from_str(
         r#"{"t":"File","name":"x","id":"i","mode":420,"size":1,"patch":true,"len":1}"#,
@@ -883,6 +884,7 @@ impl Fixture {
             prediction_v1: false,
             prediction_v2: false,
             large_prediction_v2: false,
+            checkout_v1: None,
             anchors: false,
             stream_full_v1: false,
         };

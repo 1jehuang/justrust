@@ -14,6 +14,8 @@
 //! ~/.justrust/sent/<path key>       machine: the last copy sent of each artifact
 //! ~/.justrust/sent/<path key>.id    machine: its id (size-mtime_ns on the machine)
 //! ~/.justrust/sent/test-<scope>-<id> immutable selected-test basis (age-evicted)
+//! ~/.justrust/remote/checkout-bases-v1/ private client copies for new checkouts
+//! ~/.justrust/sent/checkout-v1-<key>  worker links to issued snapshots
 //! ```
 //!
 //! Safety: names are checked to stay inside the profile dir, every file is
@@ -30,6 +32,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+#[path = "remote_artifact_checkout.rs"]
+mod checkout;
 #[path = "remote_artifacts_darwin_output.rs"]
 mod darwin_output;
 #[path = "remote_artifacts_macos_link.rs"]
@@ -80,6 +84,10 @@ struct Request {
     /// a larger result (or ask it to read a larger basis).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     large_prediction_v2: bool,
+    /// A dictionary for a missing destination is not evidence that the
+    /// client has this output. It never participates in `needed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkout_v1: Option<checkout::Offer>,
 }
 
 impl Request {
@@ -123,6 +131,10 @@ enum Frame {
         prediction_v1: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         prediction_v2: bool,
+        /// Full stream issues a ticket. A patch also uses the previous
+        /// ticket offered for this exact name, not the destination path.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        checkout_v1: bool,
         len: u64,
         /// Host snapshot through completed encoding for spooled files. For a
         /// live stream this stops at first encoder output, before any wire write.
@@ -942,17 +954,34 @@ fn produce_files(
             }
         };
         if stream_full && reference.is_none() && m.len() >= stream::MIN_SIZE {
-            let data = std::fs::File::open(&snap)?;
+            let offer = stream_scratch
+                .as_ref()
+                .and_then(|_| checkout::Offer::for_file(req, &name, &snap, m.len()));
+            let recipe = offer.and_then(|offered| {
+                offered.recipe(
+                    sent_root,
+                    &stream_scratch.as_ref()?.0,
+                    &snap,
+                    m.len(),
+                    req.v2_limit(),
+                )
+            });
+            let patch = recipe.is_some();
+            let (data, len) = match recipe {
+                Some(recipe) => recipe,
+                None => (std::fs::File::open(&snap)?, stream::TAG),
+            };
             let result = emit(
                 Frame::File {
                     name: name.clone(),
                     id: rid.clone(),
                     mode: crate::sys::mode(&m, &path) & 0o7777,
                     size: m.len(),
-                    patch: false,
+                    patch,
                     prediction_v1: false,
-                    prediction_v2: false,
-                    len: stream::TAG,
+                    prediction_v2: patch,
+                    checkout_v1: offer.is_some(),
+                    len,
                     pack_us: Some(packing.elapsed().as_micros() as u64),
                     base: None,
                 },
@@ -960,10 +989,13 @@ fn produce_files(
             );
             match result {
                 Ok(()) => {
+                    if let Some(offer) = offer {
+                        offer.publish(sent_root, &snap);
+                    }
                     streamed.push((name, m.len(), publish(snap, sent)?));
                     continue;
                 }
-                Err(e) if e.is::<stream::BeforeHeader>() => (), // legacy encoder, same snapshot
+                Err(e) if !patch && e.is::<stream::BeforeHeader>() => (), // legacy encoder, same snapshot
                 Err(e) => return Err(e),
             }
         }
@@ -974,11 +1006,7 @@ fn produce_files(
         // The smaller-file measurements cover ELF executables. Other formats,
         // anchors, and older clients keep their existing compression policy.
         let medium_elf = patch && req.prediction_v1 && prediction::medium_elf(&snap, m.len());
-        let enough_memory = patch
-            && (large || medium_elf)
-            && crate::procfs::meminfo().is_some_and(|mem| {
-                mem.available_mb > (m.len() / (1024 * 1024)).saturating_mul(2) + 1024
-            });
+        let enough_memory = patch && (large || medium_elf) && delta_memory_available(m.len());
         let dense = large && enough_memory;
         let encode = |dense: bool| -> Result<bool> {
             let mut c = Command::new("zstd");
@@ -1040,6 +1068,7 @@ fn produce_files(
                 patch,
                 prediction_v1: predicted,
                 prediction_v2: predicted_v2,
+                checkout_v1: false,
                 pack_us: Some(packing.elapsed().as_micros() as u64),
                 len,
                 base: base.map(|(n, _, _)| n.clone()),
@@ -1049,6 +1078,11 @@ fn produce_files(
         streamed.push((name, m.len(), publish(snap, sent)?));
     }
     Ok(())
+}
+
+fn delta_memory_available(size: u64) -> bool {
+    crate::procfs::meminfo()
+        .is_some_and(|mem| mem.available_mb > (size / (1024 * 1024)).saturating_mul(2) + 1024)
 }
 
 struct TestScratch(PathBuf);
@@ -1557,6 +1591,7 @@ enum Basis<'a> {
     Zstd(&'a Path),
     Predicted(&'a Path),
     PredictedV2(&'a Path),
+    Checkout(&'a checkout::Pin),
 }
 
 struct TimedInput<R> {
@@ -1573,6 +1608,7 @@ impl<R: Read> Read for TimedInput<R> {
     }
 }
 
+#[cfg(all(test, unix))]
 fn apply_frame(
     dir: &Path,
     name: &str,
@@ -1582,6 +1618,34 @@ fn apply_frame(
     frame: std::io::Take<impl Read>,
     validation: Validation<'_>,
 ) -> Result<PathBuf> {
+    install_frame(dir, name, mode, size, from, frame, validation).map(|installed| installed.path)
+}
+
+struct Installed {
+    path: PathBuf,
+    metadata: std::fs::Metadata,
+    file: std::fs::File,
+}
+
+impl Installed {
+    fn record(&self, id: String) -> Record {
+        Record {
+            id,
+            size: self.metadata.len(),
+            mtime: mtime_of(&self.metadata),
+        }
+    }
+}
+
+fn install_frame(
+    dir: &Path,
+    name: &str,
+    mode: u32,
+    size: u64,
+    from: Option<Basis<'_>>,
+    frame: std::io::Take<impl Read>,
+    validation: Validation<'_>,
+) -> Result<Installed> {
     let patch = from.is_some();
     if !safe_name(name) {
         bail!("unsafe artifact name {name:?}");
@@ -1622,7 +1686,11 @@ fn apply_frame(
         let mut frame = (&mut input).take(len);
         // The whole-file digest check of a version 2 recipe is verification.
         let mut checked = 0.0;
-        if let Some(Basis::PredictedV2(path)) = from {
+        if let Some(Basis::Checkout(pin)) = from {
+            checked = pin
+                .expand(size, frame, file)
+                .context("could not decode checkout artifact (delta)")?;
+        } else if let Some(Basis::PredictedV2(path)) = from {
             let old = std::fs::File::open(path).context("reading artifact basis (delta)")?;
             checked = prediction::expand_v2(&old, size, frame, file)
                 .context("could not decode artifact (delta)")?;
@@ -1655,7 +1723,11 @@ fn apply_frame(
                 bail!("truncated compressed artifact frame for {name}");
             }
         }
-        let got = std::fs::metadata(&tmp)?.len();
+        // A simultaneous install can replace dst immediately after persist.
+        // Record only the inode we validated and pin it for any cache copy.
+        let file = std::fs::File::open(&tmp)?;
+        let metadata = file.metadata()?;
+        let got = metadata.len();
         if got != size {
             bail!("{name}: {got} bytes, expected {size}");
         }
@@ -1675,7 +1747,7 @@ fn apply_frame(
         } else if len == stream::TAG {
             // Decoding has finished. This is our private scratch inode, not
             // a mutable build output or the published destination.
-            mapped = unsafe { memmap2::Mmap::map(&std::fs::File::open(&tmp)?)? };
+            mapped = unsafe { memmap2::Mmap::map(&file)? };
             &mapped
         } else {
             owned = std::fs::read(&tmp)?;
@@ -1692,8 +1764,12 @@ fn apply_frame(
             "artifacts.verify",
             verifying.elapsed().as_secs_f64() + checked,
         );
+        Ok(Installed {
+            path: dst,
+            metadata,
+            file,
+        })
     }
-    Ok(dst)
 }
 
 /// Client side: bring back what the remote `build` (args, subcommand
@@ -1970,7 +2046,7 @@ fn fetch_inner(
     let backend = crate::remote_backend::load().context("no remote machine configured")?;
     let is_ssh_backend = matches!(backend, crate::remote_backend::Backend::Ssh { .. });
     let t = backend.ensure_ready()?;
-    let req = Request {
+    let mut req = Request {
         cwd: remote_cwd.to_owned(),
         args: artifact_args(build_output, args),
         start,
@@ -1980,9 +2056,17 @@ fn fetch_inner(
             && crate::procfs::meminfo().is_some_and(|mem| mem.available_mb >= 1024),
         prediction_v2: !force_full,
         large_prediction_v2: !force_full && test_run.is_none() && cfg!(target_os = "linux"),
+        checkout_v1: None,
         stream_full_v1: true,
         anchors: !force_full,
     };
+    let cache = (backend == crate::remote_backend::Backend::Hosted
+        && matches!(build_output, BuildOutput::Standard)
+        && matches!(validation, Validation::NativeBuild)
+        && staging.is_none())
+    .then(|| checkout::Cache::begin(&cwd, &dir, &req))
+    .flatten();
+    req.checkout_v1 = cache.as_ref().map(|c| c.offer.clone());
     let mut child = start_request(&t, "", &req)?;
     let mut files = 0;
     let mut patched = 0;
@@ -1991,6 +2075,7 @@ fn fetch_inner(
     let mut selected = None;
     let mut streamed: std::collections::HashSet<String> = Default::default();
     let mut staged_bytes = 0_u64;
+    let mut new_basis = None;
     let requested = Instant::now();
     let (res, st, err) = artifact_command_response(&mut child, |r| -> Result<()> {
         let mut line = String::new();
@@ -2009,6 +2094,7 @@ fn fetch_inner(
                 }
                 _ => crate::e2e::note("artifacts.encode", waiting.elapsed().as_secs_f64()),
             }
+            let checkout_basis = checkout::validate(&frame, cache.as_ref())?;
             match frame {
                 Frame::Hello { arch, os, dir } => {
                     if matches!(validation, Validation::NativeBuild)
@@ -2069,6 +2155,7 @@ fn fetch_inner(
                     patch,
                     prediction_v1,
                     prediction_v2,
+                    checkout_v1,
                     len,
                     pack_us,
                     base,
@@ -2126,6 +2213,7 @@ fn fetch_inner(
                     let from = match (&base, patch) {
                         (Some(b), false) if streamed.contains(b) => Some(dir.join(b)),
                         (Some(b), _) => bail!("artifact delta against unknown base {b:?}"),
+                        (None, true) if checkout_v1 => None,
                         (None, true) => Some(dir.join(&name)),
                         (None, false) => None,
                     };
@@ -2138,13 +2226,14 @@ fn fetch_inner(
                             })
                             || !patch
                             || base.is_some()
-                            || !req.have.iter().any(|h| h.name == name && h.id.is_some()))
+                            || (!checkout_v1
+                                && !req.have.iter().any(|h| h.name == name && h.id.is_some())))
                     {
                         bail!("unnegotiated or unoffered artifact prediction (delta)");
                     }
-                    let (dst, len) = if len == stream::TAG {
+                    let (installed, len) = if len == stream::TAG {
                         let mut chunks = stream::Chunks::new(&mut *r, size)?;
-                        let dst = apply_frame(
+                        let dst = install_frame(
                             &dir,
                             &name,
                             mode,
@@ -2158,19 +2247,21 @@ fn fetch_inner(
                         (dst, chunks.total)
                     } else {
                         (
-                            apply_frame(
+                            install_frame(
                                 &dir,
                                 &name,
                                 mode,
                                 size,
-                                from.as_deref().map(|p| {
-                                    if prediction_v2 {
-                                        Basis::PredictedV2(p)
-                                    } else if prediction_v1 {
-                                        Basis::Predicted(p)
-                                    } else {
-                                        Basis::Zstd(p)
-                                    }
+                                checkout_basis.map(Basis::Checkout).or_else(|| {
+                                    from.as_deref().map(|p| {
+                                        if prediction_v2 {
+                                            Basis::PredictedV2(p)
+                                        } else if prediction_v1 {
+                                            Basis::Predicted(p)
+                                        } else {
+                                            Basis::Zstd(p)
+                                        }
+                                    })
                                 }),
                                 (&mut *r).take(len),
                                 validation,
@@ -2179,15 +2270,10 @@ fn fetch_inner(
                         )
                     };
                     streamed.insert(name.clone());
-                    let m = std::fs::metadata(&dst)?;
-                    records.insert(
-                        dst.display().to_string(),
-                        Record {
-                            id,
-                            size: m.len(),
-                            mtime: mtime_of(&m),
-                        },
-                    );
+                    records.insert(installed.path.display().to_string(), installed.record(id));
+                    if checkout_v1 {
+                        new_basis = Some((installed.file, size));
+                    }
                     files += 1;
                     patched += (patch || base.is_some()) as usize;
                     bytes += len;
@@ -2236,6 +2322,9 @@ fn fetch_inner(
     };
     if test_run.is_none() {
         ensure_requested_bins(&dir, args)?;
+    }
+    if let (Some(cache), Some((file, size))) = (cache, new_basis) {
+        cache.remember(file, size);
     }
     Ok((
         if files == 0 && test_run.is_some() && !selected.is_empty() {
@@ -2948,6 +3037,7 @@ mod tests {
                 prediction_v1: false,
                 prediction_v2: false,
                 large_prediction_v2: false,
+                checkout_v1: None,
                 anchors: true,
                 stream_full_v1: false,
             };
@@ -2970,6 +3060,7 @@ mod tests {
                         patch,
                         prediction_v1: _,
                         prediction_v2: _,
+                        checkout_v1: _,
                         pack_us: _,
                         len,
                         base,
@@ -3045,6 +3136,7 @@ mod tests {
             prediction_v1: false,
             prediction_v2: false,
             large_prediction_v2: false,
+            checkout_v1: None,
         };
         let run = |names: &[&str], req: &Request, mixed: bool| {
             let scratch = TestScratch::new(&root.0).unwrap();
@@ -3162,6 +3254,7 @@ mod tests {
             prediction_v1: false,
             prediction_v2: false,
             large_prediction_v2: false,
+            checkout_v1: None,
             anchors: true,
             stream_full_v1: false,
         };
