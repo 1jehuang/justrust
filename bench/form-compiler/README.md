@@ -14,7 +14,10 @@ external contract. Never feed unvalidated private objects into the old compiler.
 
 See the [platform and Rust compatibility map](COMPATIBILITY.md) for the first
 four targets, the difference between producing an executable and running it,
-and the tests required before replacing an ordinary Cargo request.
+and the tests required before replacing an ordinary Cargo request. There are
+two pilot paths: a mutable **Linux x86-64** development image, and an immutable
+**x86-64 or ARM64** image for Linux and macOS link and execution tests. The
+Form compiler host is still Linux x86-64. Neither path accepts general crates.
 
 ## What actually runs
 
@@ -47,8 +50,8 @@ shipped service has been established.
 
 From the JustRust root, point `FORM` or `--form` at a Form compiler with the
 architecture-v2 assembly-set interface (default: `../form-lang/form`). The
-runner checks the pinned profile locally. All Rust compilation, assembly,
-linking and test execution use hosted JustRust on Linux x86-64.
+runner checks the pinned profile locally. `run.py` uses hosted JustRust on
+Linux x86-64 for all Rust compilation, assembly, linking and test execution.
 
 ```sh
 python3 -B bench/form-compiler/run.py --check --controls
@@ -57,6 +60,12 @@ python3 -B bench/form-compiler/run.py --measure
 # Also send only the specified revision's tracked src/**/*.rs as inert
 # coverage data in the hosted test package. Do not run corpus functions.
 python3 -B bench/form-compiler/run.py --measure --coverage cd87d3c45
+# Produce and inspect all four desktop executables (no target execution).
+python3 -B bench/form-compiler/platforms.py hosted
+# Also require the two supported hosted test routes, given Mac access.
+python3 -B bench/form-compiler/platforms.py hosted \
+  --test x86_64-unknown-linux-gnu --test aarch64-apple-darwin
+python3 -B -m unittest discover -s bench/form-compiler -v
 ```
 
 ### What the timing measures
@@ -147,6 +156,18 @@ a statistical confidence guarantee, a production gate or a latency theorem.
   Mapping permissions alternate between writable and executable under one
   exclusive owner. No pointer escapes a run. This is a test host for closed
   fixtures, **not a sandbox**. There is no persistent process or disk cache.
+* `Aot.form`: `jrExport` checks a committed, unblocked generation, supported
+  ISA and output capacity before the first store. It always rewrites the
+  entire separate destination, including zeroed absent slots, independent
+  of the JIT queue. The caller must supply valid, nonaliasing memory. Intel
+  reuses `jrEmit`. ARM uses 64-byte slots, PC-relative `BL`, 32-bit arithmetic,
+  unsigned comparisons and a 32-byte stack frame. The input and left result
+  survive calls in separate spill slots. This is not incremental AOT emission.
+  `export.rs` restricts handoff to a closed corpus. The [target oracle](targets/src/main.rs)
+  embeds the image behind a single private C entry in ordinary executable
+  text. No target-side `mmap`, code rewriting, JIT permissions or host assembly
+  translation. Rust supplies the object writer, platform linker integration,
+  runtime and an independent evaluation of the same source on each target.
 
 Supported input is a sequence of `fn` or `pub fn` declarations in one flat
 namespace. The pilot does not model public exports. File identifiers are at
@@ -174,7 +195,7 @@ refreshes.
 ### What Form checked
 
 `run.py` pins `Architecture.form` by digest before requesting assembly. Its
-ten modules specify 69 procedures, their call/effect summaries, control flow
+eleven modules specify 73 procedures, their call/effect summaries, control flow
 and loop cuts. These constrain **which implementation** was checked. They
 do not by themselves prove that the implementation is correct. Seven required
 laws add specific obligations:
@@ -190,8 +211,10 @@ laws add specific obligations:
    loop visits. This does not prove queue completeness, native instruction
    correctness, memory safety, Rust equivalence or wall-clock latency.
 
-`--controls` changes implementation identities on copies and requires 14
-specific rejections. Two also update the flow to endorse the bad behavior:
+`--controls` changes implementation identities on copies and requires 19
+specific rejections. The five AOT controls perturb a backwards branch, an
+unsigned comparison, an operand spill, publication and a capacity check.
+Two of the original controls also update the flow to endorse the bad behavior:
 duplicating an emission or lowering the win threshold still violates the
 separate law. The host and harness are trusted for memory, clocks and test
 parity. Hosted tests include 180 results against compiled Rust, 128 graph

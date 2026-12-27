@@ -7,6 +7,32 @@ program extra permissions. A fast incorrect build is a failure. This is a
 contract for the [Form prototype](README.md), not a change to the shipping
 client or a claim that the prototype can already build a crate.
 
+## Four native passes, one narrow test
+
+**The Form-generated instructions ran on all four target combinations.** Each
+passed 90,464 comparisons against the same 22 functions compiled by Rust.
+This verifies the integer and boolean calling path, not Rust language parity.
+The compiler itself still runs on Linux x86-64. No user project is routed to it.
+
+| Native execution | Verified runtime | Evidence from December 27, 2026 |
+|---|---|---|
+| Linux x86-64 | glibc 2.39 | CI job `161256600267` |
+| Linux ARM64 | glibc 2.39 | CI job `161256600238` |
+| Intel Mac | macOS 15.8.3 | CI job `161256600173` |
+| Apple Silicon | macOS 26.3.1 | Hosted handoff `20261227-101056392-1945325` |
+
+The [native CI jobs](https://github.com/1jehuang/justrust/actions/runs/52149363454)
+use commit `ed9862839`. Each checks the runner, inspects the generated executable
+and runs it. The Apple Silicon handoff independently checked the CPU, translation
+status, SHA-256 and code signature of the **Linux-built** Mach-O on a Mac and
+ran it without relinking. A second x86-64 Linux link also passed on glibc 2.17,
+where the default link failed. See [deployment evidence](#a-working-binary-can-still-miss-the-deployment-target).
+
+**Next milestone:** compile one unmodified library crate and its tests, then
+add native dependencies, build scripts and procedural macros in a workspace.
+The [existing file probe](README.md#what-actually-runs) accepted zero of 163
+JustRust client sources. A new backend does not fix that.
+
 ## Four targets, three different machines
 
 | First targets | Binary and ABI | Target-specific tests that must pass |
@@ -20,6 +46,11 @@ client or a claim that the prototype can already build a crate.
 x86-64h, musl, iOS or Windows support from one of these rows. Keep Intel Mac
 in this first group even when its upstream tier differs. Use the pinned
 compiler's actual targets, not a hard-coded claim about the latest Rust tier.
+For example, the [Intel Mac target](../../toolchain/rustc/compiler/rustc_target/src/spec/targets/x86_64_apple_darwin.rs)
+here allows 128-bit atomics while GNU/Linux x86-64 defaults to 64. The
+[Apple ARM target](../../toolchain/rustc/compiler/rustc_target/src/spec/targets/aarch64_apple_darwin.rs)
+selects an M1 baseline while GNU/Linux ARM64 uses Armv8-A with outlined atomics.
+The shared integer fixture is not permission to cache general code by CPU alone.
 
 * **Client:** where the developer edits, invokes the tool and receives output.
   Test installation, upgrades, project paths, cancellation, offline behavior
@@ -39,6 +70,16 @@ pairs as distinct requests with explicit toolchain prerequisites. Test target
 inference separately from `--target`, Cargo configuration and custom runners.
 For a universal Mac binary, check and run **both slices** before and after the
 final bundle and signing step. One good slice does not admit the other.
+
+**Hosted and local support are different promises.** A Linux worker can emit
+an Apple program, but it cannot supply an offline compiler for a Mac. Today
+the Form checker emits x86-64 assembly for the compiler itself, and the
+[host adapter](build.rs) explicitly requires GNU/Linux x86-64. To claim local
+support, bootstrap or cross-build that compiler, its assembler/linker adapter
+and required libraries for each host. Install in a clean, offline environment.
+Run the same positive and negative compiler suite, compare emitted bytes for
+each *fixed* target, then build and run the workspace there. A host with no
+JIT permission must still be able to use ordinary ahead-of-time compilation.
 
 ## What to build and how to tell when it is correct
 
@@ -103,4 +144,94 @@ toolchains, WebAssembly browser and WASI runtimes, other Unix systems, RISC-V,
 big-endian targets and `no_std`/embedded targets. Derive the long tail from
 `rustc --print target-list` for the pinned release, plus custom target specs.
 Some provide only `core`, no host tools or no OS. Qualify those against the
-actual upstream promise, not a desktop test suite or a count of triples.
+[actual support contract](../../toolchain/rustc/src/doc/rustc/src/platform-support.md),
+not a desktop test suite or a count of triples.
+
+## Evidence and reproduction
+
+The Form pilot parses [this exact file](targets/src/corpus.rs), first with
+one different literal and then as written. The edited session and a clean
+session must emit identical instructions. A target Rust program uses its own
+compilation of the same file as the oracle: 16 boundary values and 4,096
+deterministic samples per function, **90,464 comparisons per execution**.
+Tests include every pilot operator, unsigned high-bit values, two nested calls,
+forward and backward branches, a nullary call and wrapped arithmetic. The
+private call boundary takes a `u32` and a slot offset and returns `u32`,
+including normalized booleans. This is not the general Rust ABI.
+
+**Hosted evidence, December 27, 2026.** Source and image checks passed in
+`20261227-100223000-1848956` (22 passed, two timing tests ignored). For each
+returned executable, `artifacts.py` checked CPU, object format and the exact
+Form bytes inside nonwritable executable text. The last column is a **separate
+test binary** using those instructions on the requested target. It is not an
+execution receipt for the returned cross-linked file.
+
+| Target | Verified hosted link | Hosted test execution |
+|---|---|---|
+| Linux x86-64 | `20261227-100223923-1849335` | Passed `20261227-100227128-1849829` |
+| Linux ARM64 | `20261227-100227272-1849887` | No hosted runner for this test |
+| Intel Mac | `20261227-100228795-1850136` | No hosted runner for this test |
+| Apple Silicon | `20261227-100229876-1850349` | Passed `20261227-100231117-1850573` |
+
+`platforms.py hosted` performs the links. `--test TRIPLE` additionally requires
+the selected target to execute. An unavailable runner fails the request.
+The hosted ARM Linux cross toolchain requires target-only emulated TLS and
+a matching rebuilt standard library. The native runners do not. These are
+different toolchain configurations and their performance is not compared.
+
+The [native workflow](../../.github/workflows/form-desktop.yml) regenerates
+one reviewed image pair, then each runner builds and **runs its own inspected
+binary** with a stable Rust toolchain and the matching `rustc` host triple. The
+two image digests in `platforms.py` are review pins, not dynamically updated
+baselines. Reject incomplete, repeated, changed or misordered slot records,
+unexpected target results, and translated Mac runs. The checker is for our
+own trusted fixtures, not an authenticity check or a sandbox. Keep general
+Rust builds on the existing path regardless of fixture results.
+
+### A working binary can still miss the deployment target
+
+The vendored [x86-64 Linux](../../toolchain/rustc/compiler/rustc_target/src/spec/targets/x86_64_unknown_linux_gnu.rs)
+and [ARM64 Linux](../../toolchain/rustc/compiler/rustc_target/src/spec/targets/aarch64_unknown_linux_gnu.rs)
+targets name glibc 2.17 as their baseline. Both hosted executables above import
+**six `GLIBC_2.34` symbols**, including `__libc_start_main`. Neither is evidence
+for 2.17. Rebuilding the same Rust functions without Form, the dispatcher or
+the build script produced the same six imports on both CPUs (hosted controls
+`20261227-100646058-1902608` and `20261227-100649079-1903740`). This is not
+unique to Form. To support an older floor, choose a matching sysroot and
+native dependencies, inspect `readelf -W --dyn-syms`, then run the delivered
+binary on that system. Record the sysroot with the cache key.
+
+**Tested exception for Linux x86-64.** The ordinary x86-64 executable failed
+to load under glibc 2.17. Linking the same fixture through the existing hosted
+`x86_64-unknown-linux-gnu.2.17` selector (`20261227-100820279-1920991`)
+retained the exact Form text. Its highest glibc import was 2.16. That executable
+passed all 90,464 comparisons in the same isolated glibc 2.17 userland. This
+tests the C library, not an old kernel. Do not extrapolate to Linux ARM64.
+
+Reproduce on Linux x86-64 with Docker and the already downloaded runtime
+pinned by [the existing glibc gate](../../ci/check-jcode-glibc217.sh). The
+container runs only the inspected, hosted-built fixture and has no network:
+
+```sh
+set -eu
+runner="$PWD/bench/form-compiler/platforms.py"
+dir=$(mktemp -d)
+target=x86_64-unknown-linux-gnu
+python3 -B "$runner" hosted --target "$target" > "$dir/slots.txt"
+python3 -B "$runner" stage "$dir/abi" "$target" "$dir/slots.txt"
+(cd "$dir/abi" && justrust zigbuild --remote --release --locked --target="$target.2.17")
+python3 -B "$runner" native "$dir/abi" "$target" "$dir/slots.txt"
+docker run --rm --pull never --read-only --network none --user 65534:65534 \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --mount "type=bind,source=$dir/abi/target/$target/release/form-abi,target=/abi,readonly" \
+  --entrypoint /bin/bash \
+  quay.io/pypa/manylinux2014_x86_64@sha256:2bd80fa8fca6b775a913b7e42fa410c5f2246fb6f7f8f3280b5d562e5ca5d63f \
+  -c 'test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17" && /abi'
+```
+
+The [vendored Mac requirements](../../toolchain/rustc/src/doc/rustc/src/platform-support/apple-darwin.md)
+are macOS 10.12 on Intel and 11.0 on Apple Silicon. The two hosted Mach-O files
+declare those minimums in `LC_VERSION_MIN_MACOSX` and `LC_BUILD_VERSION`
+respectively (`llvm-objdump --macho --private-headers`). That is **not** proof
+of execution on either oldest OS. Verify actual SDK symbols, deployment
+overrides and signing on the destination too.
