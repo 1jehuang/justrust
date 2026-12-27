@@ -2,6 +2,54 @@
 //! scans, retained sources, symbol IDs or native images passed into the timer.
 use super::{Change, FilePilot, workload};
 
+unsafe extern "C" {
+    fn jrAdmit(
+        trials: u64,
+        wins: u64,
+        baseline: u64,
+        candidate: u64,
+        old_tail: u64,
+        new_tail: u64,
+    ) -> u64;
+}
+
+// Only called after all outcome and semantic work assertions succeed. Never
+// truncate a long duration to make an aggregate look smaller.
+fn admitted(trials: usize, wins: usize, baseline: [u128; 3], candidate: [u128; 3]) -> bool {
+    // SAFETY: a checked, effect-free six-word predicate, with no pointers.
+    let verdict = unsafe {
+        jrAdmit(
+            trials as u64,
+            wins as u64,
+            baseline[2].try_into().unwrap(),
+            candidate[2].try_into().unwrap(),
+            baseline[1].try_into().unwrap(),
+            candidate[1].try_into().unwrap(),
+        )
+    };
+    assert!(verdict <= 1);
+    verdict == 1
+}
+
+#[test]
+fn scoped_claims_require_complete_pairs_total_and_tail() {
+    // A better median alone cannot pass, even with 35 apparent wins.
+    let base = [100, 200, 4000];
+    assert!(!admitted(36, 35, base, [20, 90, 4001]));
+    for trials in [0, 35, 36, 37] {
+        for wins in [0, 29, 30, 36, 37] {
+            for p95 in [199, 200, 201] {
+                for total in [3999, 4000, 4001] {
+                    assert_eq!(
+                        admitted(trials, wins, base, [80, p95, total]),
+                        trials == 36 && (30..=36).contains(&wins) && total < 4000 && p95 <= 200
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Outcome {
     Run(u32),
@@ -176,17 +224,23 @@ fn whole_file_comparison() {
         let expected = counts(n as u64, steps as u64, change);
         let mut samples = [[0u128; TRIALS]; 3];
         let mut carried = [0; 3];
+        let mut completed = 0;
         for i in 0..TRIALS {
             for mode in orders[i % orders.len()] {
                 let (ns, work, bytes) = timed(n, &entry, &requests, MODES[mode]);
                 assert_eq!(work, expected[mode.min(1)]);
+                assert_eq!(samples[mode][i], 0, "duplicate mode in trial");
+                assert!(ns > 0);
                 samples[mode][i] = ns;
                 if i == 0 {
                     carried[mode] = bytes;
                 }
                 assert_eq!(carried[mode], bytes);
             }
+            assert!(samples.iter().all(|row| row[i] > 0), "incomplete trial");
+            completed += 1;
         }
+        assert_eq!(completed, TRIALS);
         assert_eq!(&carried[..2], &[0, 0]);
         let wins = [0, 1].map(|j| {
             samples[2]
@@ -203,10 +257,11 @@ fn whole_file_comparison() {
                 a.iter().sum::<u128>(),
             ]
         });
+        let admit = [0, 1].map(|j| admitted(completed, wins[j], stats[j], stats[2]));
         let bytes: usize = requests.iter().map(|r| r.source.len()).sum();
         let kind = change.map_or("Mixed".into(), |kind| format!("{kind:?}"));
         println!(
-            "file n={n} steps={steps} {kind} bytes={bytes} fresh/rescan/window [median,p95,sum] ns {stats:?} work={expected:?} carried={} wins={wins:?}/{TRIALS}",
+            "file n={n} steps={steps} {kind} bytes={bytes} fresh/rescan/window [median,p95,sum] ns {stats:?} work={expected:?} carried={} wins={wins:?}/{TRIALS} admit_vs_fresh_rescan={admit:?}",
             carried[2]
         );
     }

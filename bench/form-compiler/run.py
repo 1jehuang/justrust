@@ -10,7 +10,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 MODULES = 'Policy Check Arena Parse Emit Shape Session Names Snapshot Window'
-PROFILE = '797581bf618dc7b1bfba830480f7f5445bafe5bedccfe3900073133e5098ee3e'
+PROFILE = 'bf4b941e84d22b22a91147b4f4181a63ab199859b3b4c0313c91f4a3023b43f0'
 
 
 def checked(form, work, out):
@@ -28,7 +28,7 @@ def checked(form, work, out):
     if assemblies != set(MODULES.split()):
         raise SystemExit(f'Incomplete assembly set: {assemblies}')
     for line in result.stdout.splitlines():
-        if line.startswith(('work jrReady ', 'work jrSameAbi ')):
+        if line.startswith(('work jrReady ', 'work jrSameAbi ', 'work jrAdmit ')):
             print(line)
     print('Checked Form v2:', MODULES, flush=True)
 
@@ -38,6 +38,9 @@ def reject_mutations(form, work):
     # price requirements must reject a semantic or a work regression.
     cases = [
         ('Policy', 'if dirty != 0 goto deny', 'if dirty == 0 goto deny', 'ArchFlow_jrReady'),
+        ('Policy', 'if newTail > oldTail goto deny', 'if newTail < oldTail goto deny',
+         'ArchFlow_jrAdmit'),
+        ('Policy', 'if wins < 30 goto deny', 'if wins < 2 goto deny', 'jrRowEvidence'),
         ('Policy', 'if current != expected goto deny',
          'current = current\nif current != expected goto deny', 'jrReadyPrice'),
         ('Emit', 'store16 p 0xd801', 'store16 p 0xd831', 'ArchFlow_jrBinaryCode'),
@@ -74,6 +77,11 @@ def reject_mutations(form, work):
         for i, line in enumerate(lines):
             if line.startswith('module ' + stem + ' '):
                 lines[i] = f'module {stem} {digest.hexdigest()}'
+        if expected == 'jrRowEvidence':
+            # Endorse an implausibly low threshold in the flow too. The law
+            # still demands 30 wins independently of that comparison.
+            flow = next(i for i, s in enumerate(lines) if s.startswith('flow jrAdmit '))
+            lines[flow] = lines[flow].replace('(n 0x1e)', '(n 0x2)')
         if expected == 'jrBuildCalls':
             # Even changing the flow plan to endorse the duplicate call must
             # fail the separately stated induction over the actual loop.

@@ -21,6 +21,19 @@ deny:
 return 0
 end
 
+# Admission for ONE synthetic whole-file comparison. Include all requests,
+# reject missing or impossible pair counts, ties and tail regressions.
+proc jrAdmit trials wins baseline candidate oldTail newTail
+if trials != 36 goto deny
+if wins < 30 goto deny
+if wins > trials goto deny
+if candidate >= baseline goto deny
+if newTail > oldTail goto deny
+return 1
+deny:
+return 0
+end
+
 # Interpret the actual two reflected branches as paths to a nonzero return.
 # A taken equality branch must provide its comparison witness. Allow the
 # failure branch even on equality: this over-approximation cannot prove an
@@ -103,3 +116,30 @@ theorem jrReadyPrice (V R : Type1) (t : R -> R) (n : JrWord -> V) (ret : V -> R)
     P (ArchRun_jrReady V R t n ret eq lt plus sat wrap mul band bor bxor shl shr
         quot rem read8 read16 read32 read64 write8 write16 write32 write64 c e b d) :=
   wanted
+
+# Each arm of an unsigned comparison supplies its own witness. The rule
+# constrains a single row, conditioned on honest measurements and the test
+# host's parity checks. It cannot turn a pilot result into a production claim.
+def JrChoice (yes no left right : Prop) : Prop :=
+  forall (P : Prop), (yes -> left -> P) -> (no -> right -> P) -> P
+def jrOrder (lt ge : JrWord -> JrWord -> Prop) (a b : JrWord) (l r : JrPath) (z : JrWord) : Prop :=
+  JrChoice (lt a b) (ge a b) (l z) (r z)
+def JrRow (same lt ge : JrWord -> JrWord -> Prop) (t w b a p q : JrWord) : Prop :=
+  ArchBody_jrAdmit JrWord JrPath jrLit jrPass (jrFork same) (jrOrder lt ge)
+    jrFirst jrFirst jrFirst jrFirst jrFirst jrFirst jrFirst jrFirst jrFirst
+    jrRead jrRead jrRead jrRead jrRead jrRead jrWrite jrWrite jrWrite jrWrite t w b a p q 0x0
+
+theorem jrRowEvidence (same lt ge : JrWord -> JrWord -> Prop) (t w b a p q : JrWord)
+    (hit : JrRow same lt ge t w b a p q) (P : Prop)
+    (k : same t 0x24 -> ge w 0x1e -> ge t w -> lt a b -> ge p q -> P) : P :=
+  let denied := fun (v : Prop) (h : v) (no : JrNever) => no P;
+  let tail := JrChoice (lt p q) (ge p q) JrNever (jrAccept 0x1);
+  let total := JrChoice (lt a b) (ge a b) tail JrNever;
+  let bound := JrChoice (lt t w) (ge t w) JrNever total;
+  let enough := JrChoice (lt w 0x1e) (ge w 0x1e) JrNever bound;
+  hit P (fun (count : same t 0x24) (s1 : enough) =>
+    s1 P (denied (lt w 0x1e)) (fun (wins : ge w 0x1e) (s2 : bound) =>
+      s2 P (denied (lt t w)) (fun (valid : ge t w) (s3 : total) =>
+        s3 P (fun (faster : lt a b) (s4 : tail) =>
+          s4 P (denied (lt p q)) (fun (stable : ge p q) (ok : jrAccept 0x1) =>
+            k count wins valid faster stable)) (denied (ge a b))))) (fun (no : JrNever) => no P)

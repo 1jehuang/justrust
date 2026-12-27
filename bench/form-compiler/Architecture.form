@@ -1,9 +1,12 @@
 architecture 2
-module Policy d9ef452545658e8e774e12aa83ddfa5d9bb1007a19605dfe720abfb151c42aa5
+module Policy 7f1a73b24baf8f0cd67af7514ad11ce8f431feb9c559f904ae4bce7673ffeaf6
 proc jrSameAbi 4 -----/-----
 flow jrSameAbi : eq x1 x3 (eq x2 x4 (ret (n 0x1)) (ret (n 0x0))) (ret (n 0x0))
 proc jrReady 4 -----/-----
 flow jrReady : eq x1 x2 (eq x3 (n 0x0) (eq x4 (n 0x0) (ret (n 0x1)) (ret (n 0x0))) (ret (n 0x0))) (ret (n 0x0))
+proc jrAdmit 6 -----/-----
+flow jrAdmit : eq x1 (n 0x24) (lt x2 (n 0x1e) (ret (n 0x0)) (lt x1 x2 (ret (n 0x0)) (lt x4 x3 (lt x5 x6 (ret (n 0x0)) (ret (n 0x1))) (ret (n 0x0))))) (ret (n 0x0))
+law jrRowEvidence : forall (same lt ge : JrWord -> JrWord -> Prop) (t w b a p q : JrWord) (hit : JrRow same lt ge t w b a p q) (P : Prop) (k : same t 0x24 -> ge w 0x1e -> ge t w -> lt a b -> ge p q -> P), P
 law jrSignatureSafe : forall (same : JrWord -> JrWord -> Prop) (r a s b : JrWord) (hit : JrSkips same r a s b) (P : Prop) (k : same r s -> same a b -> P), P
 law jrSignatureLive : forall (same : JrWord -> JrWord -> Prop) (r a s b : JrWord) (hr : same r s) (ha : same a b), JrSkips same r a s b
 law jrPublishSafe : forall (same : JrWord -> JrWord -> Prop) (c e b d : JrWord) (hit : JrAllows same c e b d) (P : Prop) (k : same c e -> same b 0x0 -> same d 0x0 -> P), P
