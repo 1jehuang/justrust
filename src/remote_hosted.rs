@@ -50,6 +50,8 @@ fn host_status_path() -> Result<&'static str> {
 }
 const ENV_FILE: &str = "jcode-subscription.env";
 const POLL: Duration = Duration::from_secs(2);
+const CONNECT_PATH: &str = "build/host/connect";
+const MAX_CONNECT_HOLD: Duration = Duration::from_secs(15);
 /// First creation includes boot and provisioning. Fresh Windows Sysprep boots
 /// need more headroom than Linux cloud-init, but both waits remain bounded.
 fn connect_timeout(windows: bool) -> Duration {
@@ -560,6 +562,47 @@ fn network_timing(values: &str) -> Option<String> {
 }
 
 pub fn request(c: &Creds, method: &str, path: &str, body: Option<&Value>) -> Result<Resp> {
+    request_with_hold(c, method, path, body).map(|(response, _)| response)
+}
+
+/// Strip curl's leading header blocks (including proxy CONNECT and 1xx).
+/// Never expose header text. Dates, overflow and malformed values are
+/// indefinite holds: don't guess a shorter delay from the local clock.
+fn connect_headers(mut text: &str) -> (&str, Duration) {
+    let mut hold = Duration::ZERO;
+    while text.starts_with("HTTP/") {
+        loop {
+            let Some((line, rest)) = text.split_once('\n') else {
+                return ("", Duration::MAX);
+            };
+            text = rest;
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("Retry-After")
+            {
+                let value = value.trim_matches([' ', '\t']);
+                let delay = if value.bytes().all(|b| b.is_ascii_digit()) {
+                    value.parse().ok().map(Duration::from_secs)
+                } else {
+                    None
+                };
+                hold = hold.max(delay.unwrap_or(Duration::MAX));
+            }
+        }
+    }
+    (text, hold)
+}
+
+fn request_with_hold(
+    c: &Creds,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<(Resp, Duration)> {
+    let connect = method == "POST" && path == CONNECT_PATH;
     let timing = admission_timing_enabled(
         method,
         path,
@@ -567,6 +610,10 @@ pub fn request(c: &Creds, method: &str, path: &str, body: Option<&Value>) -> Res
     );
     let run = |ipv6: bool| -> Result<std::process::Output> {
         let (mut cmd, config) = curl_with_timing(c, method, path, body, timing);
+        if connect {
+            // Unlike %header{retry-after}, this works before curl 7.84.
+            cmd.arg("--include");
+        }
         if ipv6 {
             cmd.arg("-6");
         }
@@ -620,10 +667,13 @@ pub fn request(c: &Creds, method: &str, path: &str, body: Option<&Value>) -> Res
     {
         eprintln!("justrust trace: network {metrics}");
     }
-    Ok(Resp {
-        code,
-        body: serde_json::from_str(text).unwrap_or(Value::Null),
-    })
+    let (text, hold) = if connect {
+        connect_headers(text)
+    } else {
+        (text, Duration::ZERO)
+    };
+    let body = serde_json::from_str(text).unwrap_or(Value::Null);
+    Ok((Resp { code, body }, hold))
 }
 
 /// curl exit codes for a connection that failed before any HTTP exchange:
@@ -2206,17 +2256,19 @@ fn connect_with_clock(
     let mut stopping = Duration::ZERO;
     let mut polled = start;
     loop {
-        let r = request(c, "POST", "build/host/connect", Some(&body))?;
+        let (r, hold) = request_with_hold(c, "POST", CONNECT_PATH, Some(&body))?;
         let current = clock();
         let since = current.duration_since(polled);
         polled = current;
         if (200..=299).contains(&r.code) && r.body["state"] == "stopping" {
             stopping = (stopping + since).min(STOP_WAIT);
         }
+        let spent = || clock().duration_since(start).saturating_sub(stopping);
         if !windows
             && native_mode != Some(true)
             && !native_only_requested(native_mode)
             && r.code == 400
+            && hold.is_zero()
             && r.body["error"]["code"] == "invalid_request"
             && body.get("native_transport").is_some()
         {
@@ -2255,10 +2307,10 @@ fn connect_with_clock(
                 }
             }
             502..=504 => {
-                let Some(delay) = connect_retry_delay(&r, platform, transient_retries, poll) else {
+                let Some(delay) = connect_retry_delay(&r, platform, transient_retries, poll, hold)
+                else {
                     return Err(api_error(&r));
                 };
-                let spent = || clock().duration_since(start).saturating_sub(stopping);
                 if spent().saturating_add(delay) >= timeout {
                     return Err(api_error(&r));
                 }
@@ -2286,8 +2338,8 @@ fn connect_with_clock(
             }
             _ => return Err(api_error(&r)),
         }
-        let spent = clock().duration_since(start).saturating_sub(stopping);
-        if spent >= timeout {
+        let left = timeout.saturating_sub(spent());
+        if left.is_zero() {
             bail!(
                 "{}",
                 platform_guidance(
@@ -2299,14 +2351,27 @@ fn connect_with_clock(
                 )
             );
         }
-        sleep(poll_wait(&r.body, poll, timeout.saturating_sub(spent)));
+        let delay = poll_wait(&r.body, poll, left).max(hold);
+        if !hold.is_zero() && (hold > MAX_CONNECT_HOLD || delay >= left) {
+            bail!(platform_guidance(UNAVAILABLE.into(), platform));
+        }
+        sleep(delay);
+        if !hold.is_zero() && spent() >= timeout {
+            bail!(platform_guidance(UNAVAILABLE.into(), platform));
+        }
     }
 }
 
 /// Only transient responses from the idempotent host/connect endpoint.
 /// Don't reinterpret typed capacity, maintenance, account or storage errors
 /// as a request for more traffic. Non-Linux negotiation keeps its old limit.
-fn connect_retry_delay(r: &Resp, platform: &str, retries: u32, poll: Duration) -> Option<Duration> {
+fn connect_retry_delay(
+    r: &Resp,
+    platform: &str,
+    retries: u32,
+    poll: Duration,
+    hold: Duration,
+) -> Option<Duration> {
     let code = &r.body["error"]["code"];
     let linux = platform == "linux";
     let unavailable = r.code == 503 && code == "build_unavailable";
@@ -2320,12 +2385,13 @@ fn connect_retry_delay(r: &Resp, platform: &str, retries: u32, poll: Duration) -
         .as_u64()
         .map(Duration::from_secs)
         .unwrap_or_default()
+        .max(hold)
         .max(Duration::from_millis(
             r.body["retry_after_ms"].as_u64().unwrap_or(0),
         ));
     // A long server-directed hold isn't a short transient. Return the
     // original error instead of silently retrying earlier than requested.
-    (hint <= Duration::from_secs(15)).then(|| wait.max(hint))
+    (hint <= MAX_CONNECT_HOLD).then(|| wait.max(hint))
 }
 
 /// How long to wait before the next connect poll: the server's
@@ -2338,8 +2404,7 @@ fn poll_wait(body: &Value, poll: Duration, left: Duration) -> Duration {
         .as_u64()
         .map(Duration::from_millis)
         .unwrap_or(poll);
-    hint.clamp(min_wait, Duration::from_secs(15).max(poll))
-        .min(left)
+    hint.clamp(min_wait, MAX_CONNECT_HOLD.max(poll)).min(left)
 }
 
 /// One line per host key, pinned to `address` (and port when not 22).
@@ -3663,6 +3728,115 @@ mod tests {
     }
 
     #[test]
+    fn connect_honors_http_holds_alongside_backoff_and_body_hints() {
+        let (c, seen) = mock_headers(
+            vec![
+                (502, "gateway"),
+                (
+                    503,
+                    r#"{"error":{"code":"build_unavailable","retry_after":8},"retry_after_ms":9000}"#,
+                ),
+                (202, r#"{"ready":false,"retry_after_ms":500}"#),
+                (504, "timeout"),
+                (200, READY),
+            ],
+            "rEtRy-AfTeR: 6\r\nX-Private: hidden\r\n",
+        );
+        let time = std::cell::Cell::new(Instant::now());
+        let mut waits = vec![];
+        connect_with_clock(
+            &c,
+            "k",
+            POLL,
+            Duration::from_secs(30),
+            ("linux", None),
+            |msg| assert!(!msg.contains("hidden")),
+            (
+                || time.get(),
+                |delay| {
+                    waits.push(delay);
+                    time.set(time.get() + delay);
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(waits, [6, 9, 6, 8].map(Duration::from_secs));
+        assert_eq!(seen.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn connect_http_holds_never_override_deadlines_or_refusals() {
+        let down = (503, r#"{"error":{"code":"build_unavailable"}}"#);
+        let capacity = (503, r#"{"error":{"code":"build_capacity"}}"#);
+        for (reply, headers, budget, expected) in [
+            (down, "Retry-After: 7\r\n", 7, UNAVAILABLE),
+            (down, "Retry-After: 16\r\n", 30, UNAVAILABLE),
+            (
+                down,
+                "Retry-After: Wed, 21 Oct 2037 07:28:00 GMT\r\n",
+                30,
+                UNAVAILABLE,
+            ),
+            (down, "Retry-After: hidden\r\n", 30, UNAVAILABLE),
+            (
+                (504, "gateway"),
+                "Retry-After: 60\r\n",
+                90,
+                "Jcode API error 504",
+            ),
+            (capacity, "Retry-After: 1\r\n", 30, AT_CAPACITY),
+            (
+                (400, r#"{"error":{"code":"invalid_request"}}"#),
+                "Retry-After: 1\r\n",
+                30,
+                "Jcode API error 400",
+            ),
+            (
+                (202, r#"{"ready":false}"#),
+                "Retry-After: 10\r\n",
+                10,
+                UNAVAILABLE,
+            ),
+            (
+                (202, r#"{"ready":false,"retry_after_ms":10000}"#),
+                "Retry-After: 1\r\n",
+                10,
+                UNAVAILABLE,
+            ),
+        ] {
+            let (c, seen) = mock_headers(vec![reply], headers);
+            let start = Instant::now();
+            let err = connect_with_clock(
+                &c,
+                "k",
+                POLL,
+                Duration::from_secs(budget),
+                ("linux", None),
+                |msg| assert!(!msg.contains("hidden")),
+                (|| start, |_| panic!("unexpected retry")),
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn connect_headers_leave_json_and_status_footer_intact() {
+        let raw = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/2 503\r\nRetry-After: 9\r\nRetry-After: 1\r\n\r\n{\"message\":\"Retry-After: 30\"}\n503";
+        let (text, code, _) = curl_response(raw, false);
+        assert_eq!(code, 503);
+        assert_eq!(
+            connect_headers(text),
+            (r#"{"message":"Retry-After: 30"}"#, Duration::from_secs(9))
+        );
+        for bad in ["", "+1", "1.0", "18446744073709551616", "1, 2"] {
+            let raw = format!("HTTP/1.1 502 X\r\nRetry-After: {bad}\r\n\r\ngateway");
+            assert_eq!(connect_headers(&raw), ("gateway", Duration::MAX));
+        }
+    }
+
+    #[test]
     fn connect_retries_never_extend_deadlines_or_override_a_refusal() {
         let down = (
             503,
@@ -3710,7 +3884,13 @@ mod tests {
             (503, Value::Null),
         ] {
             assert_eq!(
-                connect_retry_delay(&Resp { code: status, body }, "linux", 0, POLL),
+                connect_retry_delay(
+                    &Resp { code: status, body },
+                    "linux",
+                    0,
+                    POLL,
+                    Duration::ZERO
+                ),
                 None
             );
         }
@@ -3718,8 +3898,14 @@ mod tests {
             code: 503,
             body: json!({"error":{"code":"build_unavailable"}}),
         };
-        assert_eq!(connect_retry_delay(&r, "macos", 1, POLL), None);
-        assert_eq!(connect_retry_delay(&r, "windows", 1, POLL), None);
+        assert_eq!(
+            connect_retry_delay(&r, "macos", 1, POLL, Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            connect_retry_delay(&r, "windows", 1, POLL, Duration::ZERO),
+            None
+        );
     }
 
     #[test]
