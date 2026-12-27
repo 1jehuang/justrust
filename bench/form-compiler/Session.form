@@ -1,0 +1,192 @@
+import Item
+import State
+system implements Architecture
+
+# Stage a batch under exclusive ownership. Journal before parsing, including
+# the item being parsed when a syntax error occurs. Null/zero deletes an item.
+proc jrStage ctx edit
+local id src len count item old vec n value code
+id = load64 edit Edit_id
+src = load64 edit Edit_src
+len = load64 edit Edit_len
+store64 ctx id Session_error
+count = load64 ctx Session_count
+if id >= count goto invalid
+if len > 65535 goto invalid
+item = call jrAt ctx id
+value = load64 item Cell_staged
+if value != 0 goto duplicate
+store64 item 1 Cell_staged
+store64 item id Cell_id
+old = item + Item_size
+value = call jrCopy old item
+vec = load64 ctx Session_journal
+n = load64 ctx Session_touched
+value = call jrPut vec n item
+n = n + 1
+store64 ctx n Session_touched
+if src == 0 goto erase
+code = call jrParse src len id item
+if code != 0 goto syntax
+goto staged
+erase:
+if len != 0 goto invalid
+value = call jrClear item
+staged:
+value = call jrChanged item old
+store64 item value Cell_changed
+return 0
+syntax:
+value = load64 item Item_pos
+store64 ctx value Session_pos
+return code
+invalid:
+return 4
+duplicate:
+return 5
+end
+
+proc jrPublishItem ctx item
+local edge kind target used vec n
+edge = item + Cell_lhs
+kind = load64 item Item_left
+target = load64 item Item_a
+used = call jrLink ctx item edge kind target
+edge = item + Cell_rhs
+kind = load64 item Item_right
+target = load64 item Item_b
+used = call jrLink ctx item edge kind target
+used = load64 item Cell_queued
+if used != 0 goto done
+store64 item 1 Cell_queued
+vec = load64 ctx Session_pending
+n = load64 ctx Session_dirty
+used = call jrPut vec n item
+n = n + 1
+store64 ctx n Session_dirty
+done:
+return 0
+end
+
+# No fallible work after the decision to commit. Neither incoming edges nor
+# the pending emission queue change before this point.
+proc jrSettle ctx success
+local n vec item old changed unused
+unused = call jrSettleShapes ctx success
+vec = load64 ctx Session_journal
+n = load64 ctx Session_touched
+again:
+if n == 0 goto done
+n = n - 1
+item = call jrGet vec n
+changed = load64 item Cell_changed
+store64 item 0 Cell_staged
+store64 item 0 Cell_changed
+if success == 0 goto restore
+if changed == 0 goto again
+unused = call jrPublishItem ctx item
+goto again
+restore:
+old = item + Item_size
+unused = call jrCopy item old
+goto again
+done:
+store64 ctx 0 Session_touched
+return 0
+end
+
+# CHECK entry. A failure poisons publication until an explicit new batch
+# relative to the last accepted generation succeeds. No codegen on check.
+proc jrApply ctx expected edits n
+local gen count code unused
+gen = load64 ctx Session_gen
+if gen != expected goto stale
+if gen == 0xffffffffffffffff goto stale
+store64 ctx 1 Session_blocked
+store64 ctx 0 Session_checked
+store64 ctx 0 Session_shaped
+store64 ctx 0 Session_emitted
+store64 ctx 0 Session_pos
+store64 ctx 0 Session_error
+count = load64 ctx Session_count
+if n > count goto invalid
+if n == 0 goto validate
+if edits == 0 goto invalid
+again:
+code = call jrStage ctx edits
+if code != 0 goto abort
+edits = edits + Edit_size
+n = n - 1
+if n != 0 goto again
+validate:
+code = call jrCheckDelta ctx
+if code != 0 goto abort
+code = call jrShapeDelta ctx
+if code != 0 goto abort
+unused = call jrSettle ctx 1
+gen = gen + 1
+store64 ctx gen Session_gen
+store64 ctx 0 Session_blocked
+store64 ctx 0 Session_error
+return 0
+abort:
+unused = call jrSettle ctx 0
+return code
+stale:
+return 3
+invalid:
+return 4
+end
+
+# BUILD entry. Changes from multiple accepted checks coalesce. Stable slots
+# mean no relocation or rewriting of any other compiled function.
+proc jrBuild ctx expected
+local gen blocked n vec image item id p unused
+gen = load64 ctx Session_gen
+if gen != expected goto stale
+blocked = load64 ctx Session_blocked
+if blocked != 0 goto failed
+n = load64 ctx Session_dirty
+store64 ctx n Session_emitted
+vec = load64 ctx Session_pending
+image = load64 ctx Session_image
+again:
+if n == 0 goto done
+n = n - 1
+item = call jrGet vec n
+id = load64 item Cell_id
+p = id * 32
+p = image + p
+unused = call jrEmit p item id
+store64 item 0 Cell_queued
+goto again
+done:
+store64 ctx 0 Session_dirty
+return 0
+stale:
+return 3
+failed:
+return 13
+end
+
+# Resolve entry only for a fully published, current image. Callers retain
+# exclusive ownership from validation through the end of execution.
+proc jrEntry ctx expected id
+local gen blocked dirty ok count item present image p
+gen = load64 ctx Session_gen
+blocked = load64 ctx Session_blocked
+dirty = load64 ctx Session_dirty
+ok = call jrReady gen expected blocked dirty
+if ok == 0 goto deny
+count = load64 ctx Session_count
+if id >= count goto deny
+item = call jrAt ctx id
+present = load64 item Item_result
+if present == 0 goto deny
+image = load64 ctx Session_image
+p = id * 32
+p = image + p
+return p
+deny:
+return 0
+end

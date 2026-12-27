@@ -1,0 +1,9 @@
+# Single-owner, zero-initialized, fixed-capacity arena. Pointers are stable
+# for its lifetime. Only the first nine fields are read by the test host.
+layout Session where count : 8; gen : 8; blocked : 8; dirty : 8; checked : 8; shaped : 8; emitted : 8; error : 8; pos : 8; nodes : 8; journal : 8; queue : 8; stack : 8; pending : 8; image : 8; touched : 8; affected : 8
+layout Edit where id : 8; src : 8; len : 8
+# Each cell begins with the proposed Item and a journal copy of the old Item.
+# Then two intrusive reverse edges and their target's list head. An edge's
+# back pointer addresses the link which currently points to that edge.
+layout Edge where next : 8; back : 8; owner : 8
+layout Cell at 128 where lhs : 8; lhsBack : 8; lhsOwner : 8; rhs : 8; rhsBack : 8; rhsOwner : 8; head : 8; staged : 8; queued : 8; state : 8; depth : 8; work : 8; tempDepth : 8; tempWork : 8; changed : 8; id : 8

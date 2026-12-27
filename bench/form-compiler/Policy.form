@@ -1,0 +1,105 @@
+system implements Architecture
+
+# Instance callers read the explicit signature, never the implementation.
+# Result 0 denotes absence, so this also compares existence.
+proc jrSameAbi oldResult oldArgs result args
+if oldResult != result goto noMatch
+if oldArgs != args goto noMatch
+return 1
+noMatch:
+return 0
+end
+
+# A failed transaction leaves the last good graph intact but blocks entry.
+# A successful check can still have unpublished object fragments.
+proc jrReady current expected blocked dirty
+if current != expected goto deny
+if blocked != 0 goto deny
+if dirty != 0 goto deny
+return 1
+deny:
+return 0
+end
+
+# Interpret the actual two reflected branches as paths to a nonzero return.
+# A taken equality branch must provide its comparison witness. Allow the
+# failure branch even on equality: this over-approximation cannot prove an
+# unsafe return safe. The relation can be observational equality of words.
+def JrWord : Type1 := forall (X : Type), (X -> X -> X) -> (X -> X -> X) -> (X -> X -> X) -> (X -> X -> X) -> (X -> X -> X) -> (X -> X -> X) -> X -> X -> X
+def JrNever : Prop := forall (P : Prop), P
+def jrLit (x : JrWord) : JrWord := x
+def jrTake (a b : Prop) : Prop := a
+def jrAccept (x : JrWord) : Prop := x Prop jrTake jrTake jrTake jrTake jrTake jrTake (forall (P : Prop), P -> P) JrNever
+def jrBranch (same : JrWord -> JrWord -> Prop) (a b : JrWord) (l r : Prop) : Prop :=
+  forall (P : Prop), (same a b -> l -> P) -> (r -> P) -> P
+def JrPath : Type1 := JrWord -> Prop
+def jrPass (x z : JrWord) : Prop := jrAccept x
+def jrFork (same : JrWord -> JrWord -> Prop) (a b : JrWord) (l r : JrPath) (z : JrWord) : Prop :=
+  jrBranch same a b (l z) (r z)
+# Unused handlers: both procedures have empty effect masks and their exact
+# reflected flows admit only constants, equality branches and returns.
+def jrFirst (a b : JrWord) : JrWord := a
+def jrRead (a b : JrWord) (k : JrWord -> JrPath) (z : JrWord) : Prop := JrNever
+def jrWrite (a b v : JrWord) (k : JrPath) (z : JrWord) : Prop := JrNever
+
+def JrSkips (same : JrWord -> JrWord -> Prop) (r a s b : JrWord) : Prop :=
+  ArchBody_jrSameAbi JrWord JrPath jrLit jrPass (jrFork same) (jrFork same)
+    jrFirst jrFirst jrFirst jrFirst jrFirst jrFirst jrFirst jrFirst jrFirst
+    jrRead jrRead jrRead jrRead jrRead jrRead jrWrite jrWrite jrWrite jrWrite r a s b 0x0
+
+theorem jrSignatureSafe (same : JrWord -> JrWord -> Prop) (r a s b : JrWord)
+    (hit : JrSkips same r a s b) (P : Prop) (k : same r s -> same a b -> P) : P :=
+  hit P (fun (hr : same r s) (step : jrBranch same a b (jrAccept 0x1) JrNever) =>
+    step P (fun (ha : same a b) (ok : jrAccept 0x1) => k hr ha) (fun (no : JrNever) => no P))
+    (fun (no : JrNever) => no P)
+
+def JrAllows (same : JrWord -> JrWord -> Prop) (c e b d : JrWord) : Prop :=
+  ArchBody_jrReady JrWord JrPath jrLit jrPass (jrFork same) (jrFork same)
+    jrFirst jrFirst jrFirst jrFirst jrFirst jrFirst jrFirst jrFirst jrFirst
+    jrRead jrRead jrRead jrRead jrRead jrRead jrWrite jrWrite jrWrite jrWrite c e b d 0x0
+
+theorem jrPublishSafe (same : JrWord -> JrWord -> Prop) (c e b d : JrWord)
+    (hit : JrAllows same c e b d) (P : Prop) (k : same c e -> same b 0x0 -> same d 0x0 -> P) : P :=
+  let last := jrBranch same d 0x0 (jrAccept 0x1) JrNever;
+  let fail := fun (no : JrNever) => no P;
+  hit P (fun (revision : same c e) (middle : jrBranch same b 0x0 last JrNever) =>
+    middle P (fun (clean : same b 0x0) (step : last) =>
+      step P (fun (built : same d 0x0) (ok : jrAccept 0x1) => k revision clean built) fail) fail) fail
+
+# The converse rules exclude vacuous implementations that always refuse.
+theorem jrTakeStep (same : JrWord -> JrWord -> Prop) (a b : JrWord) (l : Prop)
+    (e : same a b) (yes : l) : jrBranch same a b l JrNever :=
+  fun (P : Prop) (k : same a b -> l -> P) (f : JrNever -> P) => k e yes
+
+theorem jrSignatureLive (same : JrWord -> JrWord -> Prop) (r a s b : JrWord)
+    (hr : same r s) (ha : same a b) : JrSkips same r a s b :=
+  jrTakeStep same r s (jrBranch same a b (jrAccept 0x1) JrNever) hr
+    (jrTakeStep same a b (jrAccept 0x1) ha (fun (P : Prop) (p : P) => p))
+
+theorem jrPublishLive (same : JrWord -> JrWord -> Prop) (c e b d : JrWord)
+    (rev : same c e) (clean : same b 0x0) (ready : same d 0x0) : JrAllows same c e b d :=
+  let last := jrBranch same d 0x0 (jrAccept 0x1) JrNever;
+  jrTakeStep same c e (jrBranch same b 0x0 last JrNever) rev
+    (jrTakeStep same b 0x0 last clean
+      (jrTakeStep same d 0x0 (jrAccept 0x1) ready (fun (P : Prop) (p : P) => p)))
+
+# Exact emitted instruction prices for every branch under arbitrary handlers.
+# A branch pays four, a return three, and entry seven. These are not CPU cycles.
+def jrThree (R : Type1) (t : R -> R) (x : R) : R := t (t (t x))
+def jrFour (R : Type1) (t : R -> R) (x : R) : R := t (jrThree R t x)
+def jrStart (R : Type1) (t : R -> R) (x : R) : R := jrFour R t (jrThree R t x)
+
+theorem jrReadyPrice (V R : Type1) (t : R -> R) (n : JrWord -> V) (ret : V -> R)
+    (eq lt : V -> V -> R -> R -> R)
+    (plus sat wrap mul band bor bxor shl shr : V -> V -> V)
+    (quot rem read8 read16 read32 read64 : V -> V -> (V -> R) -> R)
+    (write8 write16 write32 write64 : V -> V -> V -> R -> R)
+    (c e b d : V) (P : R -> Prop)
+    (wanted : P (jrStart R t (jrFour R t (eq c e
+      (jrFour R t (eq b (n 0x0)
+        (jrFour R t (eq d (n 0x0) (jrThree R t (ret (n 0x1))) (jrThree R t (ret (n 0x0)))))
+        (jrThree R t (ret (n 0x0)))))
+      (jrThree R t (ret (n 0x0))))))) :
+    P (ArchRun_jrReady V R t n ret eq lt plus sat wrap mul band bor bxor shl shr
+        quot rem read8 read16 read32 read64 write8 write16 write32 write64 c e b d) :=
+  wanted

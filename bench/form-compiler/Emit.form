@@ -1,0 +1,121 @@
+import Item
+system implements Architecture
+
+# Linux x86-64 development images. Every function starts at offset 32 * id.
+# Internal ABI: preserve EDI (the input), return u32/normalized bool in EAX.
+# RBX saves the left operand across calls. No absolute pointers or host imports.
+proc jrOperandCode out off id kind value
+local p rel pc
+p = out + off
+if kind == 3 goto param
+if kind >= 4 goto invoke
+store8 p 0xb8
+store32 p value 1
+off = off + 5
+return off
+param:
+# mov eax, edi
+store16 p 0xf889
+off = off + 2
+return off
+invoke:
+# call rel32. Even the furthest two slots are less than 2 MiB apart.
+off = off + 5
+pc = id << 5
+pc = pc + off
+rel = value << 5
+rel = rel -% pc
+store8 p 0xe8
+store32 p rel 1
+return off
+end
+
+proc jrCondition op
+if op == 7 goto equal
+if op == 8 goto below
+if op == 9 goto different
+if op == 10 goto belowEqual
+if op == 11 goto above
+return 0x93
+equal:
+return 0x94
+below:
+return 0x92
+different:
+return 0x95
+belowEqual:
+return 0x96
+above:
+return 0x97
+end
+
+proc jrBinaryCode p op
+local cc
+if op == 1 goto addOp
+if op == 2 goto subOp
+if op == 3 goto mulOp
+if op == 4 goto xorOp
+if op == 5 goto andOp
+if op == 6 goto orOp
+# cmp ebx, eax / setcc al / movzx eax, al
+cc = call jrCondition op
+store16 p 0xc339
+store8 p 0x0f 2
+store8 p cc 3
+store32 p 0xc0b60fc0 4
+return 8
+addOp:
+store16 p 0xd801
+return 2
+subOp:
+# sub ebx, eax / mov eax, ebx
+store32 p 0xd889c329
+return 4
+mulOp:
+store16 p 0xaf0f
+store8 p 0xc3 2
+return 3
+xorOp:
+store16 p 0xd831
+return 2
+andOp:
+store16 p 0xd821
+return 2
+orOp:
+store16 p 0xd809
+return 2
+end
+
+# A zeroed slot is absent. The loader must check membership before entry.
+# Longest body: endbr64 + push + lhs + mov + rhs + comparison + pop + ret
+#                4       + 1    + 5   + 2   + 5   + 8          + 1   + 1 = 27.
+proc jrEmit out item id
+local k v op off p size
+store64 out 0
+store64 out 0 8
+store64 out 0 16
+store64 out 0 24
+k = load64 item Item_result
+if k == 0 goto done
+store32 out 0xfa1e0ff3
+store8 out 0x53 4
+k = load64 item Item_left
+v = load64 item Item_a
+off = call jrOperandCode out 5 id k v
+op = load64 item Item_op
+if op == 0 goto finish
+p = out + off
+store16 p 0xc389
+off = off + 2
+k = load64 item Item_right
+v = load64 item Item_b
+off = call jrOperandCode out off id k v
+p = out + off
+size = call jrBinaryCode p op
+off = off + size
+finish:
+p = out + off
+store16 p 0xc35b
+done:
+return 0
+end

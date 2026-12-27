@@ -1,0 +1,265 @@
+import Item
+import State
+system implements Architecture
+
+# A shape fact bounds call depth and total dynamic calls for this acyclic,
+# branch-free subset. Ordinary changes to values or operators cannot affect it.
+proc jrChild ctx kind value
+local p
+if kind < 4 goto none
+p = call jrAt ctx value
+return p
+none:
+return 0
+end
+
+proc jrDifferentTarget a b
+local ka kb x y
+ka = load64 a
+kb = load64 b
+if ka < 4 goto noOld
+if kb < 4 goto changed
+x = load64 a 8
+y = load64 b 8
+if x != y goto changed
+return 0
+noOld:
+if kb >= 4 goto changed
+return 0
+changed:
+return 1
+end
+
+proc jrNewShape item
+local old x y a b k
+old = item + Item_size
+x = load64 item Item_result
+y = load64 old Item_result
+if x == 0 goto removed
+if y == 0 goto changed
+a = item + Item_left
+b = old + Item_left
+k = call jrDifferentTarget a b
+if k != 0 goto changed
+a = item + Item_right
+b = old + Item_right
+k = call jrDifferentTarget a b
+return k
+removed:
+if y == 0 goto same
+changed:
+return 1
+same:
+return 0
+end
+
+# State: 0 clean, 1 in affected set, 2 on DFS stack, 3 computed.
+proc jrEnqueue ctx item
+local state i vec unused
+state = load64 item Cell_state
+if state != 0 goto done
+store64 item 1 Cell_state
+i = load64 ctx Session_affected
+vec = load64 ctx Session_queue
+unused = call jrPut vec i item
+i = i + 1
+store64 ctx i Session_affected
+done:
+return 0
+end
+
+# Close the changed roots over the OLD reverse edges. A caller with a new
+# edge is itself a changed root. So no new subscriber can be missed.
+proc jrAffected ctx
+local vec i n item changed shape edge caller unused
+vec = load64 ctx Session_journal
+n = load64 ctx Session_touched
+i = 0
+seed:
+if i >= n goto expand
+item = call jrGet vec i
+changed = load64 item Cell_changed
+if changed == 0 goto nextSeed
+shape = call jrNewShape item
+if shape == 0 goto nextSeed
+unused = call jrEnqueue ctx item
+nextSeed:
+i = i + 1
+goto seed
+expand:
+vec = load64 ctx Session_queue
+i = 0
+pop:
+n = load64 ctx Session_affected
+if i >= n goto done
+item = call jrGet vec i
+i = i + 1
+edge = load64 item Cell_head
+users:
+if edge == 0 goto pop
+caller = load64 edge Edge_owner
+unused = call jrEnqueue ctx caller
+edge = load64 edge Edge_next
+goto users
+done:
+return 0
+end
+
+proc jrColor item
+local state
+if item == 0 goto finished
+state = load64 item Cell_state
+return state
+finished:
+return 0
+end
+
+proc jrDepth item
+local v
+if item == 0 goto leaf
+v = load64 item Cell_state
+if v == 3 goto pending
+v = load64 item Cell_depth
+return v
+pending:
+v = load64 item Cell_tempDepth
+return v
+leaf:
+return 0
+end
+
+proc jrWork item
+local v
+if item == 0 goto leaf
+v = load64 item Cell_state
+if v == 3 goto pending
+v = load64 item Cell_work
+return v
+pending:
+v = load64 item Cell_tempWork
+return v
+leaf:
+return 0
+end
+
+# Resource limits are explicit unsupported cases, not Rust type errors.
+proc jrFinishShape ctx item left right
+local a b depth work n
+n = load64 item Item_result
+depth = 0
+work = 0
+if n == 0 goto save
+a = call jrDepth left
+b = call jrDepth right
+depth = a
+if b <= a goto taller
+depth = b
+taller:
+depth = depth + 1
+if depth > 512 goto tooMuch
+a = call jrWork left
+b = call jrWork right
+work = a + b
+work = work + 1
+if work > 1048576 goto tooMuch
+save:
+store64 item depth Cell_tempDepth
+store64 item work Cell_tempWork
+store64 item 3 Cell_state
+n = load64 ctx Session_shaped
+n = n + 1
+store64 ctx n Session_shaped
+return 0
+tooMuch:
+return 12
+end
+
+# Explicit stack, not native recursion. An active child means a cycle.
+# Each pushed cell was queued and is colored before descending, so the
+# stack and queue never need more than one word per cell each.
+proc jrVisit ctx root
+local stack top i item k v left right c child err unused
+stack = load64 ctx Session_stack
+unused = call jrPut stack 0 root
+top = 1
+again:
+if top == 0 goto done
+i = top - 1
+item = call jrGet stack i
+store64 item 2 Cell_state
+k = load64 item Item_left
+v = load64 item Item_a
+left = call jrChild ctx k v
+c = call jrColor left
+if c == 2 goto cycle
+if c == 1 goto pushLeft
+k = load64 item Item_right
+v = load64 item Item_b
+right = call jrChild ctx k v
+c = call jrColor right
+if c == 2 goto cycle
+if c == 1 goto pushRight
+err = call jrFinishShape ctx item left right
+if err != 0 goto fail
+top = i
+goto again
+pushLeft:
+child = left
+goto push
+pushRight:
+child = right
+push:
+unused = call jrPut stack top child
+top = top + 1
+goto again
+cycle:
+err = 11
+fail:
+v = load64 item Cell_id
+store64 ctx v Session_error
+return err
+done:
+return 0
+end
+
+proc jrShapeDelta ctx
+local vec n i item state err
+err = call jrAffected ctx
+vec = load64 ctx Session_queue
+n = load64 ctx Session_affected
+i = 0
+again:
+if i >= n goto done
+item = call jrGet vec i
+state = load64 item Cell_state
+if state == 3 goto next
+err = call jrVisit ctx item
+if err != 0 goto fail
+next:
+i = i + 1
+goto again
+fail:
+return err
+done:
+return 0
+end
+
+proc jrSettleShapes ctx success
+local vec n item d w
+vec = load64 ctx Session_queue
+n = load64 ctx Session_affected
+again:
+if n == 0 goto done
+n = n - 1
+item = call jrGet vec n
+store64 item 0 Cell_state
+if success == 0 goto again
+d = load64 item Cell_tempDepth
+w = load64 item Cell_tempWork
+store64 item d Cell_depth
+store64 item w Cell_work
+goto again
+done:
+store64 ctx 0 Session_affected
+return 0
+end

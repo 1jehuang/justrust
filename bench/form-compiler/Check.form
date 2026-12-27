@@ -1,0 +1,161 @@
+import Item
+import State
+system implements Architecture
+
+# Return 1 for u32, 2 for bool, or a diagnostic status >= 6.
+proc jrOperandType ctx args kind id
+local count other actual result
+if kind < 3 goto literal
+if kind == 3 goto param
+if kind == 5 goto requireParam
+goto lookup
+requireParam:
+if args == 0 goto unbound
+lookup:
+count = load64 ctx Session_count
+if id >= count goto missing
+other = call jrAt ctx id
+result = load64 other Item_result
+if result == 0 goto missing
+actual = load64 other Item_args
+actual = actual + 4
+if actual != kind goto arity
+return result
+literal:
+return kind
+param:
+if args == 0 goto unbound
+return 1
+missing:
+return 6
+arity:
+return 7
+unbound:
+return 8
+end
+
+# Reject statically overflowing literal arithmetic under the default Rust
+# lint. Dynamic u32 arithmetic uses the release (unchecked overflow) profile.
+proc jrConstant op a b
+local value
+if op == 1 goto sum
+if op == 2 goto difference
+value = a * b
+goto bounds
+sum:
+value = a + b
+goto bounds
+difference:
+if a < b goto overflow
+return 0
+bounds:
+if value > 4294967295 goto overflow
+return 0
+overflow:
+return 10
+end
+
+proc jrType ctx item
+local left right a b op first second want args code
+want = load64 item Item_result
+if want == 0 goto good
+args = load64 item Item_args
+left = load64 item Item_left
+a = load64 item Item_a
+first = call jrOperandType ctx args left a
+if first > 2 goto badLeft
+op = load64 item Item_op
+if op == 0 goto matchType
+right = load64 item Item_right
+b = load64 item Item_b
+second = call jrOperandType ctx args right b
+if second > 2 goto badRight
+if first != second goto mismatch
+if op >= 7 goto compare
+if op >= 4 goto matchType
+if first != 1 goto mismatch
+if left != 1 goto matchType
+if right != 1 goto matchType
+code = call jrConstant op a b
+if code != 0 goto badConst
+goto matchType
+compare:
+first = 2
+matchType:
+if first != want goto mismatch
+good:
+return 0
+badLeft:
+return first
+badRight:
+return second
+mismatch:
+return 9
+badConst:
+return code
+end
+
+proc jrCheckOne ctx item
+local n id result
+n = load64 ctx Session_checked
+n = n + 1
+store64 ctx n Session_checked
+result = call jrType ctx item
+if result == 0 goto done
+id = load64 item Cell_id
+store64 ctx id Session_error
+done:
+return result
+end
+
+# Edits have all been staged. Type check them against the final environment,
+# not a sequence of partially installed signatures. Changed callers are checked
+# by the outer loop. A resubmitted but identical caller still needs rechecking.
+proc jrCheckUsers ctx item
+local edge caller changed code
+edge = load64 item Cell_head
+again:
+if edge == 0 goto done
+caller = load64 edge Edge_owner
+changed = load64 caller Cell_changed
+if changed != 0 goto next
+code = call jrCheckOne ctx caller
+if code != 0 goto fail
+next:
+edge = load64 edge Edge_next
+goto again
+fail:
+return code
+done:
+return 0
+end
+
+proc jrCheckDelta ctx
+local i count vec item changed old a b c d same code
+vec = load64 ctx Session_journal
+count = load64 ctx Session_touched
+i = 0
+again:
+if i >= count goto done
+item = call jrGet vec i
+changed = load64 item Cell_changed
+if changed == 0 goto next
+code = call jrCheckOne ctx item
+if code != 0 goto fail
+old = item + Item_size
+a = load64 old Item_result
+b = load64 old Item_args
+c = load64 item Item_result
+d = load64 item Item_args
+same = call jrSameAbi a b c d
+if same != 0 goto next
+code = call jrCheckUsers ctx item
+if code != 0 goto fail
+next:
+i = i + 1
+goto again
+done:
+return 0
+fail:
+return code
+end

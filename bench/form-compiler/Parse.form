@@ -1,0 +1,280 @@
+import Item
+system implements Architecture
+
+# Every parser takes [p, end), returning the next pointer or null. No NUL
+# sentinel, no read ahead at EOF. One source record is one complete item.
+proc jrSpace p limit
+local c
+again:
+if p >= limit goto done
+c = load8 p
+if c == 32 goto consume
+if c == 9 goto consume
+if c == 10 goto consume
+if c != 13 goto done
+consume:
+p = p + 1
+goto again
+done:
+return p
+end
+
+# Packed ASCII constants start at the low byte. Empty matches are not used.
+proc jrEat p limit word
+local c want
+again:
+if word == 0 goto done
+if p >= limit goto fail
+c = load8 p
+want = word & 255
+if c != want goto fail
+p = p + 1
+word = word >> 8
+goto again
+done:
+return p
+fail:
+return 0
+end
+
+proc jrPunct p limit word
+p = call jrSpace p limit
+p = call jrEat p limit word
+return p
+end
+
+# max is at most 2^32-1. Check each digit so the 64-bit multiply cannot wrap.
+proc jrDecimal p limit dest max
+local start value c
+start = p
+value = 0
+again:
+if p >= limit goto done
+c = load8 p
+if c < 48 goto done
+if c > 57 goto done
+if p == start goto digit
+if value == 0 goto fail
+digit:
+c = c - 48
+value = value * 10
+value = value + c
+if value > max goto fail
+p = p + 1
+goto again
+done:
+if p == start goto fail
+store64 dest value
+return p
+fail:
+return 0
+end
+
+proc jrAtom p limit dest
+local c value q n
+p = call jrSpace p limit
+if p >= limit goto fail
+c = load8 p
+value = dest + 8
+store64 value 0
+if c == 120 goto param
+if c == 116 goto yesValue
+if c != 102 goto number
+q = call jrEat p limit 0x65736c6166
+if q == 0 goto invoke
+store64 dest 2
+return q
+yesValue:
+q = call jrEat p limit 0x65757274
+store64 dest 2
+store64 value 1
+return q
+param:
+store64 dest 3
+p = p + 1
+return p
+number:
+p = call jrDecimal p limit value 4294967295
+if p == 0 goto fail
+store64 dest 1
+q = call jrEat p limit 0x323375
+if q != 0 goto suffixed
+n = load64 value
+if n > 2147483647 goto fail
+return p
+suffixed:
+return q
+invoke:
+p = p + 1
+p = call jrDecimal p limit value 65535
+if p == 0 goto fail
+p = call jrPunct p limit 40
+if p == 0 goto fail
+p = call jrSpace p limit
+q = call jrEat p limit 120
+if q == 0 goto nullary
+store64 dest 5
+p = call jrPunct q limit 41
+return p
+nullary:
+store64 dest 4
+p = call jrEat p limit 41
+return p
+fail:
+return 0
+end
+
+# Return operator code in the low byte, number of bytes to consume above it.
+proc jrOperator p limit
+local c d
+if p >= limit goto fail
+c = load8 p
+if c == 43 goto addOp
+if c == 45 goto subOp
+if c == 42 goto mulOp
+if c == 94 goto xorOp
+if c == 38 goto andOp
+if c == 124 goto orOp
+p = p + 1
+if p >= limit goto fail
+d = load8 p
+if d != 61 goto simple
+if c == 61 goto eqOp
+if c == 33 goto neOp
+if c == 60 goto leOp
+if c == 62 goto geOp
+return 0
+simple:
+if c == 60 goto ltOp
+if c == 62 goto gtOp
+fail:
+return 0
+addOp:
+return 0x101
+subOp:
+return 0x102
+mulOp:
+return 0x103
+xorOp:
+return 0x104
+andOp:
+return 0x105
+orOp:
+return 0x106
+eqOp:
+return 0x207
+ltOp:
+return 0x108
+neOp:
+return 0x209
+leOp:
+return 0x20a
+gtOp:
+return 0x10b
+geOp:
+return 0x20c
+end
+
+# fn fN or pub fn fN. The item's supplied ID must agree with the spelling.
+proc jrName p limit dest
+local q
+p = call jrSpace p limit
+q = call jrEat p limit 0x627570
+if q == 0 goto function
+p = call jrSpace q limit
+if p == q goto fail
+function:
+q = call jrEat p limit 0x6e66
+if q == 0 goto fail
+p = call jrSpace q limit
+if p == q goto fail
+p = call jrEat p limit 0x66
+if p == 0 goto fail
+p = call jrDecimal p limit dest 65535
+return p
+fail:
+return 0
+end
+
+proc jrSignature p limit out
+local q
+p = call jrPunct p limit 40
+if p == 0 goto fail
+p = call jrSpace p limit
+store64 out 0 Item_args
+q = call jrEat p limit 120
+if q == 0 goto close
+p = call jrPunct q limit 58
+if p == 0 goto fail
+p = call jrPunct p limit 0x323375
+if p == 0 goto fail
+store64 out 1 Item_args
+close:
+p = call jrPunct p limit 41
+if p == 0 goto fail
+p = call jrPunct p limit 0x3e2d
+if p == 0 goto fail
+p = call jrSpace p limit
+q = call jrEat p limit 0x323375
+if q == 0 goto boolean
+store64 out 1 Item_result
+p = call jrPunct q limit 123
+return p
+boolean:
+p = call jrEat p limit 0x6c6f6f62
+if p == 0 goto fail
+store64 out 2 Item_result
+p = call jrPunct p limit 123
+return p
+fail:
+return 0
+end
+
+# Diagnostic positions are the beginning of the rejected production.
+proc jrParse src len id out
+local p q limit dest word n pos
+limit = src + len
+p = src
+dest = out + Item_a
+q = call jrName p limit dest
+if q == 0 goto fail
+n = load64 out Item_a
+if n != id goto mismatch
+p = q
+q = call jrSignature p limit out
+if q == 0 goto fail
+p = q
+dest = out + Item_left
+q = call jrAtom p limit dest
+if q == 0 goto fail
+p = call jrSpace q limit
+store64 out 0 Item_op
+store64 out 0 Item_right
+store64 out 0 Item_b
+q = call jrEat p limit 125
+if q != 0 goto finish
+word = call jrOperator p limit
+if word == 0 goto fail
+n = word & 255
+store64 out n Item_op
+n = word >> 8
+p = p + n
+dest = out + Item_right
+q = call jrAtom p limit dest
+if q == 0 goto fail
+p = q
+q = call jrPunct p limit 125
+if q == 0 goto fail
+finish:
+p = call jrSpace q limit
+if p != limit goto fail
+store64 out 0 Item_pos
+return 0
+mismatch:
+store64 out 0 Item_pos
+return 2
+fail:
+pos = p - src
+store64 out pos Item_pos
+return 1
+end

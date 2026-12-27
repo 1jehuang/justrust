@@ -1,0 +1,147 @@
+import Item
+import State
+system implements Architecture
+
+# One cell and four vectors of cell pointers per possible definition.
+proc jrBytes count
+local n
+if count == 0 goto invalid
+if count > 65536 goto invalid
+n = Cell_size + 32
+n = n * count
+n = n + Session_size
+return n
+invalid:
+return 0
+end
+
+# Host provides fresh, disjoint, zero-filled allocations for arena and image.
+proc jrInit ctx bytes count image capacity
+local need n step p
+need = call jrBytes count
+if need == 0 goto invalid
+if bytes < need goto invalid
+n = count * 32
+if capacity < n goto invalid
+if ctx == 0 goto invalid
+if image == 0 goto invalid
+store64 ctx count Session_count
+store64 ctx image Session_image
+p = ctx + Session_size
+store64 ctx p Session_nodes
+n = count * Cell_size
+p = p + n
+step = count * 8
+store64 ctx p Session_journal
+p = p + step
+store64 ctx p Session_queue
+p = p + step
+store64 ctx p Session_stack
+p = p + step
+store64 ctx p Session_pending
+return 0
+invalid:
+return 14
+end
+
+# Every external index is checked by the caller before taking this address.
+proc jrAt ctx id
+local p
+p = load64 ctx Session_nodes
+id = id * Cell_size
+p = p + id
+return p
+end
+
+proc jrGet vec i
+local p
+i = i * 8
+p = vec + i
+p = load64 p
+return p
+end
+
+proc jrPut vec i value
+i = i * 8
+vec = vec + i
+store64 vec value
+return 0
+end
+
+proc jrCopy dst src
+local n x p
+n = Item_size
+again:
+n = n - 8
+x = src + n
+x = load64 x
+p = dst + n
+store64 p x
+if n == 0 goto done
+goto again
+done:
+return 0
+end
+
+proc jrClear p
+local n q
+n = Item_size
+again:
+n = n - 8
+q = p + n
+store64 q 0
+if n != 0 goto again
+return 0
+end
+
+# Compare typed bodies, not source hashes or spans. Trivia never reaches
+# the emitter. Both sides are canonicalized, including unused fields.
+proc jrChanged item old
+local i a b
+i = 0
+again:
+a = item + i
+b = old + i
+a = load64 a
+b = load64 b
+if a != b goto changed
+i = i + 8
+if i < Item_pos goto again
+return 0
+changed:
+return 1
+end
+
+# Intrusive list unlink is constant work, even for a very popular callee.
+proc jrUnlink edge
+local link next
+link = load64 edge Edge_back
+if link == 0 goto done
+next = load64 edge Edge_next
+store64 link next
+if next == 0 goto clear
+store64 next link Edge_back
+clear:
+store64 edge 0 Edge_back
+done:
+return 0
+end
+
+# Replace a single reference. A caller with two calls to the same definition
+# has two independent edges, so editing either one cannot orphan the other.
+proc jrLink ctx caller edge kind id
+local unused callee first link
+unused = call jrUnlink edge
+if kind < 4 goto done
+callee = call jrAt ctx id
+link = callee + Cell_head
+first = load64 link
+store64 edge caller Edge_owner
+store64 edge first Edge_next
+store64 edge link Edge_back
+store64 link edge
+if first == 0 goto done
+store64 first edge Edge_back
+done:
+return 0
+end

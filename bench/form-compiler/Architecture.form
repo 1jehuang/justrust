@@ -1,0 +1,152 @@
+architecture 2
+module Policy d9ef452545658e8e774e12aa83ddfa5d9bb1007a19605dfe720abfb151c42aa5
+proc jrSameAbi 4 -----/-----
+flow jrSameAbi : eq x1 x3 (eq x2 x4 (ret (n 0x1)) (ret (n 0x0))) (ret (n 0x0))
+proc jrReady 4 -----/-----
+flow jrReady : eq x1 x2 (eq x3 (n 0x0) (eq x4 (n 0x0) (ret (n 0x1)) (ret (n 0x0))) (ret (n 0x0))) (ret (n 0x0))
+law jrSignatureSafe : forall (same : JrWord -> JrWord -> Prop) (r a s b : JrWord) (hit : JrSkips same r a s b) (P : Prop) (k : same r s -> same a b -> P), P
+law jrSignatureLive : forall (same : JrWord -> JrWord -> Prop) (r a s b : JrWord) (hr : same r s) (ha : same a b), JrSkips same r a s b
+law jrPublishSafe : forall (same : JrWord -> JrWord -> Prop) (c e b d : JrWord) (hit : JrAllows same c e b d) (P : Prop) (k : same c e -> same b 0x0 -> same d 0x0 -> P), P
+law jrPublishLive : forall (same : JrWord -> JrWord -> Prop) (c e b d : JrWord) (rev : same c e) (clean : same b 0x0) (ready : same d 0x0), JrAllows same c e b d
+law jrReadyPrice : forall (V R : Type1) (t : R -> R) (n : JrWord -> V) (ret : V -> R) (eq lt : V -> V -> R -> R -> R) (plus sat wrap mul band bor bxor shl shr : V -> V -> V) (quot rem read8 read16 read32 read64 : V -> V -> (V -> R) -> R) (write8 write16 write32 write64 : V -> V -> V -> R -> R) (c e b d : V) (P : R -> Prop) (wanted : P (jrStart R t (jrFour R t (eq c e (jrFour R t (eq b (n 0x0) (jrFour R t (eq d (n 0x0) (jrThree R t (ret (n 0x1))) (jrThree R t (ret (n 0x0))))) (jrThree R t (ret (n 0x0))))) (jrThree R t (ret (n 0x0))))))), P (ArchRun_jrReady V R t n ret eq lt plus sat wrap mul band bor bxor shl shr quot rem read8 read16 read32 read64 write8 write16 write32 write64 c e b d)
+module Check cf0db8ed79c2adecf43245cf99990c25539e4bcba3bd4d4025ebe00b16ae09c7
+proc jrOperandType 4 r----/r---- jrAt
+flow jrOperandType : lt x3 (n 0x3) (ret x3) (eq x3 (n 0x3) (eq x2 (n 0x0) (ret (n 0x8)) (ret (n 0x1))) (eq x3 (n 0x5) (eq x2 (n 0x0) (ret (n 0x8)) (j1 x1 x3 x4)) (j1 x1 x3 x4)))
+cut jrOperandType lookup ctx kind id : read64 x1 (n 0x0) (fun (v5 : V) => lt x3 v5 (c1 x1 x3 (fun (v7 : V) => read64 v7 (n 0x0) (fun (v8 : V) => eq v8 (n 0x0) (ret (n 0x6)) (read64 v7 (n 0x8) (fun (v10 : V) => eq (plus v10 (n 0x4)) x2 (ret v8) (ret (n 0x7))))))) (ret (n 0x6)))
+proc jrConstant 3 -----/-----
+flow jrConstant : eq x1 (n 0x1) (j1 (plus x2 x3)) (eq x1 (n 0x2) (lt x2 x3 (ret (n 0xa)) (ret (n 0x0))) (j1 (mul x2 x3)))
+cut jrConstant bounds value : lt (n 0xffffffff) x1 (ret (n 0xa)) (ret (n 0x0))
+proc jrType 2 r----/r---- jrOperandType jrConstant
+flow jrType : read64 x2 (n 0x0) (fun (v0 : V) => eq v0 (n 0x0) (ret (n 0x0)) (read64 x2 (n 0x8) (fun (v2 : V) => read64 x2 (n 0x18) (fun (v3 : V) => read64 x2 (n 0x20) (fun (v4 : V) => c1 x1 v2 v3 v4 (fun (v5 : V) => lt (n 0x2) v5 (ret v5) (read64 x2 (n 0x10) (fun (v7 : V) => eq v7 (n 0x0) (j1 v5 v0) (read64 x2 (n 0x28) (fun (v9 : V) => read64 x2 (n 0x30) (fun (v10 : V) => c1 x1 v2 v9 v10 (fun (v11 : V) => lt (n 0x2) v11 (ret v11) (eq v5 v11 (lt v7 (n 0x7) (lt v7 (n 0x4) (eq v5 (n 0x1) (eq v3 (n 0x1) (eq v9 (n 0x1) (c2 v7 v4 v10 (fun (v19 : V) => eq v19 (n 0x0) (j1 v5 v0) (ret v19))) (j1 v5 v0)) (j1 v5 v0)) (ret (n 0x9))) (j1 v5 v0)) (j1 (n 0x2) v0)) (ret (n 0x9)))))))))))))))
+cut jrType matchType first want : eq x1 x2 (ret (n 0x0)) (ret (n 0x9))
+proc jrCheckOne 2 rw---/rw--- jrType
+flow jrCheckOne : read64 x1 (n 0x20) (fun (v0 : V) => write64 x1 (n 0x20) (plus v0 (n 0x1)) (c1 x1 x2 (fun (v3 : V) => eq v3 (n 0x0) (ret v3) (read64 x2 (n 0xf8) (fun (v5 : V) => write64 x1 (n 0x38) v5 (ret v3))))))
+proc jrCheckUsers 2 r----/rw--- jrCheckOne
+flow jrCheckUsers : read64 x2 (n 0xb0) (fun (v0 : V) => j1 x1 v0)
+cut jrCheckUsers again ctx edge : eq x2 (n 0x0) (ret (n 0x0)) (read64 x2 (n 0x10) (fun (v2 : V) => read64 v2 (n 0xf0) (fun (v3 : V) => eq v3 (n 0x0) (c1 x1 v2 (fun (v5 : V) => eq v5 (n 0x0) (j2 x1 x2) (ret v5))) (j2 x1 x2))))
+cut jrCheckUsers next ctx edge : read64 x2 (n 0x0) (fun (v7 : V) => j1 x1 v7)
+proc jrCheckDelta 1 r----/rw--- jrGet jrCheckOne jrSameAbi jrCheckUsers
+flow jrCheckDelta : read64 x1 (n 0x50) (fun (v0 : V) => read64 x1 (n 0x78) (fun (v1 : V) => j1 x1 (n 0x0) v1 v0))
+cut jrCheckDelta again ctx i count vec : lt x2 x3 (c1 x4 x2 (fun (v4 : V) => read64 v4 (n 0xf0) (fun (v5 : V) => eq v5 (n 0x0) (j2 x1 x2 x3 x4) (c2 x1 v4 (fun (v7 : V) => eq v7 (n 0x0) (read64 (plus v4 (n 0x40)) (n 0x0) (fun (v10 : V) => read64 (plus v4 (n 0x40)) (n 0x8) (fun (v11 : V) => read64 v4 (n 0x0) (fun (v12 : V) => read64 v4 (n 0x8) (fun (v13 : V) => c3 v10 v11 v12 v13 (fun (v14 : V) => eq v14 (n 0x0) (c4 x1 v4 (fun (v16 : V) => eq v16 (n 0x0) (j2 x1 x2 x3 x4) (ret v16))) (j2 x1 x2 x3 x4))))))) (ret v7)))))) (ret (n 0x0))
+cut jrCheckDelta next ctx i count vec : j1 x1 (plus x2 (n 0x1)) x3 x4
+module Arena 2541c07ba1a3344def9a8563341a6c2b26b861fc4877f886888f2d1a96fea4fb
+proc jrBytes 1 -----/-----
+flow jrBytes : eq x1 (n 0x0) (ret (n 0x0)) (lt (n 0x10000) x1 (ret (n 0x0)) (ret (plus (mul (plus (n 0x100) (n 0x20)) x1) (n 0x88))))
+proc jrInit 5 -w---/-w--- jrBytes
+flow jrInit : c1 x3 (fun (v0 : V) => eq v0 (n 0x0) (ret (n 0xe)) (lt x2 v0 (ret (n 0xe)) (lt x5 (mul x3 (n 0x20)) (ret (n 0xe)) (eq x1 (n 0x0) (ret (n 0xe)) (eq x4 (n 0x0) (ret (n 0xe)) (write64 x1 (n 0x0) x3 (write64 x1 (n 0x70) x4 (write64 x1 (n 0x48) (plus x1 (n 0x88)) (write64 x1 (n 0x50) (plus (plus x1 (n 0x88)) (mul x3 (n 0x100))) (write64 x1 (n 0x58) (plus (plus (plus x1 (n 0x88)) (mul x3 (n 0x100))) (mul x3 (n 0x8))) (write64 x1 (n 0x60) (plus (plus (plus (plus x1 (n 0x88)) (mul x3 (n 0x100))) (mul x3 (n 0x8))) (mul x3 (n 0x8))) (write64 x1 (n 0x68) (plus (plus (plus (plus (plus x1 (n 0x88)) (mul x3 (n 0x100))) (mul x3 (n 0x8))) (mul x3 (n 0x8))) (mul x3 (n 0x8))) (ret (n 0x0))))))))))))))
+proc jrAt 2 r----/r----
+flow jrAt : read64 x1 (n 0x48) (fun (v0 : V) => ret (plus v0 (mul x2 (n 0x100))))
+proc jrGet 2 r----/r----
+flow jrGet : read64 (plus x1 (mul x2 (n 0x8))) (n 0x0) (fun (v2 : V) => ret v2)
+proc jrPut 3 -w---/-w---
+flow jrPut : write64 (plus x1 (mul x2 (n 0x8))) (n 0x0) x3 (ret (n 0x0))
+proc jrCopy 2 rw---/rw---
+flow jrCopy : j1 x1 x2 (n 0x40)
+cut jrCopy again dst src n : read64 (plus x2 (sat x3 (n 0x8))) (n 0x0) (fun (v3 : V) => write64 (plus x1 (sat x3 (n 0x8))) (n 0x0) v3 (eq (sat x3 (n 0x8)) (n 0x0) (ret (n 0x0)) (j1 x1 x2 (sat x3 (n 0x8)))))
+proc jrClear 1 -w---/-w---
+flow jrClear : j1 x1 (n 0x40)
+cut jrClear again p n : write64 (plus x1 (sat x2 (n 0x8))) (n 0x0) (n 0x0) (eq (sat x2 (n 0x8)) (n 0x0) (ret (n 0x0)) (j1 x1 (sat x2 (n 0x8))))
+proc jrChanged 2 r----/r----
+flow jrChanged : j1 x1 x2 (n 0x0)
+cut jrChanged again item old i : read64 (plus x1 x3) (n 0x0) (fun (v3 : V) => read64 (plus x2 x3) (n 0x0) (fun (v4 : V) => eq v3 v4 (lt (plus x3 (n 0x8)) (n 0x38) (j1 x1 x2 (plus x3 (n 0x8))) (ret (n 0x0))) (ret (n 0x1))))
+proc jrUnlink 1 rw---/rw---
+flow jrUnlink : read64 x1 (n 0x8) (fun (v0 : V) => eq v0 (n 0x0) (ret (n 0x0)) (read64 x1 (n 0x0) (fun (v2 : V) => write64 v0 (n 0x0) v2 (eq v2 (n 0x0) (j1 x1) (write64 v2 (n 0x8) v0 (j1 x1))))))
+cut jrUnlink clear edge : write64 x1 (n 0x8) (n 0x0) (ret (n 0x0))
+proc jrLink 5 rw---/rw--- jrUnlink jrAt
+flow jrLink : c1 x3 (fun (v0 : V) => lt x4 (n 0x4) (ret (n 0x0)) (c2 x1 x5 (fun (v2 : V) => read64 (plus v2 (n 0xb0)) (n 0x0) (fun (v4 : V) => write64 x3 (n 0x10) x2 (write64 x3 (n 0x0) v4 (write64 x3 (n 0x8) (plus v2 (n 0xb0)) (write64 (plus v2 (n 0xb0)) (n 0x0) x3 (eq v4 (n 0x0) (ret (n 0x0)) (write64 v4 (n 0x8) x3 (ret (n 0x0)))))))))))
+module Parse f9f7431a05cc585d776401a7d1f34776bed92a465e9aac013fc7aee2966736e3
+proc jrSpace 2 r----/r----
+flow jrSpace : j1 x1 x2
+cut jrSpace again p limit : lt x1 x2 (read8 x1 (n 0x0) (fun (v1 : V) => eq v1 (n 0x20) (j2 x1 x2) (eq v1 (n 0x9) (j2 x1 x2) (eq v1 (n 0xa) (j2 x1 x2) (eq v1 (n 0xd) (j2 x1 x2) (ret x1)))))) (ret x1)
+cut jrSpace consume p limit : j1 (plus x1 (n 0x1)) x2
+proc jrEat 3 r----/r----
+flow jrEat : j1 x1 x2 x3
+cut jrEat again p limit word : eq x3 (n 0x0) (ret x1) (lt x1 x2 (read8 x1 (n 0x0) (fun (v2 : V) => eq v2 (band x3 (n 0xff)) (j1 (plus x1 (n 0x1)) x2 (shr x3 (n 0x8))) (ret (n 0x0)))) (ret (n 0x0)))
+proc jrPunct 3 -----/r---- jrSpace jrEat
+flow jrPunct : c1 x1 x2 (fun (v0 : V) => c2 v0 x2 x3 (fun (v1 : V) => ret v1))
+proc jrDecimal 4 rw---/rw---
+flow jrDecimal : j1 x1 x2 x3 x4 x1 (n 0x0)
+cut jrDecimal again p limit dest max start value : lt x1 x2 (read8 x1 (n 0x0) (fun (v3 : V) => lt v3 (n 0x30) (j3 x1 x3 x5 x6) (lt (n 0x39) v3 (j3 x1 x3 x5 x6) (eq x1 x5 (j2 x1 x2 x3 x4 x5 x6 v3) (eq x6 (n 0x0) (ret (n 0x0)) (j2 x1 x2 x3 x4 x5 x6 v3)))))) (j3 x1 x3 x5 x6)
+cut jrDecimal digit p limit dest max start value c : lt x4 (plus (mul x6 (n 0xa)) (sat x7 (n 0x30))) (ret (n 0x0)) (j1 (plus x1 (n 0x1)) x2 x3 x4 x5 (plus (mul x6 (n 0xa)) (sat x7 (n 0x30))))
+cut jrDecimal done p dest start value : eq x1 x3 (ret (n 0x0)) (write64 x2 (n 0x0) x4 (ret x1))
+proc jrAtom 3 rw---/rw--- jrSpace jrEat jrDecimal jrPunct
+flow jrAtom : c1 x1 x2 (fun (v0 : V) => lt v0 x2 (read8 v0 (n 0x0) (fun (v2 : V) => write64 (plus x3 (n 0x8)) (n 0x0) (n 0x0) (eq v2 (n 0x78) (write64 x3 (n 0x0) (n 0x3) (ret (plus v0 (n 0x1)))) (eq v2 (n 0x74) (c2 v0 x2 (n 0x65757274) (fun (v12 : V) => write64 x3 (n 0x0) (n 0x2) (write64 (plus x3 (n 0x8)) (n 0x0) (n 0x1) (ret v12)))) (eq v2 (n 0x66) (c2 v0 x2 (n 0x65736c6166) (fun (v8 : V) => eq v8 (n 0x0) (c3 (plus v0 (n 0x1)) x2 (plus x3 (n 0x8)) (n 0xffff) (fun (v29 : V) => eq v29 (n 0x0) (ret (n 0x0)) (c4 v29 x2 (n 0x28) (fun (v31 : V) => eq v31 (n 0x0) (ret (n 0x0)) (c1 v31 x2 (fun (v33 : V) => c2 v33 x2 (n 0x78) (fun (v34 : V) => eq v34 (n 0x0) (write64 x3 (n 0x0) (n 0x4) (c2 v33 x2 (n 0x29) (fun (v40 : V) => ret v40))) (write64 x3 (n 0x0) (n 0x5) (c4 v34 x2 (n 0x29) (fun (v37 : V) => ret v37)))))))))) (write64 x3 (n 0x0) (n 0x2) (ret v8)))) (c3 v0 x2 (plus x3 (n 0x8)) (n 0xffffffff) (fun (v19 : V) => eq v19 (n 0x0) (ret (n 0x0)) (write64 x3 (n 0x0) (n 0x1) (c2 v19 x2 (n 0x323375) (fun (v22 : V) => eq v22 (n 0x0) (read64 (plus x3 (n 0x8)) (n 0x0) (fun (v24 : V) => lt (n 0x7fffffff) v24 (ret (n 0x0)) (ret v19))) (ret v22))))))))))) (ret (n 0x0)))
+proc jrOperator 2 r----/r----
+flow jrOperator : lt x1 x2 (read8 x1 (n 0x0) (fun (v1 : V) => eq v1 (n 0x2b) (ret (n 0x101)) (eq v1 (n 0x2d) (ret (n 0x102)) (eq v1 (n 0x2a) (ret (n 0x103)) (eq v1 (n 0x5e) (ret (n 0x104)) (eq v1 (n 0x26) (ret (n 0x105)) (eq v1 (n 0x7c) (ret (n 0x106)) (lt (plus x1 (n 0x1)) x2 (read8 (plus x1 (n 0x1)) (n 0x0) (fun (v10 : V) => eq v10 (n 0x3d) (eq v1 (n 0x3d) (ret (n 0x207)) (eq v1 (n 0x21) (ret (n 0x209)) (eq v1 (n 0x3c) (ret (n 0x20a)) (eq v1 (n 0x3e) (ret (n 0x20c)) (ret (n 0x0)))))) (eq v1 (n 0x3c) (ret (n 0x108)) (eq v1 (n 0x3e) (ret (n 0x10b)) (ret (n 0x0)))))) (ret (n 0x0)))))))))) (ret (n 0x0))
+proc jrName 3 -----/rw--- jrSpace jrEat jrDecimal
+flow jrName : c1 x1 x2 (fun (v0 : V) => c2 v0 x2 (n 0x627570) (fun (v1 : V) => eq v1 (n 0x0) (j1 v0 x2 x3) (c1 v1 x2 (fun (v3 : V) => eq v3 v1 (ret (n 0x0)) (j1 v3 x2 x3)))))
+cut jrName function p limit dest : c2 x1 x2 (n 0x6e66) (fun (v5 : V) => eq v5 (n 0x0) (ret (n 0x0)) (c1 v5 x2 (fun (v7 : V) => eq v7 v5 (ret (n 0x0)) (c2 v7 x2 (n 0x66) (fun (v9 : V) => eq v9 (n 0x0) (ret (n 0x0)) (c3 v9 x2 x3 (n 0xffff) (fun (v11 : V) => ret v11)))))))
+proc jrSignature 3 -w---/rw--- jrPunct jrSpace jrEat
+flow jrSignature : c1 x1 x2 (n 0x28) (fun (v0 : V) => eq v0 (n 0x0) (ret (n 0x0)) (c2 v0 x2 (fun (v2 : V) => write64 x3 (n 0x8) (n 0x0) (c3 v2 x2 (n 0x78) (fun (v4 : V) => eq v4 (n 0x0) (j1 v2 x2 x3) (c1 v4 x2 (n 0x3a) (fun (v6 : V) => eq v6 (n 0x0) (ret (n 0x0)) (c1 v6 x2 (n 0x323375) (fun (v8 : V) => eq v8 (n 0x0) (ret (n 0x0)) (write64 x3 (n 0x8) (n 0x1) (j1 v8 x2 x3)))))))))))
+cut jrSignature close p limit out : c1 x1 x2 (n 0x29) (fun (v11 : V) => eq v11 (n 0x0) (ret (n 0x0)) (c1 v11 x2 (n 0x3e2d) (fun (v13 : V) => eq v13 (n 0x0) (ret (n 0x0)) (c2 v13 x2 (fun (v15 : V) => c3 v15 x2 (n 0x323375) (fun (v16 : V) => eq v16 (n 0x0) (c3 v15 x2 (n 0x6c6f6f62) (fun (v21 : V) => eq v21 (n 0x0) (ret (n 0x0)) (write64 x3 (n 0x0) (n 0x2) (c1 v21 x2 (n 0x7b) (fun (v24 : V) => ret v24))))) (write64 x3 (n 0x0) (n 0x1) (c1 v16 x2 (n 0x7b) (fun (v19 : V) => ret v19)))))))))
+proc jrParse 4 rw---/rw--- jrName jrSignature jrAtom jrSpace jrEat jrOperator jrPunct
+flow jrParse : c1 x1 (plus x1 x2) (plus x4 (n 0x20)) (fun (v3 : V) => eq v3 (n 0x0) (j2 x1 x4 x1) (read64 x4 (n 0x20) (fun (v5 : V) => eq v5 x3 (c2 v3 (plus x1 x2) x4 (fun (v8 : V) => eq v8 (n 0x0) (j2 x1 x4 v3) (c3 v8 (plus x1 x2) (plus x4 (n 0x18)) (fun (v12 : V) => eq v12 (n 0x0) (j2 x1 x4 v8) (c4 v12 (plus x1 x2) (fun (v14 : V) => write64 x4 (n 0x10) (n 0x0) (write64 x4 (n 0x28) (n 0x0) (write64 x4 (n 0x30) (n 0x0) (c5 v14 (plus x1 x2) (n 0x7d) (fun (v18 : V) => eq v18 (n 0x0) (c6 v14 (plus x1 x2) (fun (v20 : V) => eq v20 (n 0x0) (j2 x1 x4 v14) (write64 x4 (n 0x10) (band v20 (n 0xff)) (c3 (plus v14 (shr v20 (n 0x8))) (plus x1 x2) (plus x4 (n 0x28)) (fun (v27 : V) => eq v27 (n 0x0) (j2 x1 x4 (plus v14 (shr v20 (n 0x8)))) (c7 v27 (plus x1 x2) (n 0x7d) (fun (v30 : V) => eq v30 (n 0x0) (j2 x1 x4 v27) (j1 x1 x4 v30 (plus x1 x2))))))))) (j1 x1 x4 v18 (plus x1 x2)))))))))))) (write64 x4 (n 0x38) (n 0x0) (ret (n 0x2))))))
+cut jrParse finish src out q limit : c4 x3 x4 (fun (v32 : V) => eq v32 x4 (write64 x2 (n 0x38) (n 0x0) (ret (n 0x0))) (j2 x1 x2 v32))
+cut jrParse fail src out p : write64 x2 (n 0x38) (sat x3 x1) (ret (n 0x1))
+module Emit 6e12c526f91ac02db3910aff3d5b7f07fa46aca8dd3c8ffc99479cab0d4604f7
+proc jrOperandCode 5 -w---/-w---
+flow jrOperandCode : eq x4 (n 0x3) (write16 (plus x1 x2) (n 0x0) (n 0xf889) (ret (plus x2 (n 0x2)))) (lt x4 (n 0x4) (write8 (plus x1 x2) (n 0x0) (n 0xb8) (write32 (plus x1 x2) (n 0x1) x5 (ret (plus x2 (n 0x5))))) (write8 (plus x1 x2) (n 0x0) (n 0xe8) (write32 (plus x1 x2) (n 0x1) (wrap (shl x5 (n 0x5)) (plus (shl x3 (n 0x5)) (plus x2 (n 0x5)))) (ret (plus x2 (n 0x5))))))
+proc jrCondition 1 -----/-----
+flow jrCondition : eq x1 (n 0x7) (ret (n 0x94)) (eq x1 (n 0x8) (ret (n 0x92)) (eq x1 (n 0x9) (ret (n 0x95)) (eq x1 (n 0xa) (ret (n 0x96)) (eq x1 (n 0xb) (ret (n 0x97)) (ret (n 0x93))))))
+proc jrBinaryCode 2 -w---/-w--- jrCondition
+flow jrBinaryCode : eq x2 (n 0x1) (write16 x1 (n 0x0) (n 0xd801) (ret (n 0x2))) (eq x2 (n 0x2) (write32 x1 (n 0x0) (n 0xd889c329) (ret (n 0x4))) (eq x2 (n 0x3) (write16 x1 (n 0x0) (n 0xaf0f) (write8 x1 (n 0x2) (n 0xc3) (ret (n 0x3)))) (eq x2 (n 0x4) (write16 x1 (n 0x0) (n 0xd831) (ret (n 0x2))) (eq x2 (n 0x5) (write16 x1 (n 0x0) (n 0xd821) (ret (n 0x2))) (eq x2 (n 0x6) (write16 x1 (n 0x0) (n 0xd809) (ret (n 0x2))) (c1 x2 (fun (v6 : V) => write16 x1 (n 0x0) (n 0xc339) (write8 x1 (n 0x2) (n 0xf) (write8 x1 (n 0x3) v6 (write32 x1 (n 0x4) (n 0xc0b60fc0) (ret (n 0x8))))))))))))
+proc jrEmit 3 rw---/rw--- jrOperandCode jrBinaryCode
+flow jrEmit : write64 x1 (n 0x0) (n 0x0) (write64 x1 (n 0x8) (n 0x0) (write64 x1 (n 0x10) (n 0x0) (write64 x1 (n 0x18) (n 0x0) (read64 x2 (n 0x0) (fun (v4 : V) => eq v4 (n 0x0) (ret (n 0x0)) (write32 x1 (n 0x0) (n 0xfa1e0ff3) (write8 x1 (n 0x4) (n 0x53) (read64 x2 (n 0x18) (fun (v8 : V) => read64 x2 (n 0x20) (fun (v9 : V) => c1 x1 (n 0x5) x3 v8 v9 (fun (v10 : V) => read64 x2 (n 0x10) (fun (v11 : V) => eq v11 (n 0x0) (j1 x1 v10) (write16 (plus x1 v10) (n 0x0) (n 0xc389) (read64 x2 (n 0x28) (fun (v16 : V) => read64 x2 (n 0x30) (fun (v17 : V) => c1 x1 (plus v10 (n 0x2)) x3 v16 v17 (fun (v18 : V) => c2 (plus x1 v18) v11 (fun (v20 : V) => j1 x1 (plus v18 v20)))))))))))))))))))
+cut jrEmit finish out off : write16 (plus x1 x2) (n 0x0) (n 0xc35b) (ret (n 0x0))
+module Shape 5a45e48bf153ac32186f4ce55699a6d8cd71053ae6e92583d7df5a822aeeeb81
+proc jrChild 3 -----/r---- jrAt
+flow jrChild : lt x2 (n 0x4) (ret (n 0x0)) (c1 x1 x3 (fun (v1 : V) => ret v1))
+proc jrDifferentTarget 2 r----/r----
+flow jrDifferentTarget : read64 x1 (n 0x0) (fun (v0 : V) => read64 x2 (n 0x0) (fun (v1 : V) => lt v0 (n 0x4) (lt v1 (n 0x4) (ret (n 0x0)) (ret (n 0x1))) (lt v1 (n 0x4) (ret (n 0x1)) (read64 x1 (n 0x8) (fun (v4 : V) => read64 x2 (n 0x8) (fun (v5 : V) => eq v4 v5 (ret (n 0x0)) (ret (n 0x1))))))))
+proc jrNewShape 1 r----/r---- jrDifferentTarget
+flow jrNewShape : read64 x1 (n 0x0) (fun (v1 : V) => read64 (plus x1 (n 0x40)) (n 0x0) (fun (v2 : V) => eq v1 (n 0x0) (eq v2 (n 0x0) (ret (n 0x0)) (ret (n 0x1))) (eq v2 (n 0x0) (ret (n 0x1)) (c1 (plus x1 (n 0x18)) (plus (plus x1 (n 0x40)) (n 0x18)) (fun (v7 : V) => eq v7 (n 0x0) (c1 (plus x1 (n 0x28)) (plus (plus x1 (n 0x40)) (n 0x28)) (fun (v11 : V) => ret v11)) (ret (n 0x1)))))))
+proc jrEnqueue 2 rw---/rw--- jrPut
+flow jrEnqueue : read64 x2 (n 0xc8) (fun (v0 : V) => eq v0 (n 0x0) (write64 x2 (n 0xc8) (n 0x1) (read64 x1 (n 0x80) (fun (v3 : V) => read64 x1 (n 0x58) (fun (v4 : V) => c1 v4 v3 x2 (fun (v5 : V) => write64 x1 (n 0x80) (plus v3 (n 0x1)) (ret (n 0x0))))))) (ret (n 0x0)))
+proc jrAffected 1 r----/rw--- jrGet jrNewShape jrEnqueue
+flow jrAffected : read64 x1 (n 0x50) (fun (v0 : V) => read64 x1 (n 0x78) (fun (v1 : V) => j1 x1 v0 (n 0x0) v1))
+cut jrAffected seed ctx vec i n : lt x3 x4 (c1 x2 x3 (fun (v4 : V) => read64 v4 (n 0xf0) (fun (v5 : V) => eq v5 (n 0x0) (j2 x1 x2 x3 x4) (c2 v4 (fun (v7 : V) => eq v7 (n 0x0) (j2 x1 x2 x3 x4) (c3 x1 v4 (fun (v9 : V) => j2 x1 x2 x3 x4))))))) (read64 x1 (n 0x58) (fun (v12 : V) => j3 x1 v12 (n 0x0)))
+cut jrAffected nextSeed ctx vec i n : j1 x1 x2 (plus x3 (n 0x1)) x4
+cut jrAffected pop ctx vec i : read64 x1 (n 0x80) (fun (v14 : V) => lt x3 v14 (c1 x2 x3 (fun (v16 : V) => read64 v16 (n 0xb0) (fun (v18 : V) => j4 x1 x2 (plus x3 (n 0x1)) v18))) (ret (n 0x0)))
+cut jrAffected users ctx vec i edge : eq x4 (n 0x0) (j3 x1 x2 x3) (read64 x4 (n 0x10) (fun (v20 : V) => c3 x1 v20 (fun (v21 : V) => read64 x4 (n 0x0) (fun (v22 : V) => j4 x1 x2 x3 v22))))
+proc jrColor 1 r----/r----
+flow jrColor : eq x1 (n 0x0) (ret (n 0x0)) (read64 x1 (n 0xc8) (fun (v1 : V) => ret v1))
+proc jrDepth 1 r----/r----
+flow jrDepth : eq x1 (n 0x0) (ret (n 0x0)) (read64 x1 (n 0xc8) (fun (v1 : V) => eq v1 (n 0x3) (read64 x1 (n 0xe0) (fun (v5 : V) => ret v5)) (read64 x1 (n 0xd0) (fun (v3 : V) => ret v3))))
+proc jrWork 1 r----/r----
+flow jrWork : eq x1 (n 0x0) (ret (n 0x0)) (read64 x1 (n 0xc8) (fun (v1 : V) => eq v1 (n 0x3) (read64 x1 (n 0xe8) (fun (v5 : V) => ret v5)) (read64 x1 (n 0xd8) (fun (v3 : V) => ret v3))))
+proc jrFinishShape 4 rw---/rw--- jrDepth jrWork
+flow jrFinishShape : read64 x2 (n 0x0) (fun (v0 : V) => eq v0 (n 0x0) (j2 x1 x2 (n 0x0) (n 0x0)) (c1 x3 (fun (v4 : V) => c1 x4 (fun (v5 : V) => lt v4 v5 (j1 x1 x2 x3 x4 v5) (j1 x1 x2 x3 x4 v4)))))
+cut jrFinishShape taller ctx item left right depth : lt (n 0x200) (plus x5 (n 0x1)) (ret (n 0xc)) (c2 x3 (fun (v11 : V) => c2 x4 (fun (v12 : V) => lt (n 0x100000) (plus (plus v11 v12) (n 0x1)) (ret (n 0xc)) (j2 x1 x2 (plus x5 (n 0x1)) (plus (plus v11 v12) (n 0x1))))))
+cut jrFinishShape save ctx item depth work : write64 x2 (n 0xe0) x3 (write64 x2 (n 0xe8) x4 (write64 x2 (n 0xc8) (n 0x3) (read64 x1 (n 0x28) (fun (v19 : V) => write64 x1 (n 0x28) (plus v19 (n 0x1)) (ret (n 0x0))))))
+proc jrVisit 2 rw---/rw--- jrPut jrGet jrChild jrColor jrFinishShape
+flow jrVisit : read64 x1 (n 0x60) (fun (v0 : V) => c1 v0 (n 0x0) x2 (fun (v1 : V) => j1 x1 v0 (n 0x1)))
+cut jrVisit again ctx stack top : eq x3 (n 0x0) (ret (n 0x0)) (c2 x2 (sat x3 (n 0x1)) (fun (v5 : V) => write64 v5 (n 0xc8) (n 0x2) (read64 v5 (n 0x18) (fun (v7 : V) => read64 v5 (n 0x20) (fun (v8 : V) => c3 x1 v7 v8 (fun (v9 : V) => c4 v9 (fun (v10 : V) => eq v10 (n 0x2) (j3 x1 v5) (eq v10 (n 0x1) (j2 x1 x2 x3 v9) (read64 v5 (n 0x28) (fun (v13 : V) => read64 v5 (n 0x30) (fun (v14 : V) => c3 x1 v13 v14 (fun (v15 : V) => c4 v15 (fun (v16 : V) => eq v16 (n 0x2) (j3 x1 v5) (eq v16 (n 0x1) (j2 x1 x2 x3 v15) (c5 x1 v5 v9 v15 (fun (v19 : V) => eq v19 (n 0x0) (j1 x1 x2 (sat x3 (n 0x1))) (j4 x1 v5 v19)))))))))))))))))
+cut jrVisit push ctx stack top child : c1 x2 x3 x4 (fun (v26 : V) => j1 x1 x2 (plus x3 (n 0x1)))
+cut jrVisit cycle ctx item : j4 x1 x2 (n 0xb)
+cut jrVisit fail ctx item err : read64 x2 (n 0xf8) (fun (v30 : V) => write64 x1 (n 0x38) v30 (ret x3))
+proc jrShapeDelta 1 r----/rw--- jrAffected jrGet jrVisit
+flow jrShapeDelta : c1 x1 (fun (v0 : V) => read64 x1 (n 0x58) (fun (v1 : V) => read64 x1 (n 0x80) (fun (v2 : V) => j1 x1 v1 v2 (n 0x0))))
+cut jrShapeDelta again ctx vec n i : lt x4 x3 (c2 x2 x4 (fun (v5 : V) => read64 v5 (n 0xc8) (fun (v6 : V) => eq v6 (n 0x3) (j2 x1 x2 x3 x4) (c3 x1 v5 (fun (v8 : V) => eq v8 (n 0x0) (j2 x1 x2 x3 x4) (ret v8)))))) (ret (n 0x0))
+cut jrShapeDelta next ctx vec n i : j1 x1 x2 x3 (plus x4 (n 0x1))
+proc jrSettleShapes 2 rw---/rw--- jrGet
+flow jrSettleShapes : read64 x1 (n 0x58) (fun (v0 : V) => read64 x1 (n 0x80) (fun (v1 : V) => j1 x1 x2 v0 v1))
+cut jrSettleShapes again ctx success vec n : eq x4 (n 0x0) (write64 x1 (n 0x80) (n 0x0) (ret (n 0x0))) (c1 x3 (sat x4 (n 0x1)) (fun (v4 : V) => write64 v4 (n 0xc8) (n 0x0) (eq x2 (n 0x0) (j1 x1 x2 x3 (sat x4 (n 0x1))) (read64 v4 (n 0xe0) (fun (v7 : V) => read64 v4 (n 0xe8) (fun (v8 : V) => write64 v4 (n 0xd0) v7 (write64 v4 (n 0xd8) v8 (j1 x1 x2 x3 (sat x4 (n 0x1))))))))))
+module Session 71ffd1bbbc8b58b6b66c4feb78a4a96c0529858834da09a5b689f7f45d8a8788
+proc jrStage 2 rw---/rw--- jrAt jrCopy jrPut jrParse jrClear jrChanged
+flow jrStage : read64 x2 (n 0x0) (fun (v0 : V) => read64 x2 (n 0x8) (fun (v1 : V) => read64 x2 (n 0x10) (fun (v2 : V) => write64 x1 (n 0x38) v0 (read64 x1 (n 0x0) (fun (v4 : V) => lt v0 v4 (lt (n 0xffff) v2 (ret (n 0x4)) (c1 x1 v0 (fun (v7 : V) => read64 v7 (n 0xb8) (fun (v8 : V) => eq v8 (n 0x0) (write64 v7 (n 0xb8) (n 0x1) (write64 v7 (n 0xf8) v0 (c2 (plus v7 (n 0x40)) v7 (fun (v13 : V) => read64 x1 (n 0x50) (fun (v14 : V) => read64 x1 (n 0x78) (fun (v15 : V) => c3 v14 v15 v7 (fun (v16 : V) => write64 x1 (n 0x78) (plus v15 (n 0x1)) (eq v1 (n 0x0) (eq v2 (n 0x0) (c5 v7 (fun (v24 : V) => j1 v7 (plus v7 (n 0x40)))) (ret (n 0x4))) (c4 v1 v2 v0 v7 (fun (v20 : V) => eq v20 (n 0x0) (j1 v7 (plus v7 (n 0x40))) (read64 v7 (n 0x38) (fun (v28 : V) => write64 x1 (n 0x40) v28 (ret v20))))))))))))) (ret (n 0x5)))))) (ret (n 0x4)))))))
+cut jrStage staged item old : c6 x1 x2 (fun (v25 : V) => write64 x1 (n 0xf0) v25 (ret (n 0x0)))
+proc jrPublishItem 2 rw---/rw--- jrLink jrPut
+flow jrPublishItem : read64 x2 (n 0x18) (fun (v1 : V) => read64 x2 (n 0x20) (fun (v2 : V) => c1 x1 x2 (plus x2 (n 0x80)) v1 v2 (fun (v3 : V) => read64 x2 (n 0x28) (fun (v5 : V) => read64 x2 (n 0x30) (fun (v6 : V) => c1 x1 x2 (plus x2 (n 0x98)) v5 v6 (fun (v7 : V) => read64 x2 (n 0xc0) (fun (v8 : V) => eq v8 (n 0x0) (write64 x2 (n 0xc0) (n 0x1) (read64 x1 (n 0x68) (fun (v11 : V) => read64 x1 (n 0x18) (fun (v12 : V) => c2 v11 v12 x2 (fun (v13 : V) => write64 x1 (n 0x18) (plus v12 (n 0x1)) (ret (n 0x0))))))) (ret (n 0x0)))))))))
+proc jrSettle 2 rw---/rw--- jrSettleShapes jrGet jrPublishItem jrCopy
+flow jrSettle : c1 x1 x2 (fun (v0 : V) => read64 x1 (n 0x50) (fun (v1 : V) => read64 x1 (n 0x78) (fun (v2 : V) => j1 x1 x2 v2 v1)))
+cut jrSettle again ctx success n vec : eq x3 (n 0x0) (write64 x1 (n 0x78) (n 0x0) (ret (n 0x0))) (c2 x4 (sat x3 (n 0x1)) (fun (v5 : V) => read64 v5 (n 0xf0) (fun (v6 : V) => write64 v5 (n 0xb8) (n 0x0) (write64 v5 (n 0xf0) (n 0x0) (eq x2 (n 0x0) (c4 v5 (plus v5 (n 0x40)) (fun (v14 : V) => j1 x1 x2 (sat x3 (n 0x1)) x4)) (eq v6 (n 0x0) (j1 x1 x2 (sat x3 (n 0x1)) x4) (c3 x1 v5 (fun (v11 : V) => j1 x1 x2 (sat x3 (n 0x1)) x4))))))))
+proc jrApply 4 rw---/rw--- jrStage jrCheckDelta jrShapeDelta jrSettle
+flow jrApply : read64 x1 (n 0x8) (fun (v0 : V) => eq v0 x2 (eq v0 (n 0xffffffffffffffff) (ret (n 0x3)) (write64 x1 (n 0x10) (n 0x1) (write64 x1 (n 0x20) (n 0x0) (write64 x1 (n 0x28) (n 0x0) (write64 x1 (n 0x30) (n 0x0) (write64 x1 (n 0x40) (n 0x0) (write64 x1 (n 0x38) (n 0x0) (read64 x1 (n 0x0) (fun (v9 : V) => lt v9 x4 (ret (n 0x4)) (eq x4 (n 0x0) (j2 x1 v0) (eq x3 (n 0x0) (ret (n 0x4)) (j1 x1 x3 x4 v0)))))))))))) (ret (n 0x3)))
+cut jrApply again ctx edits n gen : c1 x1 x2 (fun (v13 : V) => eq v13 (n 0x0) (eq (sat x3 (n 0x1)) (n 0x0) (j2 x1 x4) (j1 x1 (plus x2 (n 0x18)) (sat x3 (n 0x1)) x4)) (j3 x1 v13))
+cut jrApply validate ctx gen : c2 x1 (fun (v18 : V) => eq v18 (n 0x0) (c3 x1 (fun (v20 : V) => eq v20 (n 0x0) (c4 x1 (n 0x1) (fun (v22 : V) => write64 x1 (n 0x8) (plus x2 (n 0x1)) (write64 x1 (n 0x10) (n 0x0) (write64 x1 (n 0x38) (n 0x0) (ret (n 0x0)))))) (j3 x1 v20))) (j3 x1 v18))
+cut jrApply abort ctx code : c4 x1 (n 0x0) (fun (v28 : V) => ret x2)
+proc jrBuild 2 rw---/rw--- jrGet jrEmit
+flow jrBuild : read64 x1 (n 0x8) (fun (v0 : V) => eq v0 x2 (read64 x1 (n 0x10) (fun (v2 : V) => eq v2 (n 0x0) (read64 x1 (n 0x18) (fun (v4 : V) => write64 x1 (n 0x30) v4 (read64 x1 (n 0x68) (fun (v6 : V) => read64 x1 (n 0x70) (fun (v7 : V) => j1 x1 v4 v6 v7))))) (ret (n 0xd)))) (ret (n 0x3)))
+cut jrBuild again ctx n vec image : eq x2 (n 0x0) (write64 x1 (n 0x18) (n 0x0) (ret (n 0x0))) (c1 x3 (sat x2 (n 0x1)) (fun (v10 : V) => read64 v10 (n 0xf8) (fun (v11 : V) => c2 (plus x4 (mul v11 (n 0x20))) v10 v11 (fun (v14 : V) => write64 v10 (n 0xc0) (n 0x0) (j1 x1 (sat x2 (n 0x1)) x3 x4)))))
+proc jrEntry 3 r----/r---- jrReady jrAt
+flow jrEntry : read64 x1 (n 0x8) (fun (v0 : V) => read64 x1 (n 0x10) (fun (v1 : V) => read64 x1 (n 0x18) (fun (v2 : V) => c1 v0 x2 v1 v2 (fun (v3 : V) => eq v3 (n 0x0) (ret (n 0x0)) (read64 x1 (n 0x0) (fun (v5 : V) => lt x3 v5 (c2 x1 x3 (fun (v7 : V) => read64 v7 (n 0x0) (fun (v8 : V) => eq v8 (n 0x0) (ret (n 0x0)) (read64 x1 (n 0x70) (fun (v10 : V) => ret (plus v10 (mul x3 (n 0x20)))))))) (ret (n 0x0))))))))

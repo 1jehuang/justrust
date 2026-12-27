@@ -1,0 +1,166 @@
+//! Linux test host only. No graph, compiler, instruction encoding, or fallback.
+//! Only execute our own closed fixtures. Not an untrusted-code sandbox.
+#![cfg(test)]
+use std::ptr::{self, NonNull};
+
+unsafe extern "C" {
+    fn jrBytes(count: usize) -> usize;
+    fn jrInit(ctx: *mut u64, len: usize, count: usize, image: *mut u8, cap: usize) -> usize;
+    fn jrApply(ctx: *mut u64, base: u64, edits: *const Edit, n: usize) -> usize;
+    fn jrBuild(ctx: *mut u64, expected: u64) -> usize;
+    fn jrEntry(ctx: *const u64, expected: u64, id: usize) -> *const u8;
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+}
+
+#[repr(C)]
+struct Edit {
+    id: usize,
+    src: *const u8,
+    len: usize,
+}
+
+// Memory is never writable and executable at the same time. The host holds
+// exclusive ownership. No entry pointer escapes a call, even on an edit.
+struct Pilot {
+    arena: Box<[u64]>,
+    image: NonNull<u8>,
+    bytes: usize,
+    executable: bool,
+}
+
+const RW: i32 = 1 | 2;
+const RX: i32 = 1 | 4;
+const PRIVATE_ANONYMOUS: i32 = 2 | 0x20;
+
+impl Pilot {
+    fn new(capacity: usize) -> Self {
+        // SAFETY: fresh zero-filled storage, allocated once and never relocated.
+        // jrBytes returns the exact byte count for a supported capacity.
+        unsafe {
+            let size = jrBytes(capacity);
+            assert!(size > 0 && size.is_multiple_of(8));
+            let mut arena = vec![0u64; size / 8].into_boxed_slice();
+            let bytes = 32 * capacity;
+            let raw = mmap(ptr::null_mut(), bytes, RW, PRIVATE_ANONYMOUS, -1, 0);
+            assert_ne!(
+                raw as usize,
+                usize::MAX,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+            let image = NonNull::new(raw).unwrap();
+            assert_eq!(jrInit(arena.as_mut_ptr(), size, capacity, raw, bytes), 0);
+            Self {
+                arena,
+                image,
+                bytes,
+                executable: false,
+            }
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.arena[1]
+    }
+    fn pending(&self) -> u64 {
+        self.arena[3]
+    }
+    fn checked(&self) -> u64 {
+        self.arena[4]
+    }
+    fn shaped(&self) -> u64 {
+        self.arena[5]
+    }
+    fn emitted(&self) -> u64 {
+        self.arena[6]
+    }
+    fn error(&self) -> (u64, u64) {
+        (self.arena[7], self.arena[8])
+    }
+
+    fn check_at(&mut self, base: u64, delta: &[(usize, Option<&str>)]) -> usize {
+        let edits: Vec<_> = delta
+            .iter()
+            .map(|&(id, src)| Edit {
+                id,
+                src: src.map_or(ptr::null(), str::as_ptr),
+                len: src.map_or(0, str::len),
+            })
+            .collect();
+        // SAFETY: all borrowed text and the edit vector outlive the call.
+        // No text pointers are retained, and check never writes the image.
+        unsafe { jrApply(self.arena.as_mut_ptr(), base, edits.as_ptr(), edits.len()) }
+    }
+
+    fn check(&mut self, delta: &[(usize, Option<&str>)]) -> usize {
+        self.check_at(self.generation(), delta)
+    }
+
+    fn accept(&mut self, delta: &[(usize, Option<&str>)]) {
+        let base = self.generation();
+        let status = self.check(delta);
+        assert_eq!(status, 0, "diagnostic at {:?}", self.error());
+        assert_eq!(self.generation(), base + 1);
+    }
+
+    fn protect(&mut self, executable: bool) {
+        if self.executable != executable {
+            // SAFETY: this mapping is live, page aligned, and exclusively owned.
+            let mode = if executable { RX } else { RW };
+            let rc = unsafe { mprotect(self.image.as_ptr(), self.bytes, mode) };
+            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+            self.executable = executable;
+        }
+    }
+
+    fn build_at(&mut self, expected: u64) -> usize {
+        if self.pending() != 0 {
+            self.protect(false);
+        }
+        // SAFETY: only the private image registered at init can be updated.
+        let status = unsafe { jrBuild(self.arena.as_mut_ptr(), expected) };
+        if status == 0 {
+            self.protect(true);
+        }
+        status
+    }
+
+    fn build(&mut self) {
+        assert_eq!(self.build_at(self.generation()), 0);
+        assert_eq!(self.pending(), 0);
+    }
+
+    fn code(&self) -> &[u8] {
+        // SAFETY: both modes allow reads. Mutation requires exclusive access.
+        unsafe { std::slice::from_raw_parts(self.image.as_ptr(), self.bytes) }
+    }
+
+    fn available(&self, generation: u64, id: usize) -> bool {
+        // SAFETY: reads the valid arena and checks the index before lookup.
+        !unsafe { jrEntry(self.arena.as_ptr(), generation, id) }.is_null()
+    }
+
+    fn run(&self, id: usize, arg: u32) -> u32 {
+        assert!(self.executable && id < self.bytes / 32);
+        // SAFETY: these are closed test fixtures only. We trust Form's checked
+        // implementation and the backend's SysV encoding. The code remains RX
+        // for the entire call and the entry must be exactly the expected slot.
+        unsafe {
+            let entry = jrEntry(self.arena.as_ptr(), self.generation(), id);
+            assert_eq!(entry, self.image.as_ptr().add(id * 32));
+            let f: unsafe extern "C" fn(u32) -> u32 = std::mem::transmute(entry);
+            f(arg)
+        }
+    }
+}
+
+impl Drop for Pilot {
+    fn drop(&mut self) {
+        // SAFETY: single owner, same address and length returned by mmap.
+        assert_eq!(unsafe { munmap(self.image.as_ptr(), self.bytes) }, 0);
+    }
+}
+
+mod cases;
