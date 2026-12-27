@@ -1,0 +1,97 @@
+name: Form desktop compatibility
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [stable]
+    paths:
+      - 'bench/form-compiler/**'
+      - '!bench/form-compiler/*.md'
+      - '.github/workflows/form-desktop.yml'
+  pull_request:
+    paths:
+      - 'bench/form-compiler/**'
+      - '!bench/form-compiler/*.md'
+      - '.github/workflows/form-desktop.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  emit:
+    name: Check Form and export both instruction sets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: bench/form-compiler
+      - uses: actions/checkout@v5
+        with:
+          repository: 1jehuang/form-lang
+          ref: 568c2b419f5b4d4ac9c1ebd77636dff1537280f6
+          path: checker
+          sparse-checkout: /form
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check pinned Form, mutations, edited and fresh output
+        shell: bash
+        run: |
+          echo '9c07c5043752720f9b0e9b2891eb361c7193b0f51a8aa74023a5f54ec0279554  checker/form' | sha256sum --check
+          export FORM="$PWD/checker/form"
+          python3 -B -m unittest discover -s bench/form-compiler -v
+          python3 -B bench/form-compiler/run.py --check --controls
+          python3 -B bench/form-compiler/platforms.py host "$RUNNER_TEMP/host"
+          cd "$RUNNER_TEMP/host"
+          rustc -vV
+          cargo test --release --locked --lib -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/slots.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: form-slots
+          path: ${{ runner.temp }}/slots.txt
+          if-no-files-found: error
+          retention-days: 2
+
+  native:
+    needs: emit
+    name: Run and compare on ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: bench/form-compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: form-slots
+          path: ${{ runner.temp }}
+      - name: Require matching native host, linked text and Rust results
+        env:
+          TRIPLE: ${{ matrix.target }}
+        shell: bash
+        run: |
+          rustc -vV
+          rustc -vV | grep -Fx "host: $TRIPLE"
+          rustc --print cfg --target "$TRIPLE"
+          runner="$PWD/bench/form-compiler/platforms.py"
+          cd "$RUNNER_TEMP"
+          python3 -B "$runner" stage abi "$TRIPLE" slots.txt
+          cd abi
+          cargo build --release --locked --target "$TRIPLE"
+          python3 -B "$runner" native . "$TRIPLE" ../slots.txt
