@@ -115,7 +115,7 @@ impl<'a> Selection<'a> {
             .ok()?;
         // A benchmark would also run once as a test. Reject mixed listings,
         // truncated output, duplicate names and names that could become flags.
-        if n < 2 || lines.next_back()? != "" {
+        if n < 2 || !lines.next_back()?.is_empty() {
             return None;
         }
         let mut seen = HashSet::new();
