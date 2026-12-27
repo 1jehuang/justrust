@@ -12,6 +12,10 @@ reference platform is Linux x86-64. Keep the production toolchain available as a
 whole-request fallback until each supported configuration meets the same
 external contract. Never feed unvalidated private objects into the old compiler.
 
+See the [platform and Rust compatibility map](COMPATIBILITY.md) for the first
+four targets, the difference between producing an executable and running it,
+and the tests required before replacing an ordinary Cargo request.
+
 ## What actually runs
 
 The pilot reads **one complete source file per request**, discovers definitions
