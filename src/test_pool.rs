@@ -21,7 +21,9 @@
 //! six processes side by side: tests that failed last time plus tests in
 //! modules whose files changed since the binary last ran (what the agent
 //! is waiting on, reported as soon as they finish), each test whose
-//! recorded time alone would set the binary's wall time, and the rest. All
+//! recorded time alone would set the binary's wall time, and the rest. If
+//! none of those splits applies, the pool can instead start one or two
+//! historically long tests that would queue behind earlier waves. All
 //! use exact names from the binary's own `--list` with the user's filters
 //! applied, so together they run exactly the requested tests; libtest's
 //! "filtered out" counts are adjusted to match one plain run.
@@ -47,6 +49,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+mod queue;
 mod selection;
 use selection::Selection;
 
@@ -1240,25 +1243,48 @@ fn plan(inner: &Inner, job: &Job) -> Option<Vec<Group>> {
         return None;
     }
     let names = selection.names(&out.stdout)?;
-    let groups = partition(&names, &modules, &failed, &durations);
+    let mut groups = partition(&names, &modules, &failed, &durations);
     if groups.len() < 2 {
-        return None;
+        // Don't add processes to existing priority splits, edited modules,
+        // previous failures or an already busy pool. Only one running job can
+        // observe itself as the sole job until that job has fully drained.
+        if !modules.is_empty()
+            || names.iter().any(|name| failed.contains(name))
+            || !queue::eligible(&job.req, &selection)
+            || inner.jobs < 2
+            || inner.state.lock().unwrap().running.len() != 1
+        {
+            return None;
+        }
+        let threads = std::thread::available_parallelism().ok()?.get();
+        groups = queue::advance(&names, &durations, threads)?;
     }
+    exact_groups(&job.req, &selection.base, names.len(), groups)
+}
+
+fn exact_groups(
+    req: &Request,
+    base: &[String],
+    selected: usize,
+    groups: Vec<Vec<&str>>,
+) -> Option<Vec<Group>> {
+    // Report the user's filtering exactly once on the largest group. Its
+    // selected + filtered count then cannot match a sibling's unfiltered
+    // count, which the recorder would mistake for a nested harness result.
+    let (reporter, _) = groups.iter().enumerate().max_by_key(|(_, g)| g.len())?;
     groups
         .into_iter()
         .enumerate()
         .map(|(i, g)| {
-            // The first process reports the user's own filtering, the
-            // others none: together, the counts of one plain run.
-            let hide = if i == 0 {
-                (names.len() - g.len()) as u64
+            let hide = if i == reporter {
+                (selected - g.len()) as u64
             } else {
                 u64::MAX
             };
-            let mut args = selection.base.clone();
+            let mut args = base.to_vec();
             args.push("--exact".into());
             args.extend(g.into_iter().map(str::to_owned));
-            selection::fits(&job.req, &args).then_some(Group {
+            selection::fits(req, &args).then_some(Group {
                 args,
                 hide_filtered: Some(hide),
             })
@@ -2411,5 +2437,55 @@ mod tests {
             partition(&names, &[], &HashSet::new(), &HashMap::new()).len(),
             1
         );
+    }
+
+    #[test]
+    fn late_test_split_preserves_exact_selection_and_real_filtered_counts() {
+        let req = Request {
+            bin: "fixture".into(),
+            cwd: ".".into(),
+            args: s(&[
+                "-Z",
+                "unstable-options",
+                "--report-time",
+                "selected",
+                "--skip=excluded",
+            ]),
+            env: Vec::new(),
+        };
+        let selection = Selection::parse(&req.args).unwrap();
+        let names: Vec<_> = (0..290).map(|i| format!("selected::t_{i:03}")).collect();
+        let history = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), if i < 288 { 0.3 } else { 1.5 }))
+            .collect();
+        let initial = partition(&names, &[], &HashSet::new(), &history);
+        assert_eq!(initial.len(), 1, "not a pre-existing duration split");
+        let groups = queue::advance(&names, &history, 96).unwrap();
+        let groups = exact_groups(&req, &selection.base, names.len(), groups).unwrap();
+        let mut selected = Vec::new();
+        for group in &groups {
+            assert_eq!(
+                &group.args[..4],
+                ["-Z", "unstable-options", "--report-time", "--exact"]
+            );
+            selected.extend_from_slice(&group.args[4..]);
+        }
+        selected.sort();
+        assert_eq!(selected, names);
+        // If 286 tests were filtered, 2 + 286 would look like a nested run
+        // of the unfiltered group of 288 tests. Put the count on 288 instead.
+        for filtered in [0, 286, 2000] {
+            for (i, group) in groups.iter().enumerate() {
+                let passed = group.args.len() - 4;
+                let result = |n: usize| {
+                    format!("test result: ok. {passed} passed; 0 failed; 0 ignored; 0 measured; {n} filtered out; finished in 1.50s").into_bytes()
+                };
+                let mut line = result(names.len() - passed + filtered);
+                adjust_filtered(&mut line, group.hide_filtered.unwrap());
+                assert_eq!(line, result(if i == 1 { filtered } else { 0 }));
+            }
+        }
     }
 }
