@@ -47,6 +47,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+mod selection;
+use selection::Selection;
+
 const SOCK: &str = "tests.sock";
 /// Prefix of the runner argument that names the pool socket.
 pub const POOL_ARG: &str = "--pool=";
@@ -800,7 +803,7 @@ fn confirm_alone(
         .collect();
     let failed: Vec<&str> = failed_owned.iter().map(String::as_str).collect();
     let rerun = |names: &[&str], exclusive: bool| -> Option<HashSet<String>> {
-        let mut again = strip_filters(args)?;
+        let mut again = Selection::parse(args)?.base;
         again.push("--exact".into());
         if !again.iter().any(|a| a.starts_with("--test-threads")) {
             again.push("--test-threads=1".into());
@@ -815,13 +818,18 @@ fn confirm_alone(
         if cancellation_signal() != 0 {
             return None;
         }
-        Some(failed_names(&r).into_iter().map(str::to_owned).collect())
+        confirmed_failures(&r, names)
     };
     // A process that died mid-run (abort, signal) left tests without an
     // outcome. Its named failures do not account for them, so settling the
     // names alone would report tests that never finished as passed.
     let selective = selective_retry_is_cheap(&first) && ran_to_end(&first);
     if !failed.is_empty() && selective {
+        if result_counts(&first).is_none_or(|(passed, failures, _)| {
+            failures != failed.len() || passed.checked_add(failures) != Some(first.outcomes.len())
+        }) {
+            return first;
+        }
         // Quick check, next to whatever else runs: a real failure does not
         // wait for the pool to drain.
         if let Some(still) = rerun(&failed, false) {
@@ -856,6 +864,9 @@ fn confirm_alone(
                 return out;
             }
         }
+        // A missing result, including a confirmation that crashed or ran zero
+        // tests, is not a pass. Keep the original failure without retrying.
+        return first;
     }
     if !failed.is_empty() && !selective {
         // A large failure set is not evidence of interference. First replay
@@ -894,6 +905,22 @@ fn confirm_alone(
         .filter(|o| o.passed)
         .map(|o| o.name.as_str())
         .collect();
+    if alone.exit == 0 {
+        let Some((passed, _, ignored)) = result_counts(&alone) else {
+            return first;
+        };
+        // A split group must still cover the exact same number of tests.
+        // In particular, a successful empty replay cannot clear a crash.
+        if !failed.iter().all(|name| alone_passed.contains(name))
+            || (first.hide_filtered.is_some()
+                && Selection::parse(args).is_none_or(|s| {
+                    s.exact_count()
+                        .is_none_or(|n| passed.checked_add(ignored) != Some(n))
+                }))
+        {
+            return first;
+        }
+    }
     let flaky: Vec<&str> = failed
         .iter()
         .copied()
@@ -919,6 +946,53 @@ fn failed_names(f: &Finished) -> Vec<&str> {
         .filter(|o| !o.passed)
         .map(|o| o.name.as_str())
         .collect()
+}
+
+/// Only an unambiguous, complete libtest result can overturn a failure. A
+/// crash, spawn error or nested harness can otherwise look like an empty set
+/// of failing names. The process status and authoritative counts must agree.
+fn result_counts(f: &Finished) -> Option<(usize, usize, usize)> {
+    let mut results = f.lines.iter().filter_map(|(_, stream, line)| {
+        if *stream != "o" {
+            return None;
+        }
+        std::str::from_utf8(line)
+            .ok()?
+            .trim()
+            .strip_prefix("test result: ")
+    });
+    let status = match f.exit {
+        0 => "ok. ",
+        101 => "FAILED. ",
+        _ => return None,
+    };
+    let mut parts = results.next()?.strip_prefix(status)?.split("; ");
+    let passed = parts.next()?.strip_suffix(" passed")?.parse().ok()?;
+    let failed = parts.next()?.strip_suffix(" failed")?.parse().ok()?;
+    let ignored = parts.next()?.strip_suffix(" ignored")?.parse().ok()?;
+    (parts.next()? == "0 measured" && (failed == 0) == (f.exit == 0) && results.next().is_none())
+        .then_some((passed, failed, ignored))
+}
+
+fn confirmed_failures(f: &Finished, names: &[&str]) -> Option<HashSet<String>> {
+    let (passed, failed, ignored) = result_counts(f)?;
+    if ignored != 0
+        || passed.checked_add(failed) != Some(names.len())
+        || f.outcomes.len() != names.len()
+    {
+        return None;
+    }
+    let mut expected: HashSet<&str> = names.iter().copied().collect();
+    let mut failures = HashSet::new();
+    for outcome in &f.outcomes {
+        if !expected.remove(outcome.name.as_str()) {
+            return None;
+        }
+        if !outcome.passed {
+            failures.insert(outcome.name.clone());
+        }
+    }
+    (failures.len() == failed).then_some(failures)
 }
 
 /// libtest printed its `test result:` line, so every test it ran has an
@@ -1072,95 +1146,6 @@ fn stem_of(bin: &str) -> String {
 
 // ------------------------------------------------------------------ split
 
-/// libtest flags that take a value.
-const VALUE_FLAGS: &[&str] = &[
-    "--test-threads",
-    "--color",
-    "--format",
-    "-Z",
-    "--logfile",
-    "--shuffle-seed",
-    "--skip",
-];
-/// libtest flags without a value that keep their meaning when we add exact
-/// test names.
-const PLAIN_FLAGS: &[&str] = &[
-    "-q",
-    "--quiet",
-    "--ignored",
-    "--include-ignored",
-    "--show-output",
-    "--report-time",
-    "--ensure-time",
-    "--exact",
-    "--test",
-];
-
-/// The user's args with filters (`--skip X` and positional) and `--exact`
-/// removed: the base for a run by exact test names. `None` for flags we do
-/// not know.
-fn strip_filters(args: &[String]) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--skip" {
-            i += 2;
-            continue;
-        }
-        if a.starts_with("--skip=") || a == "--exact" {
-            i += 1;
-            continue;
-        }
-        if VALUE_FLAGS.contains(&a.as_str()) {
-            out.push(a.clone());
-            out.push(args.get(i + 1)?.clone());
-            i += 2;
-            continue;
-        }
-        if a.starts_with('-') {
-            let known = PLAIN_FLAGS.contains(&a.as_str())
-                || VALUE_FLAGS.iter().any(|f| a.starts_with(&format!("{f}=")));
-            if !known {
-                return None;
-            }
-            out.push(a.clone());
-        }
-        // Positional: a filter, dropped.
-        i += 1;
-    }
-    Some(out)
-}
-
-/// The user's selection args only (filters, skips, exact, ignored), for `--list`.
-fn list_args(args: &[String]) -> Vec<String> {
-    let mut out = vec!["--list".to_owned()];
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--skip" {
-            out.push(a.clone());
-            if let Some(v) = args.get(i + 1) {
-                out.push(v.clone());
-            }
-            i += 2;
-            continue;
-        }
-        if VALUE_FLAGS.contains(&a.as_str()) {
-            i += 2;
-            continue;
-        }
-        if !a.starts_with('-')
-            || a.starts_with("--skip=")
-            || matches!(a.as_str(), "--exact" | "--ignored" | "--include-ignored")
-        {
-            out.push(a.clone());
-        }
-        i += 1;
-    }
-    out
-}
-
 /// Module path of a source file: `src/a/b.rs` and `src/a/b/mod.rs` -> `a::b`.
 /// Crate roots and non-`src` files give `None`.
 pub fn module_of(rel: &str) -> Option<String> {
@@ -1205,7 +1190,17 @@ pub fn affected<'a>(names: &'a [String], modules: &[String]) -> HashSet<&'a str>
 ///
 /// `None` to run the binary whole, as cargo would.
 fn plan(inner: &Inner, job: &Job) -> Option<Vec<Group>> {
-    if std::env::var("JUSTRUST_TEST_SPLIT").as_deref() == Ok("0") {
+    if matches!(
+        std::env::var("JUSTRUST_TEST_SPLIT").as_deref(),
+        Ok("0" | "off" | "false")
+    ) || selection::controlled(&job.req)
+    {
+        return None;
+    }
+    let selection = Selection::parse(&job.req.args)?;
+    // An exact single-name invocation cannot have two disjoint groups.
+    // Avoid even walking the package sources in this common edit loop.
+    if selection.exact_count() == Some(1) {
         return None;
     }
     let (failed, durations, last_run) = {
@@ -1224,13 +1219,16 @@ fn plan(inner: &Inner, job: &Job) -> Option<Vec<Group>> {
         (Some(since), Some((_, dir))) => edited_modules(Path::new(dir), since),
         _ => Vec::new(),
     };
-    let slow_candidates = durations.values().any(|&d| d >= SLOW_TEST_SECS);
-    if modules.is_empty() && failed.is_empty() && !slow_candidates {
+    if modules.is_empty()
+        && !failed.iter().any(|name| selection.matches(name))
+        && !durations
+            .iter()
+            .any(|(name, &d)| d >= SLOW_TEST_SECS && selection.matches(name))
+    {
         return None;
     }
-    let base = strip_filters(&job.req.args)?;
     let out = Command::new(&job.req.bin)
-        .args(list_args(&job.req.args))
+        .args(&selection.list)
         .current_dir(&job.req.cwd)
         .env_clear()
         .envs(job.req.env.iter().map(|(k, v)| (k, v)))
@@ -1241,43 +1239,31 @@ fn plan(inner: &Inner, job: &Job) -> Option<Vec<Group>> {
     if !out.status.success() {
         return None;
     }
-    let listing = String::from_utf8_lossy(&out.stdout);
-    // Benchmarks run once as tests in a test run; exact-name lists of tests
-    // would leave them out. Never drop a selected item: run whole.
-    if listing.lines().any(|l| l.ends_with(": benchmark")) {
-        return None;
-    }
-    let names: Vec<String> = listing
-        .lines()
-        .filter_map(|l| l.strip_suffix(": test"))
-        .map(str::to_owned)
-        .collect();
+    let names = selection.names(&out.stdout)?;
     let groups = partition(&names, &modules, &failed, &durations);
     if groups.len() < 2 {
         return None;
     }
-    Some(
-        groups
-            .into_iter()
-            .enumerate()
-            .map(|(i, g)| {
-                // The first process reports the user's own filtering, the
-                // others none: together, the counts of one plain run.
-                let hide = if i == 0 {
-                    (names.len() - g.len()) as u64
-                } else {
-                    u64::MAX
-                };
-                let mut args = base.clone();
-                args.push("--exact".into());
-                args.extend(g.into_iter().map(str::to_owned));
-                Group {
-                    args,
-                    hide_filtered: Some(hide),
-                }
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(i, g)| {
+            // The first process reports the user's own filtering, the
+            // others none: together, the counts of one plain run.
+            let hide = if i == 0 {
+                (names.len() - g.len()) as u64
+            } else {
+                u64::MAX
+            };
+            let mut args = selection.base.clone();
+            args.push("--exact".into());
+            args.extend(g.into_iter().map(str::to_owned));
+            selection::fits(&job.req, &args).then_some(Group {
+                args,
+                hide_filtered: Some(hide),
             })
-            .collect(),
-    )
+        })
+        .collect()
 }
 
 /// Modules (`a::b`) of `.rs` files under `<pkg>/src` modified after `since`.
@@ -1345,8 +1331,6 @@ fn partition<'a>(
     slow.sort_by(|a, b| b.1.total_cmp(&a.1));
     slow.truncate(MAX_SLOW_SPLITS);
     let slow_set: HashSet<&str> = slow.iter().map(|s| s.0).collect();
-    let mut first: Vec<&str> = first.into_iter().collect();
-    first.sort_unstable();
     let rest: Vec<&str> = names
         .iter()
         .map(String::as_str)
@@ -1354,6 +1338,8 @@ fn partition<'a>(
         .collect();
     let mut groups = Vec::new();
     if !first.is_empty() {
+        let mut first: Vec<&str> = first.into_iter().collect();
+        first.sort_unstable();
         groups.push(first);
     }
     groups.extend(slow.into_iter().map(|s| vec![s.0]));
@@ -1883,30 +1869,24 @@ mod tests {
 
     #[test]
     fn strips_filters_and_keeps_known_flags() {
+        let args = s(&[
+            "-Z",
+            "unstable-options",
+            "--report-time",
+            "fps",
+            "--skip",
+            "x",
+            "-q",
+            "--exact",
+        ]);
+        let parsed = Selection::parse(&args).unwrap();
         assert_eq!(
-            strip_filters(&s(&[
-                "-Z",
-                "unstable-options",
-                "--report-time",
-                "fps",
-                "--skip",
-                "x",
-                "-q"
-            ])),
-            Some(s(&["-Z", "unstable-options", "--report-time", "-q"]))
+            parsed.base,
+            s(&["-Z", "unstable-options", "--report-time", "-q"])
         );
-        assert_eq!(strip_filters(&s(&["--weird"])), None);
-        assert_eq!(
-            list_args(&s(&[
-                "-Z",
-                "unstable-options",
-                "fps",
-                "--skip",
-                "x",
-                "--exact"
-            ])),
-            s(&["--list", "fps", "--skip", "x", "--exact"])
-        );
+        assert_eq!(parsed.list, ["--list", "fps", "--skip", "x", "--exact"]);
+        assert_eq!(parsed.exact_count(), Some(1));
+        assert!(Selection::parse(&s(&["--weird"])).is_none());
     }
 
     #[test]
@@ -1980,6 +1960,67 @@ mod tests {
             secs: None,
         });
         assert!(!selective_retry_is_cheap(&many));
+    }
+
+    #[test]
+    fn missing_or_partial_confirmation_never_means_passed() {
+        let line = |text: &str| (0.0, "o", text.as_bytes().to_vec());
+        let mut r = fin(&[("a", true, 0.1), ("b", true, 0.1)]);
+        let names = ["a", "b"];
+        assert!(confirmed_failures(&r, &names).is_none());
+        r.lines.push(line("test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.10s"));
+        assert_eq!(confirmed_failures(&r, &names), Some(HashSet::new()));
+        assert!(confirmed_failures(&r, &["a", "c"]).is_none());
+        assert!(confirmed_failures(&r, &["a", "a"]).is_none());
+        r.exit = 134;
+        assert!(confirmed_failures(&r, &names).is_none());
+        r.exit = 101;
+        r.lines[0] = line(
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.10s",
+        );
+        assert!(confirmed_failures(&r, &names).is_none());
+        r.outcomes[1].passed = false;
+        assert_eq!(
+            confirmed_failures(&r, &names),
+            Some(HashSet::from(["b".to_owned()]))
+        );
+        r.lines.push(r.lines[0].clone());
+        assert!(confirmed_failures(&r, &names).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_successful_replay_cannot_clear_a_split_failure_or_crash() {
+        let dir = TmpDir(std::env::temp_dir().join(format!("jr-empty-{}", std::process::id())));
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let bin = dir.path().join("empty");
+        std::fs::write(&bin, "#!/bin/sh\necho attempt >> calls\necho 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s'\n").unwrap();
+        crate::sys::set_mode(&bin, 0o755).unwrap();
+        let req = Request {
+            bin: bin.to_string_lossy().into_owned(),
+            args: s(&["--exact", "slow"]),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            env: Vec::new(),
+        };
+        let sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+        let pool = Pool::start(dir.path(), dir.path(), Path::new("jr"), sink, true).unwrap();
+        for exit in [101, 134] {
+            let mut first = fin(&[]);
+            first.exit = exit;
+            first.hide_filtered = Some(1);
+            if exit == 101 {
+                first.outcomes = fin(&[("slow", false, 0.1)]).outcomes;
+                first.lines.push((0.0, "o", b"test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.10s".to_vec()));
+            }
+            let confirmed = confirm_alone(&pool.inner, &req, "empty", &req.args, first);
+            assert_eq!(confirmed.exit, exit);
+            assert_eq!(confirmed.hide_filtered, Some(1));
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("calls")).unwrap(),
+            "attempt\nattempt\n"
+        );
+        pool.finish();
     }
 
     #[cfg(unix)]
