@@ -2185,7 +2185,7 @@ fn connect_with_clock(
     timeout: Duration,
     (platform, native_mode): (&str, Option<bool>),
     mut progress: impl FnMut(&str),
-    (clock, sleep): (impl Fn() -> Instant, impl Fn(Duration)),
+    (clock, mut sleep): (impl Fn() -> Instant, impl FnMut(Duration)),
 ) -> Result<Ready> {
     let start = clock();
     let windows = platform == "windows";
@@ -2198,7 +2198,10 @@ fn connect_with_clock(
         json!({ "public_key": public_key.trim(), "platform": "linux", "native_transport": native_mode != Some(false), "native_only": native_only_requested(native_mode) })
     };
     let mut last = String::new();
-    let mut retried_unavailable = false;
+    // This is a poll of the same lease with the same key, not a build or
+    // charge. A single additional poll at 2s did not span short outages.
+    // Cap the total retries even when a 202 is interleaved with failures.
+    let mut transient_retries = 0;
     // Time spent waiting for a stop to finish, which the start budget excludes.
     let mut stopping = Duration::ZERO;
     let mut polled = start;
@@ -2251,13 +2254,24 @@ fn connect_with_clock(
                     last = msg;
                 }
             }
-            503 if r.body["error"]["code"] == "build_unavailable"
-                && !retried_unavailable
-                && clock().duration_since(start).saturating_add(poll) < timeout =>
-            {
-                // Connect already polls with this exact key. No build has been submitted.
-                retried_unavailable = true;
-                progress("Hosted admission temporarily unavailable, retrying once...");
+            502..=504 => {
+                let Some(delay) = connect_retry_delay(&r, platform, transient_retries, poll) else {
+                    return Err(api_error(&r));
+                };
+                let spent = || clock().duration_since(start).saturating_sub(stopping);
+                if spent().saturating_add(delay) >= timeout {
+                    return Err(api_error(&r));
+                }
+                transient_retries += 1;
+                progress(&format!(
+                    "Hosted connection temporarily unavailable, retrying in {:.1}s (attempt {transient_retries})...",
+                    delay.as_secs_f64()
+                ));
+                sleep(delay);
+                if spent() >= timeout {
+                    return Err(api_error(&r));
+                }
+                continue;
             }
             426 => {
                 if let Some((min_version, message)) = required_update_info(&r) {
@@ -2287,6 +2301,31 @@ fn connect_with_clock(
         }
         sleep(poll_wait(&r.body, poll, timeout.saturating_sub(spent)));
     }
+}
+
+/// Only transient responses from the idempotent host/connect endpoint.
+/// Don't reinterpret typed capacity, maintenance, account or storage errors
+/// as a request for more traffic. Non-Linux negotiation keeps its old limit.
+fn connect_retry_delay(r: &Resp, platform: &str, retries: u32, poll: Duration) -> Option<Duration> {
+    let code = &r.body["error"]["code"];
+    let linux = platform == "linux";
+    let unavailable = r.code == 503 && code == "build_unavailable";
+    let gateway =
+        linux && matches!(r.code, 502 | 504) && (r.body.is_null() || code == "build_unavailable");
+    if !(unavailable || gateway) || retries >= if linux { 3 } else { 1 } {
+        return None;
+    }
+    let wait = poll.saturating_mul(1 << retries);
+    let hint = r.body["error"]["retry_after"]
+        .as_u64()
+        .map(Duration::from_secs)
+        .unwrap_or_default()
+        .max(Duration::from_millis(
+            r.body["retry_after_ms"].as_u64().unwrap_or(0),
+        ));
+    // A long server-directed hold isn't a short transient. Return the
+    // original error instead of silently retrying earlier than requested.
+    (hint <= Duration::from_secs(15)).then(|| wait.max(hint))
 }
 
 /// How long to wait before the next connect poll: the server's
@@ -3566,23 +3605,121 @@ mod tests {
     }
 
     #[test]
-    fn transient_admission_503_retries_once_with_same_key() {
+    fn transient_connect_outages_reuse_the_same_key_with_a_single_budget() {
         let down = (503, r#"{"error":{"code":"build_unavailable"}}"#);
-        for (second, succeeds) in [((200, READY), true), (down, false)] {
-            let (c, seen) = mock(vec![down, second]);
-            let mut messages = vec![];
-            let result = connect_with(&c, "k", Duration::ZERO, Duration::from_secs(5), |m| {
-                messages.push(m.to_owned())
-            });
+        let pending = (
+            202,
+            r#"{"state":"booting","ready":false,"retry_after_ms":500}"#,
+        );
+        for (replies, delays, succeeds) in [
+            (vec![down, (200, READY)], vec![2000], true),
+            (
+                vec![
+                    down,
+                    (502, "gateway"),
+                    pending,
+                    (504, "timeout"),
+                    (200, READY),
+                ],
+                vec![2000, 4000, 500, 8000],
+                true,
+            ),
+            (
+                vec![down, down, down, pending, down],
+                vec![2000, 4000, 8000, 500],
+                false,
+            ),
+        ] {
+            let (c, seen) = mock(replies);
+            let time = std::cell::Cell::new(Instant::now());
+            let mut waits = vec![];
+            let result = connect_with_clock(
+                &c,
+                "k",
+                POLL,
+                Duration::from_secs(30),
+                ("linux", None),
+                |_| {},
+                (
+                    || time.get(),
+                    |delay| {
+                        waits.push(delay.as_millis());
+                        time.set(time.get() + delay);
+                    },
+                ),
+            );
             assert_eq!(result.is_ok(), succeeds);
             if let Err(error) = result {
                 assert!(error.to_string().contains("unavailable right now"));
             }
-            assert_eq!(messages.len(), 1);
+            assert_eq!(waits, delays);
             let requests = seen.lock().unwrap();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0].body, requests[1].body);
+            assert_eq!(requests.len(), waits.len() + 1);
+            assert!(requests.iter().all(|req| req.method == "POST"
+                && req.path == "/v1/build/host/connect"
+                && req.body == requests[0].body
+                && req.auth == requests[0].auth));
         }
+    }
+
+    #[test]
+    fn connect_retries_never_extend_deadlines_or_override_a_refusal() {
+        let down = (
+            503,
+            r#"{"error":{"code":"build_unavailable","retry_after":5}}"#,
+        );
+        for (budget, advance) in [(5, false), (6, true)] {
+            let (c, seen) = mock(vec![down]);
+            let time = std::cell::Cell::new(Instant::now());
+            let mut waited = false;
+            let result = connect_with_clock(
+                &c,
+                "k",
+                POLL,
+                Duration::from_secs(budget),
+                ("linux", None),
+                |_| {},
+                (
+                    || time.get(),
+                    |delay| {
+                        assert_eq!(delay, Duration::from_secs(5));
+                        waited = true;
+                        time.set(time.get() + delay + Duration::from_secs(1));
+                    },
+                ),
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unavailable right now")
+            );
+            assert_eq!(waited, advance);
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+        for (status, body) in [
+            (503, json!({"error":{"code":"storage_unsafe"}})),
+            (503, json!({"error":{"code":"build_capacity"}})),
+            (
+                503,
+                json!({"error":{"code":"build_unavailable","retry_after":30}}),
+            ),
+            (502, json!({"error":{"code":"not_entitled"}})),
+            (429, Value::Null),
+            (403, Value::Null),
+            (503, Value::Null),
+        ] {
+            assert_eq!(
+                connect_retry_delay(&Resp { code: status, body }, "linux", 0, POLL),
+                None
+            );
+        }
+        let r = Resp {
+            code: 503,
+            body: json!({"error":{"code":"build_unavailable"}}),
+        };
+        assert_eq!(connect_retry_delay(&r, "macos", 1, POLL), None);
+        assert_eq!(connect_retry_delay(&r, "windows", 1, POLL), None);
     }
 
     #[test]
