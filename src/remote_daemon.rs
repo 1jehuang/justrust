@@ -3005,7 +3005,7 @@ fn mirror_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<us
     } else if let Some(sent) = reverify(d, st, link, root) {
         return sent;
     }
-    remote_resume::invalidate(&link.mirror, root);
+    // Receiver preparation invalidates the previous token in the same exchange.
     add_root(d, st, link, root).map(|()| 0)
 }
 
@@ -3120,23 +3120,23 @@ fn prepare_observing<T>(
     mirror: &Mirror,
     root: &Path,
     observe: impl FnOnce() -> Result<T>,
-) -> Result<(T, Duration, Duration)> {
+) -> Result<(T, bool, Duration, Duration)> {
     std::thread::scope(|scope| {
         let prepare = || {
             let start = Instant::now();
-            mirror.prepare(root).map(|()| start.elapsed())
+            mirror.prepare(root).map(|empty| (empty, start.elapsed()))
         };
         let job = std::thread::Builder::new().spawn_scoped(scope, prepare);
         let start = Instant::now();
         let observed = observe();
         let scanned = start.elapsed();
-        let prepared = match job {
+        let (empty, prepared) = match job {
             Ok(job) => job
                 .join()
                 .map_err(|_| anyhow::anyhow!("mirror preparation panicked"))?,
             Err(_) => prepare(),
         }?;
-        Ok((observed?, prepared, scanned))
+        Ok((observed?, empty, prepared, scanned))
     })
 }
 
@@ -3289,7 +3289,7 @@ fn add_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<()> {
     let total = Instant::now();
     // Preparation touches only the receiver. Observe the sender concurrently,
     // but join both operations before seeding or copying any sources.
-    let ((scan, large, mut hashes), prepared, scanned) =
+    let ((scan, large, mut hashes), empty, prepared, scanned) =
         prepare_observing(&link.mirror, root, || {
             let mut scan = remote_sync::scan(root)?;
             let large = large_inputs(&d.scope, &st.backend, root, &mut scan)?;
@@ -3308,8 +3308,9 @@ fn add_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<()> {
     let mut seeded = false;
     // `JUSTRUST_REMOTE_SEED=0` (in the daemon's environment) turns off both
     // seeds, for measuring and as an escape hatch: a full rsync instead.
-    let seeding =
-        d.scope.macos().is_none() && std::env::var("JUSTRUST_REMOTE_SEED").as_deref() != Ok("0");
+    let seeding = empty
+        && d.scope.macos().is_none()
+        && std::env::var("JUSTRUST_REMOTE_SEED").as_deref() != Ok("0");
     if seeding {
         let known = known_roots(dest);
         for from in mirror_seeds(root, &scan.files, &hashes, &st.roots, &known)
@@ -4648,9 +4649,14 @@ mod tests {
             prefix: String::new(),
         };
         let root = temp.join("mirror");
-        let (value, _, _) = prepare_observing(&mirror, &root, || Ok(42)).unwrap();
+        let (value, empty, _, _) = prepare_observing(&mirror, &root, || Ok(42)).unwrap();
+        assert!(empty);
         assert!(root.is_dir());
         assert_eq!(value, 42);
+        remote_checkpoint::write(&root, "previous").unwrap();
+        std::fs::write(root.join("Cargo.toml"), []).unwrap();
+        assert!(!prepare_observing(&mirror, &root, || Ok(())).unwrap().1);
+        assert!(!root.join(remote_checkpoint::TOKEN_FILE).exists());
         let err = prepare_observing(&mirror, &root, || -> Result<()> {
             anyhow::bail!("scan failed")
         })
