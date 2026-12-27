@@ -19,11 +19,35 @@ from the client waterfall, not just the worker's Cargo timer.
 | Published 0.1.133 | 34.24 | 30.26 | 108.57 | 146.07 | 177.07 | `20261226-175702235-3787240` |
 | `a3ec76e63`, warm dictionary | 4.54 | 43.73 | 29.74 | 31.29 | 82.23 | `20261226-180015438-3830337` |
 | `a3ec76e63`, different revision | 8.46 | 34.59 | 44.39 | 53.29 | 91.00 | `20261226-180141885-3841693` |
+| Published 0.1.134, prior revision's dictionary | 34.63 | 25.70 | 39.37 | 53.05 | 102.97 | `20261226-183640595-4176685` |
+| Published 0.1.134, warm dictionary | 7.57 | 27.12 | 20.74 | 29.74 | 58.98 | `20261226-183824403-330` |
+| Published 0.1.134, warm dictionary | 9.89 | 53.47 | 34.26 | 31.93 | 101.46 | `20261226-183924761-9961` |
 
-The explicit-path candidate was built on hosted from committed blobs only
+**Published releases.** The two completed 0.1.133 controls and two warm,
+same-revision 0.1.134 exports had median waits of 224.99 and 80.22 seconds
+(64% less), respectively. Median source sync fell from 25.44 to 8.73 seconds,
+artifact return from 167.96 to 27.50 seconds and payload from 146.04 to
+30.84 MB (79% less). Worker execution **increased** from 27.10 to 40.30
+seconds. These were sequential samples with variable load and link speed,
+not a compiler speedup. Both warm 0.1.134 exports sent zero source files.
+The transition from a sparse mirror and the previous revision's dictionary
+sent 2,837 dependency files. It is neither a cold download nor part of the
+warm median. With no usable dictionary the first download is still full.
+
+Release `v0.1.134` (`781512a95`) passed the exact hosted source gate
+(`20261226-182141506-4020011`, 1,865 tests) and installed-client hosted
+smoke (`20261226-183611180-4170749`). All three published 0.1.134 mobile
+executables matched independent SHA-256 reads of their worker originals.
+The release-tree `v2_real_files` harness (`20261226-182525300-4058158`)
+accepted three useful pairs, including a changed revision, in 21 to 36 ms
+and rejected the different-toolchain pair in 178 ms. Forcing the codec in
+the test still reconstructed all four files byte for byte.
+
+**Earlier candidate.** The explicit-path client was built on hosted from
+committed blobs only
 (`20261226-174048207-3588712`, SHA-256 `6f31bc61a60e6f5673cdc4468239899e5cb568238c44438235236dd815589307`).
-It still reported package version 0.1.133. Comparing the two published
-controls to the two warm, same-source exports gives medians of 146.04 to
+It still reported package version 0.1.133. Comparing the two 0.1.133 release
+controls to the two warm, same-source candidate exports gives medians of 146.04 to
 30.94 MB (79% less) and 224.99 to 84.91 seconds (62% less). The first
 download is still full. The edited revision and cold run are **not** in
 those medians. Two sync failures and two interrupted full downloads did not
