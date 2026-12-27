@@ -9,8 +9,8 @@ import subprocess
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-MODULES = 'Policy Check Arena Parse Emit Shape Session Names Snapshot Window'
-PROFILE = 'bf4b941e84d22b22a91147b4f4181a63ab199859b3b4c0313c91f4a3023b43f0'
+MODULES = 'Policy Check Arena Parse Emit Shape Session Names Snapshot Window Aot'
+PROFILE = 'fe9f6c08b52c2f6dba7e96db51f19856a3a318cfd967bcb2baf2cae4b001179b'
 
 
 def checked(form, work, out):
@@ -44,6 +44,14 @@ def reject_mutations(form, work):
         ('Policy', 'if current != expected goto deny',
          'current = current\nif current != expected goto deny', 'jrReadyPrice'),
         ('Emit', 'store16 p 0xd801', 'store16 p 0xd831', 'ArchFlow_jrBinaryCode'),
+        ('Aot', 'rel = rel -% pc', 'rel = rel - pc', 'ArchFlow_jrArmOperand'),
+        ('Aot', 'return 0x1a9f87e0', 'return 0x1a9f97e0', 'ArchFlow_jrArmResult'),
+        ('Aot', 'store32 out 0xb94013e0 28', 'store32 out 0xb94017e0 28',
+         'ArchFlow_jrArmEmit'),
+        ('Aot', 'if blocked != 0 goto failed', 'if blocked == 0 goto failed',
+         'ArchFlow_jrExport'),
+        ('Aot', 'if bytes < n goto invalid', 'if bytes > n goto invalid',
+         'ArchFlow_jrExport_check'),
         ('Window', 'b = load64 q\nif a != b goto trim', 'b = load64 p\nif a != b goto trim',
          'ArchFlow_jrPrefix_words'),
         ('Window', 'if b != 125 goto trim', 'if b == 125 goto trim', 'ArchFlow_jrSuffix_trim'),
@@ -115,7 +123,7 @@ overflow-checks = false
 name = "form-pilot"
 version = "0.1.0"
 ''')
-    for file in ['host.rs', 'build.rs', 'cases.rs', 'files.rs', 'sessions.rs', 'revisions.rs']:
+    for file in ['host.rs', 'build.rs', 'cases.rs', 'files.rs', 'sessions.rs', 'revisions.rs', 'aot.rs']:
         shutil.copyfile(HERE / file, root / file)
 
 

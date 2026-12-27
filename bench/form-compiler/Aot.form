@@ -1,0 +1,168 @@
+import Item
+import State
+system implements Architecture
+
+# Immutable AArch64 images. Internal calls use W0 for argument and result.
+# Two words per operand. pc is the BL instruction's word index, not PC + 4.
+# At most 65536 slots of 16 words, so signed imm26 always fits.
+proc jrArmOperand p pc kind value
+local lo hi rel
+store32 p 0xd503201f 4
+if kind == 3 goto param
+if kind >= 4 goto invoke
+# movz w0, lo16 / movk w0, hi16, lsl #16
+lo = value & 0xffff
+lo = lo << 5
+lo = lo | 0x52800000
+hi = value >> 16
+hi = hi << 5
+hi = hi | 0x72a00000
+store32 p lo
+store32 p hi 4
+return 0
+param:
+# Argument already in W0.
+store32 p 0xd503201f
+return 0
+invoke:
+rel = value << 4
+rel = rel -% pc
+rel = rel & 0x3ffffff
+rel = rel | 0x94000000
+store32 p rel
+return 0
+end
+
+# With lhs in W9, rhs in W0 and flags from CMP W9,W0, write W0.
+# The final six use CSET (CSINC with the inverse predicate), unsigned.
+proc jrArmResult op
+if op == 1 goto addOp
+if op == 2 goto subOp
+if op == 3 goto mulOp
+if op == 4 goto xorOp
+if op == 5 goto andOp
+if op == 6 goto orOp
+if op == 7 goto equal
+if op == 8 goto below
+if op == 9 goto different
+if op == 10 goto belowEqual
+if op == 11 goto above
+return 0x1a9f37e0
+addOp:
+return 0x0b000120
+subOp:
+return 0x4b000120
+mulOp:
+return 0x1b007d20
+xorOp:
+return 0x4a000120
+andOp:
+return 0x0a000120
+orOp:
+return 0x2a000120
+equal:
+return 0x1a9f17e0
+below:
+return 0x1a9f27e0
+different:
+return 0x1a9f07e0
+belowEqual:
+return 0x1a9f87e0
+above:
+return 0x1a9f97e0
+end
+
+# Use only caller-saved temporaries, never X18. Preserve a frame chain and
+# 16-byte SP alignment across either nested call. No imports or unwinding.
+proc jrArmEmit out item id
+local k v pc p op code unused
+store64 out 0 32
+store64 out 0 40
+store64 out 0 48
+store64 out 0 56
+k = load64 item Item_result
+if k == 0 goto empty
+# bti c / stp x29,x30,[sp,#-32]! / mov x29,sp / str w0,[sp,#16]
+store32 out 0xd503245f
+store32 out 0xa9be7bfd 4
+store32 out 0x910003fd 8
+store32 out 0xb90013e0 12
+pc = id << 4
+k = load64 item Item_left
+v = load64 item Item_a
+p = out + 16
+pc = pc + 4
+unused = call jrArmOperand p pc k v
+op = load64 item Item_op
+p = out + 24
+if op == 0 goto finish
+# Save the left result and restore the original argument for the right.
+store32 out 0xb90017e0 24
+store32 out 0xb94013e0 28
+k = load64 item Item_right
+v = load64 item Item_b
+p = out + 32
+pc = pc + 4
+unused = call jrArmOperand p pc k v
+# ldr w9,[sp,#20] / cmp w9,w0 / result w0
+store32 out 0xb94017e9 40
+store32 out 0x6b00013f 44
+code = call jrArmResult op
+store32 out code 48
+p = out + 52
+finish:
+# ldp x29,x30,[sp],#32 / ret
+store32 p 0xa8c27bfd
+store32 p 0xd65f03c0 4
+return 0
+empty:
+store64 out 0
+store64 out 0 8
+store64 out 0 16
+store64 out 0 24
+return 0
+end
+
+# Rebuild every slot in a fresh disjoint buffer, never reuse or publish
+# the mutable Linux JIT image. Pending JIT edits remain pending. Host owns
+# the exact target allowlist. ISA 1 = x86-64, 2 = little-endian AArch64.
+proc jrExport ctx expected isa out bytes
+local gen blocked count size n item unused
+gen = load64 ctx Session_gen
+if gen != expected goto stale
+if gen == 0 goto failed
+blocked = load64 ctx Session_blocked
+if blocked != 0 goto failed
+if out == 0 goto invalid
+count = load64 ctx Session_count
+size = 32
+if isa == 1 goto check
+if isa != 2 goto unsupported
+size = 64
+check:
+n = count * size
+if bytes < n goto invalid
+n = 0
+again:
+if n == count goto done
+item = call jrAt ctx n
+if isa == 2 goto arm
+unused = call jrEmit out item n
+goto next
+arm:
+unused = call jrArmEmit out item n
+next:
+out = out + size
+n = n + 1
+goto again
+done:
+return 0
+stale:
+return 3
+failed:
+return 13
+invalid:
+return 14
+unsupported:
+return 15
+end

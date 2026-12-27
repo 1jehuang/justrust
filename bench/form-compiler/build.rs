@@ -3,13 +3,14 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    assert_eq!(env::var("HOST").unwrap(), "x86_64-unknown-linux-gnu");
     assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-linux-gnu");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut archive = Command::new("ar");
     archive.arg("crs").arg(out.join("libpilot.a"));
     for module in [
         "Policy", "Check", "Arena", "Parse", "Emit", "Shape", "Session", "Names", "Snapshot",
-        "Window",
+        "Window", "Aot",
     ] {
         let src = format!("asm/{module}.s");
         println!("cargo:rerun-if-changed={src}");

@@ -274,6 +274,7 @@ impl FilePilot {
     }
 }
 
+mod aot;
 mod cases;
 mod files;
 mod revisions;
