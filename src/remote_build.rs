@@ -713,12 +713,33 @@ impl PinnedSessionExecutable {
 }
 
 #[cfg_attr(windows, allow(dead_code))]
-fn session_executable_prepare_script(digest: &str) -> String {
+fn session_executable_prepare_script(digest: &str, platform: &str, probe: bool) -> String {
+    // A fresh client usually finds a verified copy left by another client of
+    // the same release. Ask for the regular installer only on an actual miss,
+    // never after a transport, platform, permissions or digest error.
+    let miss = if probe {
+        "printf 'INSTALL\\n'; exit 0"
+    } else {
+        ""
+    };
+    let refresh = if probe {
+        format!(
+            "touch \"$d\"; (d=\"{OWN_COPIES}\"; {}) || :",
+            prune_copies(digest)
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"set -eu; umask 077
+remote=$(uname -sm)
+if [ "$remote" != {platform} ]; then
+  printf 'durable hosted sessions require an exact matching Linux executable (local %s, remote %s); JUSTRUST_HOSTED_SESSION=0 selects legacy transport\n' {platform} "$remote" >&2; exit 1
+fi
 sha() {{ sha256sum "$1" | cut -d' ' -f1; }}
 owned_dir() {{
-  [ ! -L "$1" ]; if [ ! -e "$1" ]; then mkdir "$1"; fi
+  [ ! -L "$1" ]; if [ ! -e "$1" ]; then mkdir -p "$1"; fi
+  [ ! -L "$1" ]
   [ -d "$1" ] && [ -O "$1" ]
 }}
 private_dir() {{ owned_dir "$1"; [ "$(stat -c %a "$1")" = 700 ]; }}
@@ -727,14 +748,20 @@ private_dir "$HOME/.justrust/remote/session-executables"
 d="$HOME/.justrust/remote/session-executables/{digest}"; private_dir "$d"
 f="$d/justrust"
 valid() {{ [ ! -L "$f" ] && [ -f "$f" ] && [ -O "$f" ] && [ -x "$f" ] && [ "$(stat -c %a "$f")" = 500 ] && [ "$(sha "$f")" = '{digest}' ]; }}
-if [ -e "$f" ] || [ -L "$f" ]; then valid; printf 'READY\n%s\n' "$f"; exit; fi
+if [ -e "$f" ] || [ -L "$f" ]; then
+  valid
+  {refresh}
+  printf 'READY\n%s\n' "$f"; exit
+fi
+{miss}
 tmp=$(mktemp "$d/.upload.XXXXXXXXXX"); trap 'rm -f -- "$tmp"' EXIT HUP INT TERM
 if cp "$HOME/.cargo/bin/justrust" "$tmp" 2>/dev/null && [ "$(sha "$tmp")" = '{digest}' ]; then
   chmod 500 "$tmp"; ln "$tmp" "$f" 2>/dev/null || valid
   valid; printf 'READY\n%s\n' "$f"
 else
   printf 'UPLOAD\n%s\n%s\n' "$f" "$tmp"; trap - EXIT HUP INT TERM
-fi"#
+fi"#,
+        platform = shell_quote(platform),
     )
 }
 
@@ -774,26 +801,38 @@ valid"#,
 /// clients replacing ~/.cargo/bin/justrust between create and reattachment.
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn ensure_session_executable(target: &Target) -> Result<PinnedSessionExecutable> {
-    let arch = target
-        .command()
-        .arg("uname -sm")
-        .stdin(Stdio::null())
-        .output()?;
-    let remote = String::from_utf8_lossy(&arch.stdout).trim().to_owned();
+    prepare_session_executable(target, false)
+}
+
+/// The session uses this pin, not the mutable launcher. The latter is only
+/// needed to bootstrap a missing copy. Toolchain-only callers must not install
+/// the shared launcher, and keep their private upload path instead.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn prepare_session_executable(
+    target: &Target,
+    agent: bool,
+) -> Result<PinnedSessionExecutable> {
     let local = crate::remote::local_platform();
     anyhow::ensure!(
-        arch.status.success() && remote == local && remote.starts_with("Linux "),
-        "durable hosted sessions require an exact matching Linux executable (local {local}, remote {remote}); JUSTRUST_HOSTED_SESSION=0 selects legacy transport"
+        local.starts_with("Linux "),
+        "durable hosted sessions require an exact matching Linux executable (local {local}); JUSTRUST_HOSTED_SESSION=0 selects legacy transport"
     );
     let exe = crate::procfs::running_executable_path()?;
     let digest = crate::toolchain::sha256(&exe)?;
-    let result = crate::remote_sync::executable_output(
-        target
-            .command()
-            .arg(session_executable_prepare_script(&digest))
-            .stdin(Stdio::null()),
-        "private hosted session executable preparation",
-    )?;
+    let prepare = |probe| {
+        crate::remote_sync::executable_output(
+            target
+                .command()
+                .arg(session_executable_prepare_script(&digest, &local, probe))
+                .stdin(Stdio::null()),
+            "private hosted session executable preparation",
+        )
+    };
+    let mut result = prepare(agent)?;
+    if agent && result.stdout == b"INSTALL\n" {
+        ensure_remote_justrust(target)?;
+        result = prepare(false)?;
+    }
     let output = std::str::from_utf8(&result.stdout).context("invalid executable receipt")?;
     let fields: Vec<_> = output.lines().collect();
     anyhow::ensure!(
@@ -819,6 +858,14 @@ pub(crate) fn ensure_session_executable(target: &Target) -> Result<PinnedSession
         crate::remote_sync::executable_step(
             target.command().arg(publish).stdin(Stdio::null()),
             "publishing verified hosted session executable",
+        )?;
+    }
+    if agent {
+        // Ancillary commands select the exact copy instead of a stale fleet
+        // launcher. The stamp is a hint, never the proof used by a session.
+        std::fs::write(
+            crate::remote::dir()?.join("remote-justrust"),
+            format!("{} sha256-{}", target.dest, pin.sha256),
         )?;
     }
     Ok(pin)
@@ -4185,7 +4232,17 @@ mod tests {
         std::fs::write(&shared, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
         let digest = crate::toolchain::sha256(&shared).unwrap();
-        let script = session_executable_prepare_script(&digest);
+        let local = crate::remote::local_platform();
+        let script = session_executable_prepare_script(&digest, &local, false);
+        let probe = session_executable_prepare_script(&digest, &local, true);
+        let incompatible = session_executable_prepare_script(&digest, "Linux wrong", true);
+        let mismatch = sh_at(home.path(), &incompatible);
+        assert!(!mismatch.status.success());
+        assert!(String::from_utf8_lossy(&mismatch.stderr).contains("exact matching Linux"));
+        assert!(!home.path().join(".justrust").exists());
+        let missing = sh_at(home.path(), &probe);
+        assert!(missing.status.success());
+        assert_eq!(missing.stdout, b"INSTALL\n");
         let run = || {
             Command::new("sh")
                 .args(["-c", &script])
@@ -4213,15 +4270,20 @@ mod tests {
             0o500
         );
         std::fs::write(&shared, "legacy replacement").unwrap();
+        let warm = sh_at(home.path(), &probe);
+        assert!(warm.status.success());
+        assert_eq!(warm.stdout, receipt.as_bytes());
         assert!(run().status.success());
         assert_eq!(crate::toolchain::sha256(pinned).unwrap(), digest);
         assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
         std::fs::remove_file(pinned).unwrap();
         symlink(&shared, pinned).unwrap();
+        assert!(!sh_at(home.path(), &probe).status.success());
         assert!(!run().status.success());
         std::fs::remove_file(pinned).unwrap();
         std::fs::write(pinned, "corrupt").unwrap();
         std::fs::set_permissions(pinned, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(!sh_at(home.path(), &probe).status.success());
         assert!(!run().status.success());
         std::fs::remove_file(pinned).unwrap();
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4242,8 +4304,12 @@ mod tests {
         let source = home.path().join("exact-client");
         std::fs::write(&source, "exact immutable executable bytes").unwrap();
         let digest = crate::toolchain::sha256(&source).unwrap();
+        let local = crate::remote::local_platform();
         let result = Command::new("sh")
-            .args(["-c", &session_executable_prepare_script(&digest)])
+            .args([
+                "-c",
+                &session_executable_prepare_script(&digest, &local, false),
+            ])
             .env("HOME", home.path())
             .output()
             .unwrap();
@@ -4271,7 +4337,10 @@ mod tests {
         );
         let wrong_digest = "b".repeat(64);
         let result = Command::new("sh")
-            .args(["-c", &session_executable_prepare_script(&wrong_digest)])
+            .args([
+                "-c",
+                &session_executable_prepare_script(&wrong_digest, &local, false),
+            ])
             .env("HOME", home.path())
             .output()
             .unwrap();
