@@ -2573,15 +2573,17 @@ fn open_link(d: &Daemon, backend: &Backend, install_retry: &mut InstallRetry) ->
     d.scope.verify()?;
     d.scope.check_target(&target)?;
     let ready = connecting.elapsed();
-    install_retry.run(&target.dest, Instant::now, || {
-        crate::remote_build::ensure_remote_justrust(&target)
-    })?;
+    let durable = d.scope.macos().is_none()
+        && *backend == Backend::Hosted
+        && crate::remote_session::enabled();
+    if !durable {
+        install_retry.run(&target.dest, Instant::now, || {
+            crate::remote_build::ensure_remote_justrust(&target)
+        })?;
+    }
     let prefix = resolve_remote_prefix(&d.scope, backend, &target)?;
     let installed = connecting.elapsed();
-    let mut command = if d.scope.macos().is_none()
-        && *backend == Backend::Hosted
-        && crate::remote_session::enabled()
-    {
+    let mut command = if durable {
         install_retry.run(&target.dest, Instant::now, || {
             crate::remote_session::command(&target, &prefix)
         })?

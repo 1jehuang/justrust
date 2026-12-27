@@ -1306,7 +1306,7 @@ pub fn command(target: &Target, prefix: &str) -> Result<Command> {
         bail!("durable hosted sessions require a Linux host");
     }
     check_prefix(prefix)?;
-    let executable = crate::remote_build::ensure_session_executable(target)?;
+    let executable = crate::remote_build::prepare_session_executable(target, true)?;
     command_with_executable(target, prefix, &executable)
 }
 
