@@ -10,7 +10,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 MODULES = 'Policy Check Arena Parse Emit Shape Session'
-PROFILE = '5dde6c9dfef54baefa897c3696d27cf5e428eee4689f921551e7dbe4cd11db69'
+PROFILE = 'bd0f8b7d21e612b30c89c411cece041ab12fe9948a508048aecf11ddd442cd74'
 
 
 def checked(form, work, out):
@@ -31,6 +31,54 @@ def checked(form, work, out):
         if line.startswith(('work jrReady ', 'work jrSameAbi ')):
             print(line)
     print('Checked Form v2:', MODULES, flush=True)
+
+
+def reject_mutations(form, work):
+    # Refresh only the implementation identity. The retained flow, law and
+    # price requirements must reject a semantic or a work regression.
+    cases = [
+        ('Policy', 'if dirty != 0 goto deny', 'if dirty == 0 goto deny', 'ArchFlow_jrReady'),
+        ('Policy', 'if current != expected goto deny',
+         'current = current\nif current != expected goto deny', 'jrReadyPrice'),
+        ('Emit', 'store16 p 0xd801', 'store16 p 0xd831', 'ArchFlow_jrBinaryCode'),
+        ('Session', 'unused = call jrEmit p item id',
+         'unused = call jrEmit p item id\nunused = call jrEmit p item id', 'ArchFlow_jrBuild_again'),
+        ('Session', 'unused = call jrEmit p item id',
+         'unused = call jrEmit p item id\nunused = call jrEmit p item id', 'jrBuildCalls'),
+    ]
+    for stem, old, new, expected in cases:
+        root = work / expected
+        root.mkdir()
+        for source in HERE.glob('*.form'):
+            shutil.copyfile(source, root / source.name)
+        module = root / (stem + '.form')
+        contents = module.read_text()
+        if contents.count(old) != 1:
+            raise SystemExit(f'{expected}: mutation anchor changed')
+        module.write_text(contents.replace(old, new))
+        names = [stem] + [s.split()[1] for s in contents.splitlines() if s.startswith('import ')]
+        # Each mutated module has only direct layout imports, no transitive ones.
+        digest = hashlib.sha256()
+        for name in names:
+            digest.update(name.encode() + b'\0' + (root / (name + '.form')).read_bytes() + b'\0')
+        plan = root / 'Architecture.form'
+        lines = plan.read_text().splitlines()
+        for i, line in enumerate(lines):
+            if line.startswith('module ' + stem + ' '):
+                lines[i] = f'module {stem} {digest.hexdigest()}'
+        if expected == 'jrBuildCalls':
+            # Even changing the flow plan to endorse the duplicate call must
+            # fail the separately stated induction over the actual loop.
+            call = 'c2 (plus x4 (mul v11 (n 0x20))) v10 v11'
+            cut = next(i for i, s in enumerate(lines) if s.startswith('cut jrBuild again '))
+            nested = f'{call} (fun (extra : V) => {call}'
+            lines[cut] = lines[cut].replace(call, nested) + ')'
+        plan.write_text('\n'.join(lines) + '\n')
+        result = subprocess.run([form, '--check', module], cwd=root, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if result.returncode != 1 or f'declaration {expected} failed type checking' not in result.stdout:
+            raise SystemExit(f'Expected rejection at {expected}: {result.stdout[-700:]}')
+        print('Rejected mutation:', expected, flush=True)
 
 
 def package(root):
@@ -60,6 +108,7 @@ def main():
     parser.add_argument('--form', type=Path, default=os.environ.get(
         'FORM', HERE.parents[2] / 'form-lang' / 'form'))
     parser.add_argument('--check', action='store_true', help='Only check Form and its flow plan')
+    parser.add_argument('--controls', action='store_true', help='Test proof rejection on modified copies')
     parser.add_argument('--measure', action='store_true', help='Include alternating session measurements')
     args = parser.parse_args()
     if args.measure and args.check:
@@ -70,6 +119,8 @@ def main():
         root = work / 'pilot'
         root.mkdir()
         checked(form, work, root / 'asm')
+        if args.controls:
+            reject_mutations(form, work)
         if args.check:
             return
         package(root)

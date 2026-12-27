@@ -131,7 +131,7 @@ cut jrShapeDelta next ctx vec n i : j1 x1 x2 x3 (plus x4 (n 0x1))
 proc jrSettleShapes 2 rw---/rw--- jrGet
 flow jrSettleShapes : read64 x1 (n 0x58) (fun (v0 : V) => read64 x1 (n 0x80) (fun (v1 : V) => j1 x1 x2 v0 v1))
 cut jrSettleShapes again ctx success vec n : eq x4 (n 0x0) (write64 x1 (n 0x80) (n 0x0) (ret (n 0x0))) (c1 x3 (sat x4 (n 0x1)) (fun (v4 : V) => write64 v4 (n 0xc8) (n 0x0) (eq x2 (n 0x0) (j1 x1 x2 x3 (sat x4 (n 0x1))) (read64 v4 (n 0xe0) (fun (v7 : V) => read64 v4 (n 0xe8) (fun (v8 : V) => write64 v4 (n 0xd0) v7 (write64 v4 (n 0xd8) v8 (j1 x1 x2 x3 (sat x4 (n 0x1))))))))))
-module Session 71ffd1bbbc8b58b6b66c4feb78a4a96c0529858834da09a5b689f7f45d8a8788
+module Session ea08179011de34ee82511a78b8e05cf1f5ddb030e1e8144c91ba0dd8e7e2e5b7
 proc jrStage 2 rw---/rw--- jrAt jrCopy jrPut jrParse jrClear jrChanged
 flow jrStage : read64 x2 (n 0x0) (fun (v0 : V) => read64 x2 (n 0x8) (fun (v1 : V) => read64 x2 (n 0x10) (fun (v2 : V) => write64 x1 (n 0x38) v0 (read64 x1 (n 0x0) (fun (v4 : V) => lt v0 v4 (lt (n 0xffff) v2 (ret (n 0x4)) (c1 x1 v0 (fun (v7 : V) => read64 v7 (n 0xb8) (fun (v8 : V) => eq v8 (n 0x0) (write64 v7 (n 0xb8) (n 0x1) (write64 v7 (n 0xf8) v0 (c2 (plus v7 (n 0x40)) v7 (fun (v13 : V) => read64 x1 (n 0x50) (fun (v14 : V) => read64 x1 (n 0x78) (fun (v15 : V) => c3 v14 v15 v7 (fun (v16 : V) => write64 x1 (n 0x78) (plus v15 (n 0x1)) (eq v1 (n 0x0) (eq v2 (n 0x0) (c5 v7 (fun (v24 : V) => j1 v7 (plus v7 (n 0x40)))) (ret (n 0x4))) (c4 v1 v2 v0 v7 (fun (v20 : V) => eq v20 (n 0x0) (j1 v7 (plus v7 (n 0x40))) (read64 v7 (n 0x38) (fun (v28 : V) => write64 x1 (n 0x40) v28 (ret v20))))))))))))) (ret (n 0x5)))))) (ret (n 0x4)))))))
 cut jrStage staged item old : c6 x1 x2 (fun (v25 : V) => write64 x1 (n 0xf0) v25 (ret (n 0x0)))
@@ -150,3 +150,4 @@ flow jrBuild : read64 x1 (n 0x8) (fun (v0 : V) => eq v0 x2 (read64 x1 (n 0x10) (
 cut jrBuild again ctx n vec image : eq x2 (n 0x0) (write64 x1 (n 0x18) (n 0x0) (ret (n 0x0))) (c1 x3 (sat x2 (n 0x1)) (fun (v10 : V) => read64 v10 (n 0xf8) (fun (v11 : V) => c2 (plus x4 (mul v11 (n 0x20))) v10 v11 (fun (v14 : V) => write64 v10 (n 0xc0) (n 0x0) (j1 x1 (sat x2 (n 0x1)) x3 x4)))))
 proc jrEntry 3 r----/r---- jrReady jrAt
 flow jrEntry : read64 x1 (n 0x8) (fun (v0 : V) => read64 x1 (n 0x10) (fun (v1 : V) => read64 x1 (n 0x18) (fun (v2 : V) => c1 v0 x2 v1 v2 (fun (v3 : V) => eq v3 (n 0x0) (ret (n 0x0)) (read64 x1 (n 0x0) (fun (v5 : V) => lt x3 v5 (c2 x1 x3 (fun (v7 : V) => read64 v7 (n 0x0) (fun (v8 : V) => eq v8 (n 0x0) (ret (n 0x0)) (read64 x1 (n 0x70) (fun (v10 : V) => ret (plus v10 (mul x3 (n 0x20)))))))) (ret (n 0x0))))))))
+law jrBuildCalls : forall (n : JCount), JExact n

@@ -190,3 +190,52 @@ return p
 deny:
 return 0
 end
+
+# A work projection of the actual jrBuild loop, not a second dispatcher.
+# Interpret n as a natural countdown. Only the counter controls the branch.
+# The arena lookups and memory operations are assumed to complete; each jrEmit
+# continuation contributes exactly one event, irrespective of machine cost.
+def JWord : Type1 := forall (X : Type), (X -> X -> X) -> (X -> X -> X) -> (X -> X -> X) -> (X -> X -> X) -> (X -> X -> X) -> (X -> X -> X) -> X -> X -> X
+def JCount : Type := %type
+def jZero : JCount := %ctor
+def jNext : JCount -> JCount := %ctor
+def jRec : forall (P : JCount -> Type), P jZero -> (forall (n : JCount), P n -> P (jNext n)) -> forall (n : JCount), P n := %rec
+def jInd : forall (P : JCount -> Prop), P jZero -> (forall (n : JCount), P n -> P (jNext n)) -> forall (n : JCount), P n := %rec
+
+def JTrace : Type := %type
+def jExhausted : JTrace := %ctor
+def jDone : JTrace := %ctor
+def jEmit : JTrace -> JTrace := %ctor
+def JSlot : Type1 := JWord -> JCount
+def JRun : Type1 := JWord -> JTrace
+def jUnit (v : JCount) (w : JWord) : JCount := v
+def jFirst (x y : JCount) : JCount := x
+def jLit (x z : JWord) : JCount := x JCount jFirst jFirst jFirst jFirst jFirst jFirst (jNext jZero) jZero
+def jReturn (x : JSlot) (z : JWord) : JTrace := jDone
+def jIfZero (x y : JSlot) (l r : JRun) (z : JWord) : JTrace :=
+  jRec (fun (i : JCount) => JTrace) (l z) (fun (i : JCount) (v : JTrace) => r z) (x z)
+def jIgnore (x y : JSlot) : JSlot := x
+def jDec (x y : JSlot) (z : JWord) : JCount :=
+  jRec (fun (i : JCount) => JCount) jZero (fun (i t : JCount) => i) (x z)
+def jLoad (x y : JSlot) (k : JSlot -> JRun) : JRun := k (jUnit jZero)
+def jSave (x y v : JSlot) (next : JRun) : JRun := next
+def jCharge (addr item id : JSlot) (k : JSlot -> JRun) (z : JWord) : JTrace := jEmit (k (jUnit jZero) z)
+
+# Interpret only the zero test and the decrement by one in the pinned cut.
+# Other words (addresses and bytes) have no bearing on this event trace.
+def jStep (again : JCount -> JTrace) (n : JCount) : JTrace :=
+  ArchBody_jrBuild_again JSlot JRun jLit jReturn jIfZero jIfZero
+    jIgnore jDec jIgnore jIgnore jIgnore jIgnore jIgnore jIgnore jIgnore
+    jLoad jLoad jLoad jLoad jLoad jLoad jSave jSave jSave jSave jLoad jCharge
+    (fun (ctx slots vec image : JSlot) (z : JWord) => again (slots z))
+    (jUnit jZero) (jUnit n) (jUnit jZero) (jUnit jZero) 0x0
+
+def jWalk : JCount -> JCount -> JTrace := jRec (fun (i : JCount) => JCount -> JTrace)
+  (fun (n : JCount) => jExhausted) (fun (i : JCount) (again : JCount -> JTrace) => jStep again)
+def jExactly : JCount -> JTrace := jRec (fun (n : JCount) => JTrace) jDone (fun (i : JCount) (r : JTrace) => jEmit r)
+def JExact (n : JCount) : Prop := forall (P : JTrace -> Prop), P (jExactly n) -> P (jWalk (jNext n) n)
+
+theorem jrBuildCalls : forall (n : JCount), JExact n :=
+  jInd JExact (fun (P : JTrace -> Prop) (h : P jDone) => h)
+    (fun (n : JCount) (ih : JExact n) (P : JTrace -> Prop) (h : P (jEmit (jExactly n))) =>
+      ih (fun (t : JTrace) => P (jEmit t)) h)
