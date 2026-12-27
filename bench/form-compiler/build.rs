@@ -9,6 +9,7 @@ fn main() {
     archive.arg("crs").arg(out.join("libpilot.a"));
     for module in [
         "Policy", "Check", "Arena", "Parse", "Emit", "Shape", "Session", "Names", "Snapshot",
+        "Window",
     ] {
         let src = format!("asm/{module}.s");
         println!("cargo:rerun-if-changed={src}");

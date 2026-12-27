@@ -342,6 +342,7 @@ fn replay_against_fresh_images_and_independent_values() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Change {
     Body,
+    Spread,
     Edge,
     Retarget,
     Dense,
@@ -390,7 +391,7 @@ fn workload(n: usize, steps: usize, kind: Change) -> Vec<Revision> {
             let delta = match (step, kind) {
                 (0, _) | (_, Change::Dense) => (0..n).collect(),
                 (_, Change::Edge | Change::Retarget) => vec![2],
-                (_, Change::Body) => vec![0, 1],
+                (_, Change::Body | Change::Spread) => vec![0, 1],
             };
             Revision {
                 items,
@@ -479,7 +480,7 @@ fn session_comparison() {
         let full = (n * steps) as u64;
         assert_eq!(totals[0], [full; 3]);
         let partial = match kind {
-            Change::Body => 2,
+            Change::Body | Change::Spread => 2,
             Change::Edge | Change::Retarget => 1,
             Change::Dense => n,
         };

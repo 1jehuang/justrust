@@ -9,7 +9,8 @@ unsafe extern "C" {
     fn jrApply(ctx: *mut u64, base: u64, edits: *const Edit, n: usize) -> usize;
     fn jrIndexBytes(count: usize) -> usize;
     fn jrIndexInit(ctx: *mut u64, names: *mut u64, bytes: usize) -> usize;
-    fn jrRefresh(names: *mut u64, expected: u64, src: *const u8, len: usize) -> usize;
+    fn jrRefresh(names: *mut u64, expected: u64, src: *const u8, len: usize, reuse: usize)
+    -> usize;
     fn jrLookup(names: *const u64, src: *const u8, len: usize) -> usize;
     fn jrBuild(ctx: *mut u64, expected: u64) -> usize;
     fn jrEntry(ctx: *const u64, expected: u64, id: usize) -> *const u8;
@@ -221,19 +222,41 @@ impl FilePilot {
         }
     }
 
-    fn check_at(&mut self, generation: u64, src: &str) -> usize {
+    fn update(&mut self, generation: u64, src: &str, reuse: bool) -> usize {
         let next: std::rc::Rc<str> = src.into();
         // SAFETY: both the last accepted and candidate bytes remain readable
         // throughout refresh. Only committed spans survive into the next diff.
-        let status = unsafe { jrRefresh(self.names.ptr(), generation, next.as_ptr(), next.len()) };
+        let status = unsafe {
+            jrRefresh(
+                self.names.ptr(),
+                generation,
+                next.as_ptr(),
+                next.len(),
+                usize::from(reuse),
+            )
+        };
         if status == 0 {
             self.source = Some(next);
         }
         status
     }
 
+    fn check_at(&mut self, generation: u64, src: &str) -> usize {
+        self.update(generation, src, true)
+    }
+
+    fn rescan(&mut self, src: &str) -> usize {
+        self.update(self.p.generation(), src, false)
+    }
+
     fn check(&mut self, src: &str) -> usize {
         self.check_at(self.p.generation(), src)
+    }
+
+    // Index.prefix + Index.suffix. These bytes were compared, not skipped
+    // altogether. They were excluded only from header and boundary scanning.
+    fn carried_bytes(&self) -> u64 {
+        self.names.get(12) + self.names.get(13)
     }
 
     fn id(&self, name: &str) -> Option<usize> {
@@ -253,3 +276,4 @@ impl FilePilot {
 
 mod cases;
 mod files;
+mod revisions;

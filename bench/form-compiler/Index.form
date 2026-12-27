@@ -1,5 +1,5 @@
 # Exact spelling keys and per-revision byte spans. Names are never silently
 # recycled. Failed attempts roll back only symbols allocated in that attempt.
-layout Index where ctx : 8; gen : 8; capacity : 8; used : 8; table : 8; order : 8; live : 8; pending : 8; edits : 8; scratch : 8
+layout Index where ctx : 8; gen : 8; capacity : 8; used : 8; table : 8; order : 8; live : 8; pending : 8; edits : 8; scratch : 8; source : 8; length : 8; prefix : 8; suffix : 8
 layout Symbol where key : 8; id : 8
 layout Span where start : 8; len : 8

@@ -1,0 +1,136 @@
+import Index
+system implements Architecture
+
+# No host-provided positions. Keep only *complete* items inside the exact
+# common prefix. Round down twice: first to tested words, then to a grammar
+# boundary. Sacrificing a few matching bytes is always safe.
+proc jrPrefix old src n
+local p q a b k
+p = old
+q = src
+words:
+if n < 8 goto trim
+a = load64 p
+b = load64 q
+if a != b goto trim
+p = p + 8
+q = q + 8
+n = n - 8
+goto words
+trim:
+if q == src goto none
+k = q - 1
+b = load8 k
+if b == 125 goto cut
+q = k
+goto trim
+cut:
+n = q - src
+return n
+none:
+return 0
+end
+
+# Compare backwards only as far as the end of the certified prefix, even
+# if one file is an exact substring of the other. Include the first matched
+# closing brace in the region we RESCAN. The item it ends may have changed.
+proc jrSuffix oldEnd endSrc n
+local p q a b
+p = oldEnd
+q = endSrc
+words:
+if n < 8 goto trim
+p = p - 8
+q = q - 8
+a = load64 p
+b = load64 q
+if a != b goto undo
+n = n - 8
+goto words
+undo:
+q = q + 8
+trim:
+if q == endSrc goto none
+b = load8 q
+q = q + 1
+if b != 125 goto trim
+n = endSrc - q
+return n
+none:
+return 0
+end
+
+# Rebase committed spans, never speculative ones, into the new allocation.
+# Empty slots stay available for new or removed symbols. Carried bindings
+# still participate in duplicate detection and the ordinary exact byte diff.
+proc jrCarry names src len
+local base limit before after n old fresh p size delta q endSrc
+base = load64 names Index_source
+limit = load64 names Index_length
+limit = base + limit
+endSrc = src + len
+before = load64 names Index_prefix
+before = base + before
+after = load64 names Index_suffix
+after = limit - after
+old = load64 names Index_live
+fresh = load64 names Index_pending
+n = load64 names Index_capacity
+again:
+if n == 0 goto done
+size = load64 old Span_len
+if size == 0 goto clear
+p = load64 old Span_start
+if p >= after goto suffix
+q = p + size
+if q > before goto clear
+delta = p - base
+q = src + delta
+goto save
+suffix:
+delta = limit - p
+q = endSrc - delta
+goto save
+clear:
+q = 0
+size = 0
+save:
+store64 fresh q Span_start
+store64 fresh size Span_len
+old = old + Span_size
+fresh = fresh + Span_size
+n = n - 1
+goto again
+done:
+return 0
+end
+
+# An unrecognized edit shape widens to a normal full scan, never a failed
+# speculative compilation followed by a second try. A scan control is kept
+# for paired comparisons and differential tests.
+proc jrPrepare names src len reuse
+local old n endSrc oldEnd left right total code
+if reuse == 0 goto full
+old = load64 names Index_source
+n = load64 names Index_length
+if n == 0 goto full
+oldEnd = old + n
+endSrc = src + len
+if n <= len goto common
+n = len
+common:
+left = call jrPrefix old src n
+n = n - left
+right = call jrSuffix oldEnd endSrc n
+total = left + right
+if total == 0 goto full
+store64 names left Index_prefix
+store64 names right Index_suffix
+code = call jrCarry names src len
+return code
+full:
+store64 names 0 Index_prefix
+store64 names 0 Index_suffix
+code = call jrClearSpans names
+return code
+end

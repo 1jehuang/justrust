@@ -96,8 +96,11 @@ ctx = load64 names Index_ctx
 cap = load64 names Index_capacity
 base = load64 names Index_pending
 dest = names + Index_scratch
-p = src
+off = load64 names Index_prefix
+p = src + off
+off = load64 names Index_suffix
 endSrc = src + len
+endSrc = endSrc - off
 again:
 p = call jrSpace p endSrc
 if p == endSrc goto done
@@ -196,7 +199,7 @@ end
 # Refresh is atomic with respect to our exclusive caller. Failed source
 # buffers can be dropped immediately. Next scan clears the scratch spans
 # before reading anything, including after a failed parse or validation.
-proc jrRefresh names expected src len
+proc jrRefresh names expected src len reuse
 local ctx gen n before code edits unused live pending
 ctx = load64 names Index_ctx
 gen = load64 names Index_gen
@@ -213,7 +216,7 @@ store64 ctx 0 Session_error
 if len > 16777216 goto invalid
 if src == 0 goto invalid
 before = load64 names Index_used
-unused = call jrClearSpans names
+unused = call jrPrepare names src len reuse
 code = call jrScan names src len
 if code != 0 goto abort
 n = call jrDiff names
@@ -224,6 +227,8 @@ live = load64 names Index_live
 pending = load64 names Index_pending
 store64 names pending Index_live
 store64 names live Index_pending
+store64 names src Index_source
+store64 names len Index_length
 gen = gen + 1
 store64 names gen Index_gen
 return 0

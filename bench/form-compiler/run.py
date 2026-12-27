@@ -9,8 +9,8 @@ import subprocess
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-MODULES = 'Policy Check Arena Parse Emit Shape Session Names Snapshot'
-PROFILE = '8d412e1a295ff73164e93854d1598faee45cec18ed1e6fbb1d6c17e8a6bd413d'
+MODULES = 'Policy Check Arena Parse Emit Shape Session Names Snapshot Window'
+PROFILE = '797581bf618dc7b1bfba830480f7f5445bafe5bedccfe3900073133e5098ee3e'
 
 
 def checked(form, work, out):
@@ -41,6 +41,10 @@ def reject_mutations(form, work):
         ('Policy', 'if current != expected goto deny',
          'current = current\nif current != expected goto deny', 'jrReadyPrice'),
         ('Emit', 'store16 p 0xd801', 'store16 p 0xd831', 'ArchFlow_jrBinaryCode'),
+        ('Window', 'b = load64 q\nif a != b goto trim', 'b = load64 p\nif a != b goto trim',
+         'ArchFlow_jrPrefix_words'),
+        ('Window', 'if b != 125 goto trim', 'if b == 125 goto trim', 'ArchFlow_jrSuffix_trim'),
+        ('Window', 'if q > before goto clear', 'if q < before goto clear', 'ArchFlow_jrCarry_again'),
         ('Names', 'if found == key goto known', 'if found != 0 goto known', 'ArchFlow_jrIntern_again'),
         ('Snapshot', 'y = load8 q', 'y = load8 p', 'ArchFlow_jrSpanEqual_tail'),
         ('Snapshot', 'if same != 0 goto next', 'if same == 0 goto next', 'ArchFlow_jrDiff_again'),
@@ -103,7 +107,7 @@ overflow-checks = false
 name = "form-pilot"
 version = "0.1.0"
 ''')
-    for file in ['host.rs', 'build.rs', 'cases.rs', 'files.rs', 'sessions.rs']:
+    for file in ['host.rs', 'build.rs', 'cases.rs', 'files.rs', 'sessions.rs', 'revisions.rs']:
         shutil.copyfile(HERE / file, root / file)
 
 
