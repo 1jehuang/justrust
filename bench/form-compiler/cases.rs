@@ -501,3 +501,47 @@ fn session_comparison() {
         );
     }
 }
+
+#[test]
+fn overlapping_signature_changes_check_each_owner_once_and_report_lowest_error() {
+    let mut p = Pilot::new(4);
+    let start = [
+        (0, Some("fn f0()->u32{1}")),
+        (1, Some("fn f1()->u32{1}")),
+        (2, Some("fn f2()->u32{f0()}")),
+    ];
+    p.accept(&start);
+    p.build();
+    let change = (0, Some("fn f0()->bool{true}"));
+    let missing = (1, Some("fn f1()->u32{f3()}"));
+    let mut fresh = Pilot::new(4);
+    assert_eq!(fresh.check(&[change, missing, start[2]]), 6);
+    assert_eq!(fresh.error().0, 1);
+    for edits in [[change, missing], [missing, change]] {
+        assert_eq!(p.check(&edits), 6);
+        assert_eq!(p.error(), fresh.error());
+        assert_eq!(p.checked(), 3);
+        assert_eq!(p.generation(), 1);
+        assert_eq!(p.build_at(1), 13);
+    }
+    p.accept(&[
+        (2, Some("fn f2()->bool{f0()==f0()}")),
+        (3, Some("fn f3()->bool{f0()==f1()}")),
+    ]);
+    p.build();
+    let before = p.code()[64..].to_vec();
+    p.accept(&[change, (1, Some("fn f1()->bool{false}"))]);
+    assert_eq!((p.checked(), p.shaped(), p.pending()), (4, 0, 2));
+    p.build();
+    assert_eq!(p.emitted(), 2);
+    assert_eq!(&p.code()[64..], &before);
+    assert_eq!(p.run(2, 0), 1);
+    assert_eq!(p.run(3, 0), 0);
+    p.accept(&[(3, None)]);
+    p.build();
+    p.accept(&[start[0]]);
+    assert_eq!(p.checked(), 2);
+    p.build();
+    assert_eq!(p.emitted(), 1);
+    assert_eq!(p.run(2, 0), 1);
+}

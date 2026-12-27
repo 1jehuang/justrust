@@ -1,0 +1,263 @@
+import Index
+import State
+import Item
+system implements Architecture
+
+# Whole-file API. A source is a bounded sequence of the same closed items
+# accepted by jrParse. There are no comments, strings or nested blocks in
+# this grammar, so a closing brace always ends an item or causes rejection.
+proc jrIndexBytes count
+local n mask
+if count == 0 goto invalid
+if count > 65536 goto invalid
+mask = count - 1
+n = count & mask
+if n != 0 goto invalid
+n = Symbol_size + Symbol_size
+n = n + 8
+n = n + Span_size
+n = n + Span_size
+n = n + Edit_size
+n = n * count
+n = n + Index_size
+return n
+invalid:
+return 0
+end
+
+# Index belongs to one fresh exclusive session. The host keeps the bytes of
+# the last successful file immutable until its next successful replacement.
+proc jrIndexInit ctx names bytes
+local cap n p step
+cap = load64 ctx Session_count
+n = call jrIndexBytes cap
+if n == 0 goto invalid
+if n > bytes goto invalid
+n = load64 ctx Session_gen
+if n != 0 goto invalid
+store64 names ctx Index_ctx
+store64 names cap Index_capacity
+p = names + Index_size
+store64 names p Index_table
+step = cap * Symbol_size
+p = p + step
+p = p + step
+store64 names p Index_order
+step = cap * 8
+p = p + step
+store64 names p Index_live
+step = cap * Span_size
+p = p + step
+store64 names p Index_pending
+p = p + step
+store64 names p Index_edits
+return 0
+invalid:
+return 14
+end
+
+proc jrEndItem p limit
+local c n
+n = 65535
+again:
+if p >= limit goto fail
+if n == 0 goto fail
+c = load8 p
+p = p + 1
+if c == 125 goto done
+n = n - 1
+goto again
+done:
+return p
+fail:
+return 0
+end
+
+proc jrClearSpans names
+local n p
+n = load64 names Index_capacity
+p = load64 names Index_pending
+again:
+if n == 0 goto done
+store64 p 0 Span_start
+store64 p 0 Span_len
+p = p + Span_size
+n = n - 1
+goto again
+done:
+return 0
+end
+
+# Bind every name first, independent of source order. Duplicate declarations
+# are a hard error. New symbols are speculative until all checks complete.
+proc jrScan names src len
+local ctx p endSrc dest q id base slot n cap off
+ctx = load64 names Index_ctx
+cap = load64 names Index_capacity
+base = load64 names Index_pending
+dest = names + Index_scratch
+p = src
+endSrc = src + len
+again:
+p = call jrSpace p endSrc
+if p == endSrc goto done
+off = p - src
+store64 ctx off Session_pos
+q = call jrName p endSrc dest names
+if q == 0 goto syntax
+id = load64 dest
+store64 ctx id Session_error
+if id >= cap goto full
+slot = id * Span_size
+slot = base + slot
+n = load64 slot Span_len
+if n != 0 goto duplicate
+q = call jrEndItem p endSrc
+if q == 0 goto syntax
+n = q - p
+store64 slot p Span_start
+store64 slot n Span_len
+p = q
+goto again
+done:
+return 0
+syntax:
+return 1
+full:
+return 12
+duplicate:
+return 5
+end
+
+# Same length is necessary but not sufficient. Compare the actual immutable
+# bytes, including the last partial word. Unaligned reads are legal on x86.
+proc jrSpanEqual old fresh
+local p q n m x y
+n = load64 old Span_len
+m = load64 fresh Span_len
+if m != n goto different
+if n == 0 goto equal
+p = load64 old Span_start
+q = load64 fresh Span_start
+words:
+if n < 8 goto tail
+x = load64 p
+y = load64 q
+if x != y goto different
+p = p + 8
+q = q + 8
+n = n - 8
+goto words
+tail:
+if n == 0 goto equal
+x = load8 p
+y = load8 q
+if x != y goto different
+p = p + 1
+q = q + 1
+n = n - 1
+goto tail
+equal:
+return 1
+different:
+return 0
+end
+
+# Removed definitions produce explicit tombstones. No full workspace digest
+# and no trust in an externally supplied list of modified functions.
+proc jrDiff names
+local n old fresh edit id same p len used
+used = load64 names Index_used
+old = load64 names Index_live
+fresh = load64 names Index_pending
+edit = load64 names Index_edits
+id = 0
+n = 0
+again:
+if id == used goto done
+same = call jrSpanEqual old fresh
+if same != 0 goto next
+p = load64 fresh Span_start
+len = load64 fresh Span_len
+store64 edit id Edit_id
+store64 edit p Edit_src
+store64 edit len Edit_len
+edit = edit + Edit_size
+n = n + 1
+next:
+old = old + Span_size
+fresh = fresh + Span_size
+id = id + 1
+goto again
+done:
+return n
+end
+
+# Refresh is atomic with respect to our exclusive caller. Failed source
+# buffers can be dropped immediately. Next scan clears the scratch spans
+# before reading anything, including after a failed parse or validation.
+proc jrRefresh names expected src len
+local ctx gen n before code edits unused live pending
+ctx = load64 names Index_ctx
+gen = load64 names Index_gen
+if gen != expected goto stale
+gen = load64 ctx Session_gen
+if gen != expected goto stale
+if gen == 0xffffffffffffffff goto stale
+store64 ctx 1 Session_blocked
+store64 ctx 0 Session_checked
+store64 ctx 0 Session_shaped
+store64 ctx 0 Session_emitted
+store64 ctx 0 Session_pos
+store64 ctx 0 Session_error
+if len > 16777216 goto invalid
+if src == 0 goto invalid
+before = load64 names Index_used
+unused = call jrClearSpans names
+code = call jrScan names src len
+if code != 0 goto abort
+n = call jrDiff names
+edits = load64 names Index_edits
+code = call jrSubmit ctx expected edits n names
+if code != 0 goto abort
+live = load64 names Index_live
+pending = load64 names Index_pending
+store64 names pending Index_live
+store64 names live Index_pending
+gen = gen + 1
+store64 names gen Index_gen
+return 0
+abort:
+unused = call jrForget names before
+return code
+stale:
+return 3
+invalid:
+return 4
+end
+
+# Return an ID only for an exact match to a live declaration. This lookup
+# cannot create a symbol. It does not grant execution, which needs jrEntry.
+proc jrLookup names src len
+local limit p key id cap ctx gen item result
+if len == 0 goto absent
+if len > 8 goto absent
+limit = src + len
+p = call jrWordEnd src limit
+if p != limit goto absent
+key = call jrSpelling src limit
+if key == 0 goto absent
+id = call jrIntern names key 0
+cap = load64 names Index_capacity
+if id >= cap goto absent
+ctx = load64 names Index_ctx
+gen = load64 ctx Session_gen
+result = load64 names Index_gen
+if result != gen goto absent
+item = call jrAt ctx id
+result = load64 item Item_result
+if result == 0 goto absent
+return id
+absent:
+return 65536
+end

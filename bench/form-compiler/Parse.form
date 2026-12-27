@@ -70,26 +70,31 @@ fail:
 return 0
 end
 
-proc jrAtom p limit dest
-local c value q n
+proc jrAtom p limit dest names
+local c value q n endWord
 p = call jrSpace p limit
 if p >= limit goto fail
 c = load8 p
 value = dest + 8
 store64 value 0
-if c == 120 goto param
-if c == 116 goto yesValue
-if c != 102 goto number
+if c < 97 goto number
+endWord = call jrWordEnd p limit
+n = endWord - p
+if n == 1 goto shortWord
+if n == 4 goto maybeTrue
+if n != 5 goto invoke
 q = call jrEat p limit 0x65736c6166
 if q == 0 goto invoke
 store64 dest 2
 return q
-yesValue:
+maybeTrue:
 q = call jrEat p limit 0x65757274
+if q == 0 goto invoke
 store64 dest 2
 store64 value 1
 return q
-param:
+shortWord:
+if c != 120 goto invoke
 store64 dest 3
 p = p + 1
 return p
@@ -105,8 +110,7 @@ return p
 suffixed:
 return q
 invoke:
-p = p + 1
-p = call jrDecimal p limit value 65535
+p = call jrIdent p limit value names 0
 if p == 0 goto fail
 p = call jrPunct p limit 40
 if p == 0 goto fail
@@ -175,8 +179,8 @@ geOp:
 return 0x20c
 end
 
-# fn fN or pub fn fN. The item's supplied ID must agree with the spelling.
-proc jrName p limit dest
+# fn NAME or pub fn NAME. Resolve all headers before checking any body.
+proc jrName p limit dest names
 local q
 p = call jrSpace p limit
 q = call jrEat p limit 0x627570
@@ -188,9 +192,7 @@ q = call jrEat p limit 0x6e66
 if q == 0 goto fail
 p = call jrSpace q limit
 if p == q goto fail
-p = call jrEat p limit 0x66
-if p == 0 goto fail
-p = call jrDecimal p limit dest 65535
+p = call jrIdent p limit dest names 1
 return p
 fail:
 return 0
@@ -231,12 +233,12 @@ return 0
 end
 
 # Diagnostic positions are the beginning of the rejected production.
-proc jrParse src len id out
+proc jrParse src len id out names
 local p q limit dest word n pos
 limit = src + len
 p = src
 dest = out + Item_a
-q = call jrName p limit dest
+q = call jrName p limit dest names
 if q == 0 goto fail
 n = load64 out Item_a
 if n != id goto mismatch
@@ -245,7 +247,7 @@ q = call jrSignature p limit out
 if q == 0 goto fail
 p = q
 dest = out + Item_left
-q = call jrAtom p limit dest
+q = call jrAtom p limit dest names
 if q == 0 goto fail
 p = call jrSpace q limit
 store64 out 0 Item_op
@@ -260,7 +262,7 @@ store64 out n Item_op
 n = word >> 8
 p = p + n
 dest = out + Item_right
-q = call jrAtom p limit dest
+q = call jrAtom p limit dest names
 if q == 0 goto fail
 p = q
 q = call jrPunct p limit 125

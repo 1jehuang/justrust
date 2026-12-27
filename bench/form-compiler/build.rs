@@ -8,7 +8,7 @@ fn main() {
     let mut archive = Command::new("ar");
     archive.arg("crs").arg(out.join("libpilot.a"));
     for module in [
-        "Policy", "Check", "Arena", "Parse", "Emit", "Shape", "Session",
+        "Policy", "Check", "Arena", "Parse", "Emit", "Shape", "Session", "Names", "Snapshot",
     ] {
         let src = format!("asm/{module}.s");
         println!("cargo:rerun-if-changed={src}");

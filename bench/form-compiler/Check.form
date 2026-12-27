@@ -95,39 +95,47 @@ badConst:
 return code
 end
 
-proc jrCheckOne ctx item
-local n id result
-n = load64 ctx Session_checked
-n = n + 1
-store64 ctx n Session_checked
-result = call jrType ctx item
-if result == 0 goto done
-id = load64 item Cell_id
-store64 ctx id Session_error
-done:
-return result
-end
-
-# Edits have all been staged. Type check them against the final environment,
-# not a sequence of partially installed signatures. Changed callers are checked
-# by the outer loop. A resubmitted but identical caller still needs rechecking.
-proc jrCheckUsers ctx item
-local edge caller changed code
+# Share the temporary work queue with the later shape pass. Deduplicate
+# repeated edges and consumers of several edited signatures. Check against
+# the final environment, including unchanged but resubmitted callers.
+proc jrQueueUsers ctx item
+local edge caller unused
 edge = load64 item Cell_head
 again:
 if edge == 0 goto done
 caller = load64 edge Edge_owner
-changed = load64 caller Cell_changed
-if changed != 0 goto next
-code = call jrCheckOne ctx caller
-if code != 0 goto fail
-next:
+unused = call jrEnqueue ctx caller
 edge = load64 edge Edge_next
 goto again
-fail:
-return code
 done:
 return 0
+end
+
+# Drain even on error. Report the lowest invalid slot, not whichever edge
+# happened to be discovered first. Never publish partially checked state.
+proc jrRunChecks ctx
+local n vec item best id result code
+n = load64 ctx Session_affected
+store64 ctx n Session_checked
+vec = load64 ctx Session_queue
+best = load64 ctx Session_count
+result = 0
+again:
+if n == 0 goto done
+n = n - 1
+item = call jrGet vec n
+store64 item 0 Cell_state
+code = call jrType ctx item
+if code == 0 goto again
+id = load64 item Cell_id
+if id >= best goto again
+best = id
+result = code
+store64 ctx id Session_error
+goto again
+done:
+store64 ctx 0 Session_affected
+return result
 end
 
 proc jrCheckDelta ctx
@@ -140,8 +148,7 @@ if i >= count goto done
 item = call jrGet vec i
 changed = load64 item Cell_changed
 if changed == 0 goto next
-code = call jrCheckOne ctx item
-if code != 0 goto fail
+code = call jrEnqueue ctx item
 old = item + Item_size
 a = load64 old Item_result
 b = load64 old Item_args
@@ -149,13 +156,11 @@ c = load64 item Item_result
 d = load64 item Item_args
 same = call jrSameAbi a b c d
 if same != 0 goto next
-code = call jrCheckUsers ctx item
-if code != 0 goto fail
+code = call jrQueueUsers ctx item
 next:
 i = i + 1
 goto again
 done:
-return 0
-fail:
+code = call jrRunChecks ctx
 return code
 end

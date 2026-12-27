@@ -1,0 +1,125 @@
+import Index
+system implements Architecture
+
+# File names are a deliberately small, unambiguous Rust subset. The first
+# byte must be lowercase. Require a digit or underscore to exclude keywords;
+# the empty key is reserved. Up to eight bytes are packed without hashing loss.
+proc jrWordEnd p limit
+local c
+again:
+if p >= limit goto endWord
+c = load8 p
+if c == 95 goto take
+if c < 48 goto endWord
+if c <= 57 goto take
+if c < 97 goto endWord
+if c > 122 goto endWord
+take:
+p = p + 1
+goto again
+endWord:
+return p
+end
+
+proc jrSpelling p endWord
+local first c key distinct n
+if p >= endWord goto invalid
+first = load8 p
+if first < 97 goto invalid
+if first > 122 goto invalid
+n = endWord - p
+if n > 8 goto invalid
+key = 0
+distinct = 0
+again:
+c = load8 p
+if c >= 97 goto letter
+distinct = 1
+letter:
+key = key << 8
+key = key | c
+p = p + 1
+if p < endWord goto again
+if distinct == 0 goto invalid
+return key
+invalid:
+return 0
+end
+
+# At most half full. Hashing chooses an initial bucket only. Compare exact
+# keys on every probe. Exhausting either budget means unsupported, not reuse.
+proc jrIntern names key create
+local cap mask h table slot probes found id vec unused
+cap = load64 names Index_capacity
+mask = cap + cap
+mask = mask - 1
+h = key * 0x9e3779b97f4a7c15
+h = h >> 32
+table = load64 names Index_table
+probes = 128
+again:
+h = h & mask
+slot = h * Symbol_size
+slot = table + slot
+found = load64 slot Symbol_key
+if found == key goto known
+if found == 0 goto insert
+h = h + 1
+probes = probes - 1
+if probes != 0 goto again
+return 65536
+known:
+id = load64 slot Symbol_id
+return id
+insert:
+if create == 0 goto unknown
+id = load64 names Index_used
+if id >= cap goto unknown
+vec = load64 names Index_order
+unused = call jrPut vec id slot
+store64 slot key Symbol_key
+store64 slot id Symbol_id
+found = id + 1
+store64 names found Index_used
+return id
+unknown:
+return 65536
+end
+
+# Remove unpublished insertions in reverse order, exactly restoring all probe
+# chains. No deletion from the middle of a committed collision chain.
+proc jrForget names before
+local n vec slot
+n = load64 names Index_used
+vec = load64 names Index_order
+again:
+if n <= before goto done
+n = n - 1
+slot = call jrGet vec n
+store64 slot 0 Symbol_key
+goto again
+done:
+store64 names before Index_used
+return 0
+end
+
+# One resolver serves full source files and the lower-level direct-ID API.
+proc jrIdent p limit dest names create
+local c key value endWord
+if names != 0 goto symbolic
+if p >= limit goto fail
+c = load8 p
+if c != 102 goto fail
+p = p + 1
+p = call jrDecimal p limit dest 65535
+return p
+symbolic:
+endWord = call jrWordEnd p limit
+key = call jrSpelling p endWord
+if key == 0 goto fail
+value = call jrIntern names key create
+store64 dest value
+return endWord
+fail:
+return 0
+end

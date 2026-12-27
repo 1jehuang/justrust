@@ -7,6 +7,10 @@ unsafe extern "C" {
     fn jrBytes(count: usize) -> usize;
     fn jrInit(ctx: *mut u64, len: usize, count: usize, image: *mut u8, cap: usize) -> usize;
     fn jrApply(ctx: *mut u64, base: u64, edits: *const Edit, n: usize) -> usize;
+    fn jrIndexBytes(count: usize) -> usize;
+    fn jrIndexInit(ctx: *mut u64, names: *mut u64, bytes: usize) -> usize;
+    fn jrRefresh(names: *mut u64, expected: u64, src: *const u8, len: usize) -> usize;
+    fn jrLookup(names: *const u64, src: *const u8, len: usize) -> usize;
     fn jrBuild(ctx: *mut u64, expected: u64) -> usize;
     fn jrEntry(ctx: *const u64, expected: u64, id: usize) -> *const u8;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
@@ -163,4 +167,72 @@ impl Drop for Pilot {
     }
 }
 
+// Single-file fixture owner. Allocation, protection and FFI only. The old
+// source must outlive every attempt until a replacement commits. In
+// particular, never cache a pointer to the caller's temporary input.
+struct FilePilot {
+    p: Pilot,
+    names: Box<[u64]>,
+    source: Option<std::rc::Rc<str>>,
+}
+
+impl FilePilot {
+    fn new(capacity: usize) -> Self {
+        // SAFETY: two separate fresh zero-filled allocations, with an exclusive
+        // pairing and no resizing. The index is never used after arena drop.
+        unsafe {
+            let bytes = jrIndexBytes(capacity);
+            assert!(bytes > 0 && bytes.is_multiple_of(8));
+            let mut p = Pilot::new(capacity);
+            let mut names = vec![0u64; bytes / 8].into_boxed_slice();
+            assert_eq!(
+                jrIndexInit(p.arena.as_mut_ptr(), names.as_mut_ptr(), bytes),
+                0
+            );
+            Self {
+                p,
+                names,
+                source: None,
+            }
+        }
+    }
+
+    fn check_at(&mut self, generation: u64, src: &str) -> usize {
+        let next: std::rc::Rc<str> = src.into();
+        // SAFETY: both the last accepted and candidate bytes remain readable
+        // throughout refresh. Only committed spans survive into the next diff.
+        let status = unsafe {
+            jrRefresh(
+                self.names.as_mut_ptr(),
+                generation,
+                next.as_ptr(),
+                next.len(),
+            )
+        };
+        if status == 0 {
+            self.source = Some(next);
+        }
+        status
+    }
+
+    fn check(&mut self, src: &str) -> usize {
+        self.check_at(self.p.generation(), src)
+    }
+
+    fn id(&self, name: &str) -> Option<usize> {
+        // SAFETY: lookup borrows the string and reads only the committed index.
+        let id = unsafe { jrLookup(self.names.as_ptr(), name.as_ptr(), name.len()) };
+        (id < self.p.bytes / 32).then_some(id)
+    }
+
+    fn build(&mut self) {
+        self.p.build();
+    }
+
+    fn run(&self, name: &str, arg: u32) -> u32 {
+        self.p.run(self.id(name).expect("unknown function"), arg)
+    }
+}
+
 mod cases;
+mod files;
