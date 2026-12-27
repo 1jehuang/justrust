@@ -1309,12 +1309,14 @@ pub fn build(
         }
     }
     close(current.take(), end, &mut tests);
-    // A test that reruns its own binary as a child prints libtest's counts
-    // for one test with the rest "filtered out". When an unfiltered result
-    // of the same size exists, those tests ran there: nothing was filtered.
-    let complete: Vec<u64> = results.iter().filter(|r| r.2 == 0).map(|r| r.1).collect();
-    for (name, total, fo) in &results {
-        if *fo > 0 && complete.contains(total) {
+    // A nested child closes the header, then the parent's unfiltered result
+    // follows without a header. Only match within that block: an unrelated
+    // binary or a later pool group can have exactly the same apparent size.
+    let mut parents = std::collections::HashSet::new();
+    for (name, total, fo) in results.iter().rev() {
+        if name.is_none() && *fo == 0 {
+            parents.insert(*total);
+        } else if *fo > 0 && parents.contains(total) {
             tests.filtered_out -= fo;
             if let Some(b) = tests
                 .binaries
@@ -1323,6 +1325,9 @@ pub fn build(
             {
                 b.filtered_out = b.filtered_out.saturating_sub(*fo);
             }
+        }
+        if name.is_some() {
+            parents.clear();
         }
     }
     test_spans.extend(orphan_spans);
@@ -3272,6 +3277,44 @@ mod tests {
         assert!(s.phases.test_run > 4.8, "{:?}", s.phases);
         assert!(s.phases.tail < 0.1, "{:?}", s.phases);
     }
+    #[test]
+    fn split_group_filters_survive_equal_sized_unrelated_results() {
+        let mut lines = Vec::new();
+        for (bin, passed, filtered) in [("a", 1, 0), ("a", 3, 1), ("b", 4, 0)] {
+            let t = lines.len() as f64;
+            lines.push(OutputLine {
+                t,
+                s: "e".into(),
+                l: format!("Running `/h/justrust __test-runner /w/target/debug/deps/{bin}`"),
+            });
+            lines.push(OutputLine {
+                t: t + 0.1,
+                s: "o".into(),
+                l: format!("test result: ok. {passed} passed; 0 failed; 0 ignored; 0 measured; {filtered} filtered out; finished in 0.10s"),
+            });
+        }
+        let s = build(
+            &Meta {
+                subcommand: "test".into(),
+                ..Default::default()
+            },
+            GitInfo::default(),
+            0.0,
+            5.0,
+            0,
+            0.0,
+            &lines,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(s.tests.passed, 8);
+        assert_eq!(s.tests.filtered_out, 1);
+        let a = s.tests.binaries.iter().find(|b| b.name == "a").unwrap();
+        assert_eq!((a.passed, a.filtered_out), (4, 1));
+    }
+
     #[test]
     fn pooled_tests_outside_deps_keep_counts_timing_and_verdict() {
         let line = |t: f64, s: &str, l: &str| OutputLine {
