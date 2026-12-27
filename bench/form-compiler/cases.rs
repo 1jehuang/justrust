@@ -48,6 +48,10 @@ macro_rules! oracle {
 }
 
 #[test]
+#[expect(
+    clippy::bool_comparison,
+    reason = "the shared Rust and Form fixture must exercise literal equality, not unsupported unary !"
+)]
 fn differential_against_rust() {
     oracle! {
         0 => fn f0(x: u32) -> u32 { x };

@@ -12,10 +12,194 @@ reference platform is Linux x86-64. Keep the production toolchain available as a
 whole-request fallback until each supported configuration meets the same
 external contract. Never feed unvalidated private objects into the old compiler.
 
-## What is new
+## What actually runs
+
+The pilot reads **one complete source file per request**, discovers definitions
+and changes in Form, checks the final environment, updates native function
+slots, then runs a named entry in the hosted test process. No changed-function
+list, pre-tokenized input or symbol numbers are required on this path. For example,
+the quote fixture in `files.rs` starts with this source:
+
+```rust
+pub fn net_cost(x: u32) -> u32 { line_sum(x) + ship_fee() }
+fn line_sum(x: u32) -> u32 { 13 * x }
+fn ship_fee() -> u32 { 4 + 3 }
+```
+
+Reordering or reformatting the declarations emits nothing. Replacing the last
+two expressions with `x * 17` and `7 - 2` changes `net_cost(7)` from 98 to 124
+with two checks, zero graph shape recomputations and two slot writes. The
+caller needs neither a rewrite nor a relocation. Removing a required function
+instead rejects the candidate. Recovery is relative to the last good source.
+
+**Readiness: not usable for a JustRust build today.** The hosted standalone
+file probe accepted **0 of 163** committed client Rust files (5,757,273 bytes,
+revision `cd87d3c45`). All stopped at syntax/unsupported input. It did not
+compile or execute a client crate. Standalone file acceptance would not by
+itself establish crate correctness either. No speedup against rustc or the
+shipped service has been established.
+
+### Reproduce
+
+From the JustRust root, point `FORM` or `--form` at a Form compiler with the
+architecture-v2 assembly-set interface (default: `../form-lang/form`). The
+runner checks the pinned profile locally. All Rust compilation, assembly,
+linking and test execution use hosted JustRust on Linux x86-64.
+
+```sh
+python3 -B bench/form-compiler/run.py --check --controls
+python3 -B bench/form-compiler/run.py
+python3 -B bench/form-compiler/run.py --measure
+# Also send only the specified revision's tracked src/**/*.rs as inert
+# coverage data in the hosted test package. Do not run corpus functions.
+python3 -B bench/form-compiler/run.py --measure --coverage cd87d3c45
+```
+
+### What the timing measures
+
+Confirmation run `20261227-081455821-505202` on hosted JustRust, after the
+admission rule was fixed in `13aaeaf6a`. Use `justrust log 20261227-081455821-505202`
+for the recorded nanoseconds, totals, wins and work counts. All 22 tests passed.
+The **file** rows below report **median / p95 in milliseconds** per sequence,
+not per edit. Each sequence starts empty. Six requests means one initial
+compile plus five further requests. Each of 36 trials per row runs all three
+modes, cycling through all six orders, with no discarded samples.
+
+* **Fresh** starts a new compiler for every request.
+* **Rescan** retains the graph and image but indexes the full file every time.
+* **Window** retains the same state and compares actual bytes before excluding
+  complete matching regions from header scanning. When neither end matches,
+  this is a full scan. No externally reported change positions are used.
+
+| Functions | Requests | Change | Fresh | Rescan | Window | Window admitted vs fresh / rescan |
+|---:|---:|---|---:|---:|---:|---|
+| 4096 | 1 | Cold | 1.438 / 1.457 | 1.440 / 1.456 | 1.441 / 1.452 | no / no |
+| 16 | 6 | Two nearby bodies | 0.047 / 0.051 | 0.019 / 0.024 | 0.016 / 0.018 | yes / yes |
+| 4096 | 2 | Two nearby bodies | 2.873 / 2.895 | 1.721 / 1.731 | 1.498 / 1.513 | yes / yes |
+| 4096 | 6 | Two nearby bodies | 8.649 / 8.690 | 2.841 / 2.852 | 1.743 / 1.770 | yes / yes |
+| 4096 | 16 | Two nearby bodies | 22.905 / 23.018 | 5.600 / 5.628 | 2.331 / 2.350 | yes / yes |
+| 4096 | 6 | Two distant bodies | 8.619 / 8.643 | 2.831 / 2.861 | 2.831 / 2.845 | yes / no |
+| 4096 | 6 | Call redirected | 8.637 / 8.670 | 3.601 / 3.623 | 2.487 / 2.509 | yes / yes |
+| 4096 | 6 | Every body | 8.621 / 8.711 | 8.013 / 8.052 | 8.010 / 8.045 | yes / no |
+| 4096 | 6 | Mixed, including failure | 8.311 / 8.334 | 3.133 / 3.147 | 2.471 / 2.497 | yes / yes |
+
+The 4,096-function, six-request nearby case reduced median time by **79.8%**
+versus fresh and **38.6%** versus rescan. Both resident modes checked and
+emitted 4,106 records instead of 24,576. Of 797,658 input bytes, 664,335 were
+compared and excluded from header scanning. Moving the *same* two changes to
+opposite ends excluded **zero** bytes. The window rule did not establish a
+win over rescan there or for dense changes. No cold-start win was established.
+Redirecting a dependency required 24,566 shape visits despite only 4,101
+emissions. Mixed includes check-only work, a missing name, shuffled recovery,
+deletion with caller redirection, and restoration.
+
+The timer includes compiler allocation, a retained copy of each supplied
+source, name binding, change discovery, checks, requested builds, memory
+protection, entry lookup, a native call and output assertion on each run
+request, and teardown. It excludes workload generation, file I/O, process
+startup, host compilation, queueing, network sync, returning artifacts and an
+application test suite. The fixture generator and expected results are outside
+the timer for all modes. The 972 file sessions and 756 lower-level item sessions
+are different experiments. The latter (`session` rows) receive individual items
+and optionally precomputed IDs. Do not quote their ratios for source files or
+pool these synthetic rows into an estimate of agent wait.
+
+After outcome and work assertions, `jrAdmit` independently evaluates each
+window comparison. It requires 36 complete pairs, 30 to 36 strict wins, a
+strictly lower **sum** of all session times and no p95 increase. A failed test
+invalidates the run. The threshold is a conservative pilot reporting rule, not
+a statistical confidence guarantee, a production gate or a latency theorem.
+
+## Implemented compiler and trust boundary
+
+* `Window.form`, `Snapshot.form`, `Index.form`, `Names.form`: a session owns
+  one immutable last-good source. Compare exact 8-byte blocks from both ends
+  without overlap. Round inward to completed items. In particular the first
+  closing brace in the matched suffix ends a **potentially changed** item, so
+  rescan through that brace. This rule depends on the restricted grammar.
+  Carried spans are rebased, never borrowed from a freed source. Compare
+  actual span bytes, including partial words. A hash only selects the first
+  bucket. Full spellings determine equality. Resolve every header before any
+  body. Deletion reserves the name's slot. Undo speculative insertions in
+  reverse order on failure, including after a collision or a full table.
+* `Parse.form`, `Item.form`, `Check.form`: parse changed spans into fixed
+  records. A different spelling of the same typed expression need not emit
+  new code. Validate changed records and the old direct users of changed
+  signatures in the final candidate environment. Queue each owner at most
+  once, even for duplicate edges. Report the lowest invalid stable ID among
+  type errors. This is not canonical diagnostic order across different symbol
+  histories. Syntax, resource and cycle errors are separate.
+* `State.form`, `Arena.form`, `Shape.form`, `Session.form`: journal edits
+  before parsing, keep old reverse edges until commit, and propagate changed
+  call targets through the old reverse graph. A caller that introduces an
+  edge is itself a changed root. Recompute cycle, depth and invocation bounds
+  with an explicit stack. `jrRefresh` checks the generation first. A stale
+  request cannot revoke a valid image. An invalid current request blocks
+  publication without losing pending work or advancing the generation.
+* `Emit.form`: `jrBuild` coalesces accepted edits since the last build.
+  Direct relative calls target slot `32 * id`. `jrEntry` requires the current
+  generation, no failed request, no pending work and a live definition.
+  `host.rs` owns the arena, index, source bytes and private memory mapping.
+  Mapping permissions alternate between writable and executable under one
+  exclusive owner. No pointer escapes a run. This is a test host for closed
+  fixtures, **not a sandbox**. There is no persistent process or disk cache.
+
+Supported input is a sequence of `fn` or `pub fn` declarations in one flat
+namespace. The pilot does not model public exports. File identifiers are at
+most eight lowercase ASCII letters, digits or underscores, starting with a
+letter and including a digit or underscore. The separate item API uses
+canonical `fN` identifiers. Arguments are `()` or `(x: u32)`. Results are
+`u32` or `bool`. A body is a literal, `x`, a nullary call, a call passing
+`x`, or a single binary expression over two such operands. Supported operators
+are `+ - * ^ & | == != < <= > >=`. Unsuffixed decimal literals stop at
+2,147,483,647. Use `u32` for larger values up to 4,294,967,295. Literal-only
+arithmetic overflow is rejected. Dynamic arithmetic wraps. Comments, strings,
+nested blocks, recursion, imports, traits, generics and macros are unsupported.
+
+Capacity `N` for a file is a power of two up to 65,536 distinct committed
+spellings over its lifetime. The index allows up to 128 probes. File limit:
+16 MiB, item limit: 65,535 bytes, depth limit: 512, dynamic invocation limit:
+1,048,576 per root. Rejection is not a judgment that rustc would reject the
+program. Fixed storage is `248 + 416N` bytes before page rounding, source
+buffers and allocator overhead: 288 bytes per graph slot including queues,
+96 per index slot, 32 per code slot. Both old and candidate sources can be
+live. End comparisons, copying and span-table walks still take linear work
+in file length or capacity. Small emission counts do not mean constant-time
+refreshes.
+
+### What Form checked
+
+`run.py` pins `Architecture.form` by digest before requesting assembly. Its
+ten modules specify 69 procedures, their call/effect summaries, control flow
+and loop cuts. These constrain **which implementation** was checked. They
+do not by themselves prove that the implementation is correct. Seven required
+laws add specific obligations:
+
+1. `Policy.form` proves both directions of the signature and publication
+   guard conditions under the reflected branch interpretation. It also
+   fixes the publication guard's modeled instruction charges, not elapsed
+   time. `jrRowEvidence` requires all five comparisons on any successful
+   admission path, assuming truthful comparison witnesses and observations.
+2. `Session.form` projects the actual `jrBuild` loop onto emission events.
+   Given a natural countdown of `n` pending records and terminating memory
+   operations and calls, induction yields exactly `n` emissions in `n+1`
+   loop visits. This does not prove queue completeness, native instruction
+   correctness, memory safety, Rust equivalence or wall-clock latency.
+
+`--controls` changes implementation identities on copies and requires 14
+specific rejections. Two also update the flow to endorse the bad behavior:
+duplicating an emission or lowering the win threshold still violates the
+separate law. The host and harness are trusted for memory, clocks and test
+parity. Hosted tests include 180 results against compiled Rust, 128 graph
+revisions with 8,192 independently evaluated values, a separate 17-attempt
+source replay, failed transactions with unpublished code, collisions and
+resource limits. The fixed profile is a review boundary, not a defense
+against someone who can also replace the checker, laws or harness.
+
+## Proposed architecture beyond the pilot
 
 The existing clean-room compiler already has a demand-driven graph. The key
-change is to make the graph survive **requests, processes and command changes**
+production change would be to make the graph survive **requests, processes and command changes**
 without keeping a whole type context alive. Check, build, test and editor queries
 are different roots over the same revision. Each uses the narrowest projection
 of a fact it needs. For example, an ordinary caller needs a callee's signature,
@@ -80,6 +264,34 @@ crash or disk corruption must lead to reconstruction, not weaker validation.
 The pilot has one exclusive owner and a rollback journal. Concurrent readers,
 durable storage and remote execution are production work, not implicit features
 of that journal.
+
+### Proposed request lifecycle
+
+1. **Open a revision.** Send a workspace identity, expected parent, target,
+   profile, requested roots and source-tree changes. The service requests
+   only missing chunks. A changed command chooses new roots, not a new worker
+   identity. If the parent was evicted, rebuild from an agreed immutable
+   snapshot. Never guess at unobserved edits.
+2. **Hydrate on demand.** The durable identities are package instances,
+   module paths, namespace, definition identity and projection versions, not
+   addresses or the pilot's slot numbers. Workers map immutable partitions.
+   Start missing dependencies in parallel with local source discovery.
+   Do not wait for a separate process to prime a resident cache.
+3. **Check and specialize.** A body-only change reruns local analysis. A
+   changed interface wakes actual readers. Changes to the impl set, target,
+   layout or macro inputs invalidate the corresponding projections, even
+   when the edited function's type text did not change. A check-only request
+   commits diagnostics and verified facts without paying for a binary.
+4. **Publish requested artifacts.** A later test request reuses those facts,
+   computes the test-specific instance closure, patches a private image and
+   atomically publishes it for the matching revision. Run the requested
+   harness in fresh process state next to the image. Stream diagnostics and
+   test output. Materialize requested binaries separately from that stream.
+5. **Account for every outcome.** On an unsupported construct, run the
+   ordinary whole request against the same revision. Charge the attempted
+   work and fallback to this session. A disconnected worker may replay a
+   pure compile, but cannot silently rerun a test with uncertain side effects
+   or claim success without its completion evidence.
 
 ### Why it might be faster
 
