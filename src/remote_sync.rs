@@ -1126,6 +1126,24 @@ pub fn prepare_script(remote: &str) -> String {
     prepare_script_with(remote, JCODE_MKDIR)
 }
 
+// Only for a full source mirror, never for a cargo home or a prefix probe.
+// Invalidate before any seed or rsync can run. Return only a hint: a seed
+// still checks the destination itself, and we always checksum and delete.
+fn full_mirror_script(remote: &str) -> String {
+    let prepare = prepare_script(remote);
+    let root = shell_quote(remote);
+    let token = shell_quote(&format!(
+        "{remote}/{}",
+        crate::remote_checkpoint::TOKEN_FILE
+    ));
+    format!(
+        "{prepare} || exit 1; \
+         test ! -L {root}/.justrust && rm -f {token} || exit 2; \
+         if other=$(find {root} -mindepth 1 -maxdepth 1 ! -name target ! -name .justrust -print -quit) \
+         && test -z \"$other\"; then printf seed; fi"
+    )
+}
+
 fn prepare_script_with(remote: &str, wrapper: &str) -> String {
     let q = shell_quote(remote);
     let wq = shell_quote(wrapper);
@@ -1414,20 +1432,34 @@ impl Mirror {
         }
     }
 
-    /// Create the remote directory of `root`, owned by the ssh user.
-    pub fn prepare(&self, root: &Path) -> Result<()> {
+    /// Prepare a full mirror and return whether a seed might be worthwhile.
+    pub fn prepare(&self, root: &Path) -> Result<bool> {
         let remote = self.remote(root);
         let Some(t) = &self.target else {
-            return Ok(std::fs::create_dir_all(&remote)?);
+            let dir = Path::new(&remote);
+            std::fs::create_dir_all(dir)?;
+            if dir.join(".justrust").is_symlink() {
+                bail!("cannot invalidate source checkpoint in {remote}");
+            }
+            if let Err(e) = std::fs::remove_file(dir.join(crate::remote_checkpoint::TOKEN_FILE))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+            return Ok(std::fs::read_dir(dir)?.all(|e| {
+                e.is_ok_and(|e| e.file_name() == "target" || e.file_name() == ".justrust")
+            }));
         };
-        if !t
+        let out = t
             .command()
-            .arg(prepare_script(&remote))
+            .arg(full_mirror_script(&remote))
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .status()?
-            .success()
-        {
+            .output()?;
+        if out.status.code() == Some(2) {
+            bail!("cannot invalidate source checkpoint in {remote}");
+        }
+        if !out.status.success() {
             // Hosted machines create mirrors through `jcode-mkdir`, which
             // refuses everything else (a container's /work, /workspace).
             let hint = if remote.starts_with("/home/") || remote.starts_with("/Users/") {
@@ -1437,7 +1469,7 @@ impl Mirror {
             };
             bail!("cannot create {remote} on the remote machine{hint}");
         }
-        Ok(())
+        Ok(out.stdout == b"seed")
     }
 
     /// Seed the (new, empty) mirror of `root` from its public git origin:
@@ -2681,6 +2713,40 @@ mod tests {
                 measure(diff),
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_mirror_invalidates_before_seeding_without_disclosing_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("a mirror's root");
+        let run = || {
+            Command::new("sh")
+                .arg("-c")
+                .arg(full_mirror_script(root.to_str().unwrap()))
+                .output()
+                .unwrap()
+        };
+        assert_eq!(run().stdout, b"seed");
+        std::fs::create_dir(root.join("target")).unwrap();
+        let protected = root.join("target/output");
+        std::fs::write(&protected, b"warm").unwrap();
+        crate::remote_checkpoint::write(&root, "old").unwrap();
+        let token = root.join(crate::remote_checkpoint::TOKEN_FILE);
+        let out = run();
+        assert!(out.status.success() && out.stdout == b"seed");
+        assert!(!token.exists());
+        std::fs::write(root.join(".hidden\nsource"), []).unwrap();
+        crate::remote_checkpoint::write(&root, "again").unwrap();
+        let out = run();
+        assert!(out.status.success() && out.stdout.is_empty());
+        assert!(!token.exists());
+        assert_eq!(std::fs::read(protected).unwrap(), b"warm");
+        std::fs::create_dir(&token).unwrap();
+        assert_eq!(run().status.code(), Some(2));
+        std::fs::rename(root.join(".justrust"), root.join("aside")).unwrap();
+        std::os::unix::fs::symlink("aside", root.join(".justrust")).unwrap();
+        assert_eq!(run().status.code(), Some(2));
     }
 
     // Runs `sh` scripts.
