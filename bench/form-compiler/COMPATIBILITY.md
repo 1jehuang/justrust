@@ -19,13 +19,17 @@ The compiler itself still runs on Linux x86-64. No user project is routed to it.
 | Linux x86-64 | glibc 2.39 | CI job `161256600267` |
 | Linux ARM64 | glibc 2.39 | CI job `161256600238` |
 | Intel Mac | macOS 15.8.3 | CI job `161256600173` |
-| Apple Silicon | macOS 26.3.1 | Hosted handoff `20261227-101056392-1945325` |
+| Apple Silicon | macOS 15.8.3 | CI job `161256600359` |
 
 The [native CI jobs](https://github.com/1jehuang/justrust/actions/runs/52149363454)
-use commit `ed9862839`. Each checks the runner, inspects the generated executable
-and runs it. The Apple Silicon handoff independently checked the CPU, translation
-status, SHA-256 and code signature of the **Linux-built** Mach-O on a Mac and
-ran it without relinking. A second x86-64 Linux link also passed on glibc 2.17,
+passed at `ed9862839` with rustc 1.101.0 (`4fe83d837`): 361,856 comparisons
+across four executions of the same test set. Each checked the runner, inspected
+the generated executable and ran it. The 704 x86-64 and 1,408 ARM64 instruction
+bytes from CI matched the hosted images exactly.
+
+A separate Apple Silicon handoff (`20261227-101056392-1945325`) checked the CPU,
+translation status, SHA-256 and code signature of the **Linux-built** Mach-O on
+macOS 26.3.1 and ran it without relinking. A second x86-64 Linux link also passed on glibc 2.17,
 where the default link failed. See [deployment evidence](#a-working-binary-can-still-miss-the-deployment-target).
 
 **Next milestone:** compile one unmodified library crate and its tests, then
