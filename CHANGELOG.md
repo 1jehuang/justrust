@@ -5,6 +5,14 @@ All notable changes. Versions follow [semver](https://semver.org); while in
 
 ## Unreleased
 
+- Hosted Linux builds prefer a matching full source mirror over a sparse
+  copy with the same manifest. Fresh checkouts can reuse a private dictionary
+  for one requested native binary or example, without skipping the build or
+  its output. Verified deltas now cover ELF binaries up to 1 GiB. The first
+  download is still full. The client keeps up to 4 GiB of dictionaries in
+  `~/.justrust/remote/checkout-bases-v1`, pruning entries older than 24 hours
+  on use. See [the measured workload](FINDINGS.md#2026-12-27-fresh-hosted-linux-checkouts-of-a-large-debug-binary).
+
 - [Hosted support](docs/hosted-support.md) can now pause or resume a
   one-hour, customer-approved hosted route for a project. A separate
   foreground watch allows a bounded retry of a failed build from the same

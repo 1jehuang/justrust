@@ -1,5 +1,55 @@
 # Findings: where agent build time goes
 
+## 2026-12-27: fresh hosted Linux checkouts of a large debug binary
+
+The initial 386-build, 24-hour sample put roughly a third of recorded wait
+in queued source sync and another third in artifact return. Compilation was
+12%. To reproduce the repeated-preview path, run `build --remote --locked
+--bin jcode-mobile` in separate, equal-length, empty-target exports of the
+same mobile and dependency sources. Start with a sparse dependency export,
+then use full exports. Keep the lockfile, arguments, hosted account and
+`jr-afdcc9e0400de110eed96d54f98f232ff9788de1` fixed. Timings are sequential,
+from the client waterfall, not just the worker's Cargo timer.
+
+| Client and prior state | Sync (s) | Worker execution (s) | Return (s) | Payload (MB) | End to end (s) | Run |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Published 0.1.133 | 16.64 | 23.94 | 227.34 | 146.01 | 272.90 | `20261226-171826317-3304835` |
+| `a3ec76e63`, no dictionary | 14.47 | 27.46 | 127.33 | 146.08 | 174.46 | `20261226-175116621-3693985` |
+| `a3ec76e63`, warm dictionary | 8.75 | 46.48 | 28.92 | 30.58 | 87.59 | `20261226-175413309-3744444` |
+| Published 0.1.133 | 34.24 | 30.26 | 108.57 | 146.07 | 177.07 | `20261226-175702235-3787240` |
+| `a3ec76e63`, warm dictionary | 4.54 | 43.73 | 29.74 | 31.29 | 82.23 | `20261226-180015438-3830337` |
+| `a3ec76e63`, different revision | 8.46 | 34.59 | 44.39 | 53.29 | 91.00 | `20261226-180141885-3841693` |
+
+The explicit-path candidate was built on hosted from committed blobs only
+(`20261226-174048207-3588712`, SHA-256 `6f31bc61a60e6f5673cdc4468239899e5cb568238c44438235236dd815589307`).
+It still reported package version 0.1.133. Comparing the two published
+controls to the two warm, same-source exports gives medians of 146.04 to
+30.94 MB (79% less) and 224.99 to 84.91 seconds (62% less). The first
+download is still full. The edited revision and cold run are **not** in
+those medians. Two sync failures and two interrupted full downloads did not
+yield completed control observations. Link speed, queueing and worker load
+varied substantially. This measures a specific workload, not a general
+compiler speedup.
+
+With identical Cargo identity, the old selector sent 2,838 dependency files
+on the second control. The candidate chose an active matching full mirror
+and sent zero files in either root on both warm exports. Checksum rsync
+still repairs wrong same-size files and removes stale files. The 873 MB
+output is not a cache hit: every new checkout receives a file. Matching
+bases let it use a bounded v2 recipe with SHA-256 over the staged result.
+Independent worker/client SHA-256 comparisons matched on both warm builds,
+the edited build and the interleaved control.
+
+For an isolated comparison, run the optimized `v2_real_files` ignored test
+with `JR_V2_OLD` and `JR_V2_NEW` pointing at the two executables. The
+hosted-built harness (`20261226-174641766-3647716`) independently compared
+every reconstructed byte. The first cold-to-warm pair cost 30.56 MB vs
+97.10 MB for the previous dense `zstd --patch-from` and 145.46 MB full
+with the same local encoder. A different compiler/linker pair *lost*:
+164.41 MB vs 155.44 MB full. The subsequent sender guard `05bcd482b` probes
+up to 32 windows before indexing to reject mismatches like that one. No
+selection heuristic replaces verification.
+
 ## 2026-11-14: native correctness passed, comprehensive promotion gate blocked
 
 The complete public-router native canary passed real hosted build/check/test,
