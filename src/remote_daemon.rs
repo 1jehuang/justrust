@@ -3232,6 +3232,56 @@ fn finish_rsync(
     Ok(())
 }
 
+/// Identical Cargo manifests can describe both sparse and full exports.
+/// Estimate reusable bytes only for identity ties, never as a substitute for
+/// the checksum rsync. Unconfirmed mirrors stay in their old fallback order.
+fn mirror_seeds(
+    root: &Path,
+    files: &Manifest,
+    hashes: &BTreeMap<PathBuf, String>,
+    active: &BTreeMap<PathBuf, Root>,
+    known: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut sample = None;
+    remote_sync::pick_seeds(root, active.keys().chain(known), |from| {
+        let candidate = active
+            .get(from)
+            .filter(|r| !r.needs_full_sync && !r.pending_repair)?;
+        let sample = sample.get_or_insert_with(|| {
+            // One pass over the target, at most 128 probes per candidate
+            // under the sync lock. Keep the largest regular input per block.
+            let block = files.len().div_ceil(128);
+            let mut entries = files.iter().filter(|(_, s)| s.size <= MAX_FILE);
+            std::iter::from_fn(|| entries.by_ref().take(block).max_by_key(|(_, s)| s.size))
+                .map(|(path, stamp)| (path, stamp.size, hashes.get(path)))
+                .collect::<Vec<_>>()
+        });
+        let (mut bytes, mut verified, mut paths) = (0, 0, 0);
+        for &(path, size, hash) in sample.iter() {
+            if candidate.manifest.get(path).is_none_or(|s| s.size != size) {
+                continue;
+            }
+            if let Some(hash) = hash
+                && let Some(other) = candidate.mark.hashes.get(path)
+            {
+                if hash != other {
+                    continue;
+                }
+                verified += size;
+            }
+            bytes += size;
+            paths += 1;
+        }
+        // For a sparse target, avoid linking and deleting a full superset.
+        (paths > 0).then_some((
+            bytes,
+            verified,
+            paths,
+            std::cmp::Reverse(candidate.manifest.len()),
+        ))
+    })
+}
+
 /// Start tracking a root: rsync it once, then remember its manifest.
 fn add_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<()> {
     let total = Instant::now();
@@ -3259,9 +3309,8 @@ fn add_root(d: &Daemon, st: &mut Sync, link: &Link, root: &Path) -> Result<()> {
     let seeding =
         d.scope.macos().is_none() && std::env::var("JUSTRUST_REMOTE_SEED").as_deref() != Ok("0");
     if seeding {
-        let mut known: Vec<PathBuf> = st.roots.keys().cloned().collect();
-        known.extend(known_roots(dest));
-        for from in remote_sync::pick_seeds(root, known.iter())
+        let known = known_roots(dest);
+        for from in mirror_seeds(root, &scan.files, &hashes, &st.roots, &known)
             .into_iter()
             .take(3)
         {
@@ -5838,6 +5887,113 @@ mod tests {
         link.kill();
         drop(st);
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    fn seed_archive(root: &Path, files: &[(&str, &str)]) -> Root {
+        std::fs::create_dir(root).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = ['crates/*']\n",
+        )
+        .unwrap();
+        for &(name, text) in files {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        let manifest = remote_sync::scan(root).unwrap().files;
+        let hashes = snapshot_hashes(root, &manifest);
+        Root {
+            pending_repair: false,
+            manifest,
+            watch_dirs: None,
+            oversized: vec![],
+            needs_full_sync: false,
+            mark: remote_checkpoint::Mark {
+                hashes,
+                ..Default::default()
+            },
+            clean_event_gen: None,
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mirror_seeds_match_repeated_full_and_sparse_exports_then_reconcile() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        let files = [("lib.rs", "right"), ("more.rs", "unchanged")];
+        let roots = BTreeMap::from([
+            (path("a-sparse"), seed_archive(&path("a-sparse"), &[])),
+            (path("b-full"), seed_archive(&path("b-full"), &files)),
+            (path("c-full"), seed_archive(&path("c-full"), &files)),
+            (path("d-sparse"), seed_archive(&path("d-sparse"), &[])),
+        ]);
+        let rank = |root: &Path| {
+            let r = &roots[root];
+            mirror_seeds(root, &r.manifest, &r.mark.hashes, &roots, &[])
+        };
+        let full = path("c-full");
+        let seeds = rank(&full);
+        assert_eq!(seeds, ["b-full", "a-sparse", "d-sparse"].map(path));
+        assert_eq!(
+            rank(&path("a-sparse")),
+            ["d-sparse", "b-full", "c-full"].map(path)
+        );
+
+        // The winning checkpoint is just a hint. Correct a same-size error
+        // and remove an unexpected file even when all sampled hashes matched.
+        let mirror = Mirror {
+            target: None,
+            prefix: path("machine").display().to_string(),
+        };
+        let src = PathBuf::from(mirror.remote(&seeds[0]));
+        let dst = PathBuf::from(mirror.remote(&full));
+        mirror.prepare(&seeds[0]).unwrap();
+        mirror.rsync(&seeds[0]).unwrap();
+        std::fs::write(src.join("lib.rs"), "wrong").unwrap();
+        std::fs::write(src.join("obsolete.rs"), "obsolete").unwrap();
+        mirror.prepare(&full).unwrap();
+        assert!(mirror.seed(&full, &seeds[0]));
+        assert_eq!(mirror.rsync_with(&full, true).unwrap(), 1);
+        assert_eq!(std::fs::read(dst.join("lib.rs")).unwrap(), b"right");
+        assert_eq!(std::fs::read(src.join("lib.rs")).unwrap(), b"wrong");
+        assert!(!dst.join("obsolete.rs").exists());
+    }
+
+    #[test]
+    fn mirror_seeds_prefer_matching_bytes_and_keep_stale_fallbacks() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        let files = [("one", "a"), ("two", "b"), ("big", "right")];
+        let root = path("target-export");
+        let target = seed_archive(&root, &files);
+        let mut stale = seed_archive(&path("a-stale"), &files);
+        stale.needs_full_sync = true;
+        let mut failed = seed_archive(&path("b-failed"), &files);
+        failed.pending_repair = true;
+        failed.manifest.insert("failed.rs".into(), UNKNOWN);
+        let small = seed_archive(
+            &path("c-small"),
+            &[("one", "a"), ("two", "b"), ("big", "wrong")],
+        );
+        let large = seed_archive(&path("d-large"), &[("big", "right")]);
+        let roots = BTreeMap::from([
+            (path("a-stale"), stale),
+            (path("b-failed"), failed),
+            (path("c-small"), small),
+            (path("d-large"), large),
+        ]);
+        seed_archive(&path("history"), &files);
+        let known = [path("history"), path("d-large")];
+        let rank = |hashes| mirror_seeds(&root, &target.manifest, hashes, &roots, &known);
+        assert_eq!(
+            rank(&target.mark.hashes),
+            ["d-large", "c-small", "a-stale", "b-failed", "history"].map(path)
+        );
+        // Without hashes the best remaining estimate is matching path + size.
+        assert_eq!(
+            rank(&BTreeMap::new()),
+            ["c-small", "d-large", "a-stale", "b-failed", "history"].map(path)
+        );
     }
 
     fn checkpoint_fixture(

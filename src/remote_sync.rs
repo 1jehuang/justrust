@@ -1337,24 +1337,26 @@ fn cargo_seed_score(me: &CargoIdentity, other: &CargoIdentity) -> u8 {
 /// Ordered candidate mirrors to seed a new mirror of `root` from, best first:
 /// a worktree of the same git repository, a clone sharing a git root commit,
 /// an identical `Cargo.toml`, or a matching Cargo package/workspace.
-/// Preserves candidate order on ties so callers can prefer currently active
-/// mirrors on the host.
-pub fn pick_seeds<'a>(
+/// Within each identity tier prefer greater `overlap`, then caller order.
+pub fn pick_seeds<'a, K: Ord>(
     root: &Path,
     mirrored: impl IntoIterator<Item = &'a PathBuf>,
+    mut overlap: impl FnMut(&Path) -> K,
 ) -> Vec<PathBuf> {
+    use std::cmp::Reverse;
+
     let me_git = repo_id(root);
     let me_cargo = cargo_identity(root);
     if me_git.is_none() && me_cargo.is_none() {
         return Vec::new();
     }
     let mut seen = std::collections::BTreeSet::new();
-    let mut scored: Vec<(u8, usize, PathBuf)> = Vec::new();
-    for (idx, m) in mirrored.into_iter().enumerate() {
+    let mut scored = Vec::new();
+    for m in mirrored {
         if m == root || m.starts_with(root) || root.starts_with(m) || !m.is_dir() {
             continue;
         }
-        if !seen.insert(m.clone()) {
+        if !seen.insert(m) {
             continue;
         }
         let mut score = 0u8;
@@ -1374,11 +1376,16 @@ pub fn pick_seeds<'a>(
             score = cargo_seed_score(me, &other);
         }
         if score > 0 {
-            scored.push((score, idx, m.clone()));
+            scored.push((score, m));
         }
     }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored.into_iter().map(|(_, _, p)| p).collect()
+    scored.sort_by_key(|(score, _)| Reverse(*score));
+    for tied in scored.chunk_by_mut(|a, b| a.0 == b.0) {
+        if tied.len() > 1 {
+            tied.sort_by_cached_key(|(_, path)| Reverse(overlap(path)));
+        }
+    }
+    scored.into_iter().map(|(_, p)| p.clone()).collect()
 }
 
 /// The best already-mirrored root to seed a new mirror of `root` from.
@@ -1387,7 +1394,7 @@ pub fn pick_seed<'a>(
     root: &Path,
     mirrored: impl IntoIterator<Item = &'a PathBuf>,
 ) -> Option<PathBuf> {
-    pick_seeds(root, mirrored).into_iter().next()
+    pick_seeds(root, mirrored, |_| ()).into_iter().next()
 }
 
 /// Where roots are mirrored: an ssh target (or, in tests, this machine)
@@ -3324,7 +3331,10 @@ mod tests {
             ],
         );
         let all = vec![other.clone(), clone.clone(), main.clone()];
-        assert_eq!(pick_seed(&wt, &all), Some(main.clone()));
+        assert_eq!(
+            pick_seeds(&wt, &all, |path| path == clone),
+            [main.clone(), clone.clone()]
+        );
         assert_eq!(
             pick_seed(&wt, &[other.clone(), clone.clone()]),
             Some(clone.clone())
@@ -3411,9 +3421,23 @@ mod tests {
         std::fs::write(edited.join("Cargo.toml"), edited_manifest).unwrap();
         std::fs::write(unrelated.join("Cargo.toml"), other_manifest).unwrap();
 
-        let seeds = pick_seeds(&archive, &[unrelated.clone(), edited.clone(), orig.clone()]);
+        let nested = archive.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(d.join("Cargo.toml"), manifest).unwrap();
+        let candidates = [
+            unrelated.clone(),
+            edited.clone(),
+            orig.clone(),
+            orig.clone(),
+            d.clone(),
+            archive.clone(),
+            nested,
+            d.join("missing"),
+        ];
+        let seeds = pick_seeds(&archive, &candidates, |path| path == edited);
         assert_eq!(seeds, vec![orig.clone(), edited.clone()]);
-        assert!(pick_seeds(&unrelated, &[orig.clone(), edited.clone()]).is_empty());
+        assert!(pick_seeds(&unrelated, &[orig, edited], |_| ()).is_empty());
 
         let _ = std::fs::remove_dir_all(&d);
     }
