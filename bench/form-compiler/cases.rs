@@ -335,3 +335,169 @@ fn replay_against_fresh_images_and_independent_values() {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Body,
+    Edge,
+    Dense,
+}
+
+struct Revision {
+    items: Vec<String>,
+    delta: Vec<usize>,
+    answer: u32,
+}
+
+// A fanout graph. f2 calls both leaves, all remaining functions depend on f2.
+// Inputs and independent expected results are produced before either timer.
+fn workload(n: usize, steps: usize, kind: Change) -> Vec<Revision> {
+    (0..steps)
+        .map(|step| {
+            let value = if kind == Change::Edge { 0 } else { step as u32 };
+            let mut items = vec![
+                format!("fn f0(x:u32)->u32{{x+{value}}}"),
+                format!("fn f1(x:u32)->u32{{x*{}}}", value + 2),
+            ];
+            let a = 41 + value;
+            let b = 41 * (value + 2);
+            let (expr, result) = if kind == Change::Edge && step % 2 == 1 {
+                ("f1(x)-f0(x)", b.wrapping_sub(a))
+            } else if kind == Change::Dense && step % 2 == 1 {
+                ("f0(x)+f1(x)", a + b)
+            } else {
+                ("f0(x)-f1(x)", a.wrapping_sub(b))
+            };
+            items.push(format!("fn f2(x:u32)->u32{{{expr}}}"));
+            let suffix = if kind == Change::Dense { value } else { 0 };
+            for id in 3..n {
+                items.push(format!(
+                    "fn f{id}(x:u32)->u32{{f2(x)^{}}}",
+                    id as u32 + suffix
+                ));
+            }
+            let answer = result ^ ((n - 1) as u32 + suffix);
+            let delta = match (step, kind) {
+                (0, _) | (_, Change::Dense) => (0..n).collect(),
+                (_, Change::Edge) => vec![2],
+                (_, Change::Body) => vec![0, 1],
+            };
+            Revision {
+                items,
+                delta,
+                answer,
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Fresh,
+    Scan,
+    Delta,
+}
+
+// Timed from a new session, including first compile, allocation, delta packing,
+// checking, codegen, making the image executable, a native call, and teardown.
+fn replay(revs: &[Revision], mode: Mode) -> (u128, [u64; 3]) {
+    let start = std::time::Instant::now();
+    let mut counts = [0; 3];
+    let mut state = None;
+    for rev in revs {
+        let n = rev.items.len();
+        let p = state.get_or_insert_with(|| Pilot::new(n));
+        let edits = if mode == Mode::Delta {
+            rev.delta
+                .iter()
+                .map(|&i| (i, Some(rev.items[i].as_str())))
+                .collect()
+        } else {
+            all_items(&rev.items)
+        };
+        p.accept(&edits);
+        p.build();
+        assert_eq!(p.run(n - 1, 41), rev.answer);
+        counts[0] += p.checked();
+        counts[1] += p.shaped();
+        counts[2] += p.emitted();
+        if mode == Mode::Fresh {
+            drop(state.take());
+        }
+    }
+    drop(state);
+    (start.elapsed().as_nanos(), counts)
+}
+
+#[test]
+#[ignore = "run with run.py --measure"]
+fn session_comparison() {
+    const TRIALS: usize = 36;
+    // Balance all six permutations. No discarded runs, no prewarmed session.
+    let orders = [
+        [0, 1, 2],
+        [2, 1, 0],
+        [1, 2, 0],
+        [0, 2, 1],
+        [2, 0, 1],
+        [1, 0, 2],
+    ];
+    let modes = [Mode::Fresh, Mode::Scan, Mode::Delta];
+    for (n, steps, kind) in [
+        (4096, 1, Change::Body),
+        (16, 6, Change::Body),
+        (4096, 2, Change::Body),
+        (4096, 6, Change::Body),
+        (4096, 16, Change::Body),
+        (4096, 6, Change::Edge),
+        (4096, 6, Change::Dense),
+    ] {
+        let revs = workload(n, steps, kind);
+        let mut samples = [[0u128; TRIALS]; 3];
+        let mut totals = [[0u64; 3]; 3];
+        for trial in 0..TRIALS {
+            for which in orders[trial % orders.len()] {
+                let (ns, work) = replay(&revs, modes[which]);
+                samples[which][trial] = ns;
+                if trial == 0 {
+                    totals[which] = work;
+                } else {
+                    assert_eq!(totals[which], work);
+                }
+            }
+        }
+        let full = (n * steps) as u64;
+        assert_eq!(totals[0], [full; 3]);
+        let partial = match kind {
+            Change::Body => 2,
+            Change::Edge => 1,
+            Change::Dense => n,
+        };
+        let touched = (n + (steps - 1) * partial) as u64;
+        let shapes = if kind == Change::Edge {
+            n + (steps - 1) * (n - 2)
+        } else {
+            n
+        };
+        assert_eq!(totals[2], [touched, shapes as u64, touched]);
+        assert_eq!(totals[1], totals[2]);
+        let wins = samples[2]
+            .iter()
+            .zip(samples[0])
+            .filter(|(d, f)| **d < *f)
+            .count();
+        let stats = samples.map(|mut a| {
+            a.sort_unstable();
+            let median = (a[TRIALS / 2 - 1] + a[TRIALS / 2]) / 2;
+            [
+                median,
+                a[(95 * TRIALS).div_ceil(100) - 1],
+                a.iter().sum::<u128>(),
+            ]
+        });
+        println!(
+            "session n={n} steps={steps} {kind:?} fresh/scan/delta [median,p95,sum] ns {stats:?} delta_work={:?} wins_vs_fresh={wins}/{TRIALS}",
+            totals[2]
+        );
+    }
+}
