@@ -778,7 +778,7 @@ struct Routes {
     /// Set once the agent's stdout closed: nothing registered after that
     /// would ever be answered.
     dead: bool,
-    barriers: HashMap<u64, Sender<SyncAck>>,
+    barriers: HashMap<u64, Sender<Result<SyncAck, &'static str>>>,
     /// `Verify` answers: whether the checkpoint held, else why not.
     verifies: HashMap<u64, Sender<Result<(), String>>>,
     runs: HashMap<u64, Sender<(Msg, Vec<u8>)>>,
@@ -2582,7 +2582,6 @@ fn open_link(d: &Daemon, backend: &Backend, install_retry: &mut InstallRetry) ->
         })?;
     }
     let prefix = resolve_remote_prefix(&d.scope, backend, &target)?;
-    let installed = connecting.elapsed();
     let mut command = if durable {
         install_retry.run(&target.dest, Instant::now, || {
             crate::remote_session::command(&target, &prefix)
@@ -2607,6 +2606,9 @@ fn open_link(d: &Daemon, backend: &Backend, install_retry: &mut InstallRetry) ->
         command.arg(agent_cmd);
         command
     };
+    // A durable command verifies (and on a miss installs) its executable.
+    // Only the bridge startup and handshake belong to the session segment.
+    let installed = connecting.elapsed();
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2796,11 +2798,11 @@ fn read_agent(
                 lost,
             } => {
                 if let Some(tx) = r.barriers.remove(&id) {
-                    let _ = tx.send(SyncAck {
+                    let _ = tx.send(Ok(SyncAck {
                         failed,
                         disk_full,
                         lost,
-                    });
+                    }));
                 }
             }
             Msg::Verified { id, ok, why } => {
@@ -2836,7 +2838,9 @@ fn read_agent(
     if let Some(tx) = status_hint {
         let _ = tx.try_send(());
     }
-    r.barriers.clear();
+    for (_, tx) in r.barriers.drain() {
+        let _ = tx.send(Err(disconnect_kind));
+    }
     r.verifies.clear();
     for (id, tx) in r.runs.drain() {
         let _ = tx.send((
@@ -3883,9 +3887,8 @@ fn barrier(d: &Daemon, st: &mut Sync, link: &Link, run_roots: Option<&[PathBuf]>
         r.barriers.insert(id, tx);
     }
     link.send(&Msg::Barrier { id }, &[])?;
-    let ack = rx.recv_timeout(BARRIER_TIMEOUT).map_err(|_| {
+    let ack = wait_for_ack(rx, BARRIER_TIMEOUT, false).inspect_err(|_| {
         link.routes.lock().unwrap().barriers.remove(&id);
-        anyhow::anyhow!("remote machine did not acknowledge the sync")
     })?;
     check_sync_failures(st, &ack, run_roots)
 }
@@ -3898,6 +3901,26 @@ struct SyncAck {
     disk_full: bool,
     /// Roots another connection wrote to since this one's checkpoint.
     lost: Vec<String>,
+}
+
+fn wait_for_ack(
+    rx: Receiver<Result<SyncAck, &'static str>>,
+    timeout: Duration,
+    submitted: bool,
+) -> Result<SyncAck> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let kind = match rx.recv_timeout(timeout) {
+        Ok(Ok(ack)) => return Ok(ack),
+        Ok(Err(kind)) => kind,
+        Err(RecvTimeoutError::Timeout) => "timeout",
+        Err(RecvTimeoutError::Disconnected) => "connection_closed",
+    };
+    // Never convert this into a no-start rejection or a planned-update
+    // restart. A lost acknowledgement says nothing about job execution.
+    if submitted {
+        bail!("remote machine did not acknowledge the sync; build may have started: {kind}");
+    }
+    bail!("remote machine did not acknowledge the sync: {kind}")
 }
 
 /// Both standalone and run-integrated barriers repair the same manifest.
@@ -4203,11 +4226,7 @@ fn submit_run(
     }
     link.send(msg, &[])?;
     let ack = if pipeline {
-        Some(
-            barrier_rx
-                .recv_timeout(BARRIER_TIMEOUT)
-                .context("remote machine did not acknowledge the sync; build may have started")?,
-        )
+        Some(wait_for_ack(barrier_rx, BARRIER_TIMEOUT, true)?)
     } else {
         None
     };
@@ -5333,7 +5352,18 @@ mod tests {
             };
             let (tx, rx) = channel();
             link.routes.lock().unwrap().runs.insert(77, tx);
+            let (tx, ack) = channel();
+            link.routes.lock().unwrap().barriers.insert(77, tx);
             read_agent(&link, stdout, None);
+            let error = wait_for_ack(ack, Duration::ZERO, true)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("build may have started"));
+            assert_eq!(
+                crate::remote_build::transport_failure_kind(&error),
+                expected
+            );
+            assert!(!error.starts_with("connection to the remote machine was lost"));
             let (message, payload) = rx.recv().unwrap();
             match message {
                 Msg::Error { id, msg } => {
@@ -5350,6 +5380,31 @@ mod tests {
             assert!(link.routes.lock().unwrap().dead);
             link.child.lock().unwrap().wait().unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_ack_timeout_and_channel_loss_never_prove_no_start() {
+        let (tx, rx) = channel();
+        let error = wait_for_ack(rx, Duration::ZERO, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("build may have started"));
+        assert_eq!(
+            crate::remote_build::transport_failure_kind(&error),
+            "timeout"
+        );
+        drop(tx);
+        let (tx, rx) = channel();
+        drop(tx);
+        let error = wait_for_ack(rx, Duration::ZERO, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("build may have started"));
+        assert_eq!(
+            crate::remote_build::transport_failure_kind(&error),
+            "connection_closed"
+        );
     }
 
     #[cfg(unix)]

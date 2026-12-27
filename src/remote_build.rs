@@ -2287,7 +2287,15 @@ fn service_refusal(msg: &str) -> Option<&'static str> {
 // Classify locally, upload only a fixed label. Never upload the input text:
 // daemon errors can contain tenant paths, command arguments and credentials.
 pub(crate) fn transport_failure_kind(message: &str) -> &'static str {
-    if let Some(kind) = message.strip_prefix("connection to the remote machine was lost: ") {
+    if let Some(kind) = message
+        .strip_prefix("connection to the remote machine was lost: ")
+        .or_else(|| message.strip_prefix("remote machine did not acknowledge the sync: "))
+        .or_else(|| {
+            message.strip_prefix(
+                "remote machine did not acknowledge the sync; build may have started: ",
+            )
+        })
+    {
         return match kind {
             "connection_closed" => "connection_closed",
             "connection_reset" => "connection_reset",
@@ -2298,6 +2306,28 @@ pub(crate) fn transport_failure_kind(message: &str) -> &'static str {
             "authentication" => "authentication",
             _ => "unknown",
         };
+    }
+    // Only fixed agent/daemon prefixes, before any path or OS diagnostic.
+    // These labels are for the run ledger, never evidence to retry a job.
+    if message.starts_with("hosted build machine disk full:") {
+        return "disk_full";
+    }
+    if message.starts_with("the remote machine could not apply ")
+        || message == "source sync failed, build not started"
+        || message.starts_with("cannot repair failed source sync for ")
+    {
+        return "source_apply";
+    }
+    if message.starts_with("another connection changed the source mirror of ")
+        || message == crate::remote_checkpoint::DISPLACED
+    {
+        return "source_displaced";
+    }
+    if message.starts_with("build not started: cannot protect source activity:") {
+        return "source_activity";
+    }
+    if message.starts_with("starting the remote build process:") {
+        return "worker_spawn";
     }
     if service_refusal(message).is_some() {
         return "service_refused";
@@ -2355,9 +2385,16 @@ fn remote_failure_data(sub: &str, d: &RemoteDiagnostic, elapsed: f64) -> serde_j
         "check" | "test" | "build" | "clippy" | "run" | "bench" | "doc" | "rustc" => sub,
         _ => "other",
     };
+    // Keep the anonymous schema's closed vocabulary. The authenticated run
+    // ledger above can distinguish the individual worker failure categories.
+    let kind = match d.failure_kind {
+        "disk_full" | "source_apply" | "source_activity" | "worker_spawn" => "io",
+        "source_displaced" => "protocol",
+        other => other,
+    };
     serde_json::json!({ "schema_version": 3, "sub": sub, "stage": d.stage,
         "run_id": d.run_id, "transport_phase": d.transport_phase,
-        "failure_kind": d.failure_kind,
+        "failure_kind": kind,
         "may_have_started": d.may_have_started,
         "exit": d.exit, "elapsed_s": (elapsed * 100.0).round() / 100.0 })
 }
@@ -2805,7 +2842,9 @@ fn run_remote_inner(
                     live.phase(&phase, "");
                 }
                 if may_have_started {
-                    diagnostic.transport_phase = "remote_execution";
+                    // RunSync is now ambiguous but the agent has not yet
+                    // acknowledged applying sources. Flushed/Out advance
+                    // the diagnostic phase, not the no-replay boundary.
                     lifecycle.running();
                     if let Some(hr) = admitted.as_mut() {
                         hr.running();
@@ -3833,6 +3872,54 @@ mod tests {
             assert_eq!(data["failure_kind"], expected);
             assert_eq!(data["transport_phase"], "source_sync");
             assert!(!data.to_string().contains(message));
+        }
+    }
+
+    #[test]
+    fn worker_failures_keep_private_details_out_of_both_reports() {
+        for (message, ledger, telemetry) in [
+            (
+                "hosted build machine disk full: /private",
+                "disk_full",
+                "io",
+            ),
+            (
+                "the remote machine could not apply 1 file: /private/timeout",
+                "source_apply",
+                "io",
+            ),
+            (
+                "another connection changed the source mirror of /private",
+                "source_displaced",
+                "protocol",
+            ),
+            (
+                "build not started: cannot protect source activity: Permission denied /private",
+                "source_activity",
+                "io",
+            ),
+            (
+                "starting the remote build process: /private",
+                "worker_spawn",
+                "io",
+            ),
+            (
+                "remote machine did not acknowledge the sync; build may have started: /private",
+                "unknown",
+                "unknown",
+            ),
+        ] {
+            let d = RemoteDiagnostic {
+                failure_kind: transport_failure_kind(message),
+                transport_phase: "source_sync",
+                may_have_started: true,
+                ..RemoteDiagnostic::default()
+            };
+            assert_eq!(d.failure_kind, ledger);
+            let data = remote_failure_data("test", &d, 0.1);
+            assert_eq!(data["failure_kind"], telemetry);
+            assert_eq!(data["may_have_started"], true);
+            assert!(!data.to_string().contains("private"));
         }
     }
 

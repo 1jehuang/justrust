@@ -1314,7 +1314,7 @@ fn start_run(
     if state.cancelled {
         bail!("run cancelled before starting");
     }
-    let mut child = c.spawn()?;
+    let mut child = c.spawn().context("starting the remote build process")?;
     state.pid = Some(child.id() as i32);
     track_pgid(child.id() as i32);
     drop(states);
