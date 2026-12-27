@@ -610,6 +610,7 @@ fn execute(inner: &Inner, req: &Request, args: &[String], stem: &str) -> Finishe
     }
     let outcomes = lines
         .iter()
+        .filter(|(_, stream, _)| *stream == "o")
         .filter_map(|(_, _, l)| test_outcome(&String::from_utf8_lossy(l)))
         .collect();
     Finished {
@@ -828,9 +829,7 @@ fn confirm_alone(
     // names alone would report tests that never finished as passed.
     let selective = selective_retry_is_cheap(&first) && ran_to_end(&first);
     if !failed.is_empty() && selective {
-        if result_counts(&first).is_none_or(|(passed, failures, _)| {
-            failures != failed.len() || passed.checked_add(failures) != Some(first.outcomes.len())
-        }) {
+        if !complete_group(&first, args, None) {
             return first;
         }
         // Quick check, next to whatever else runs: a real failure does not
@@ -902,28 +901,15 @@ fn confirm_alone(
     let _alone = inner.gate.exclusive();
     let mut alone = execute(inner, req, args, stem);
     alone.hide_filtered = first.hide_filtered;
+    if alone.exit == 0 && !complete_group(&alone, args, Some(&first)) {
+        return first;
+    }
     let alone_passed: HashSet<&str> = alone
         .outcomes
         .iter()
         .filter(|o| o.passed)
         .map(|o| o.name.as_str())
         .collect();
-    if alone.exit == 0 {
-        let Some((passed, _, ignored)) = result_counts(&alone) else {
-            return first;
-        };
-        // A split group must still cover the exact same number of tests.
-        // In particular, a successful empty replay cannot clear a crash.
-        if !failed.iter().all(|name| alone_passed.contains(name))
-            || (first.hide_filtered.is_some()
-                && Selection::parse(args).is_none_or(|s| {
-                    s.exact_count()
-                        .is_none_or(|n| passed.checked_add(ignored) != Some(n))
-                }))
-        {
-            return first;
-        }
-    }
     let flaky: Vec<&str> = failed
         .iter()
         .copied()
@@ -970,32 +956,144 @@ fn result_counts(f: &Finished) -> Option<(usize, usize, usize)> {
         _ => return None,
     };
     let mut parts = results.next()?.strip_prefix(status)?.split("; ");
-    let passed = parts.next()?.strip_suffix(" passed")?.parse().ok()?;
-    let failed = parts.next()?.strip_suffix(" failed")?.parse().ok()?;
-    let ignored = parts.next()?.strip_suffix(" ignored")?.parse().ok()?;
-    (parts.next()? == "0 measured" && (failed == 0) == (f.exit == 0) && results.next().is_none())
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let count = |part: &str, label: &str| {
+        let n = part.strip_suffix(label)?;
+        digits(n).then_some(())?;
+        n.parse::<usize>().ok()
+    };
+    let passed = count(parts.next()?, " passed")?;
+    let failed = count(parts.next()?, " failed")?;
+    let ignored = count(parts.next()?, " ignored")?;
+    if parts.next()? != "0 measured" || (failed == 0) != (f.exit == 0) {
+        return None;
+    }
+    count(parts.next()?, " filtered out")?;
+    let elapsed = parts
+        .next()?
+        .strip_prefix("finished in ")?
+        .strip_suffix('s')?;
+    let valid_time = match elapsed.split_once('.') {
+        Some((seconds, fraction)) => digits(seconds) && digits(fraction),
+        None => digits(elapsed),
+    };
+    (valid_time && parts.next().is_none() && results.next().is_none())
         .then_some((passed, failed, ignored))
 }
 
-fn confirmed_failures(f: &Finished, names: &[&str]) -> Option<HashSet<String>> {
+struct GroupNames<'a> {
+    ran: HashSet<&'a str>,
+    ignored: HashSet<&'a str>,
+}
+
+/// Even a process that crashed before its first outcome can have announced
+/// the group size or printed the name of the test it was about to run.
+fn observed_names(f: &Finished, total: usize) -> Option<GroupNames<'_>> {
+    let mut ran: HashSet<_> = f.outcomes.iter().map(|o| o.name.as_str()).collect();
+    if ran.len() != f.outcomes.len() || ran.contains("") {
+        return None;
+    }
+    let mut ignored = HashSet::new();
+    for (_, stream, line) in &f.lines {
+        if *stream != "o" {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("running ")
+            && let Some(n) = rest
+                .strip_suffix(" tests")
+                .or_else(|| rest.strip_suffix(" test"))
+            && n.parse::<usize>() != Ok(total)
+        {
+            return None;
+        }
+        let Some((name, status)) = line
+            .strip_prefix("test ")
+            .and_then(|s| s.split_once(" ... "))
+        else {
+            continue;
+        };
+        if status == "ignored" || status.starts_with("ignored, ") {
+            if name.is_empty() || ran.contains(name) || !ignored.insert(name) {
+                return None;
+            }
+        } else if status.is_empty() && (!ran.insert(name) || ignored.contains(name)) {
+            return None;
+        }
+    }
+    Some(GroupNames { ran, ignored })
+}
+
+/// Ignored tests count toward the group size but cannot stand in for an
+/// executed test or establish a successful run by themselves.
+fn complete_names(f: &Finished) -> Option<GroupNames<'_>> {
     let (passed, failed, ignored) = result_counts(f)?;
-    if ignored != 0
-        || passed.checked_add(failed) != Some(names.len())
-        || f.outcomes.len() != names.len()
+    if f.outcomes.is_empty()
+        || passed.checked_add(failed) != Some(f.outcomes.len())
+        || f.outcomes.iter().filter(|o| !o.passed).count() != failed
     {
         return None;
     }
-    let mut expected: HashSet<&str> = names.iter().copied().collect();
-    let mut failures = HashSet::new();
-    for outcome in &f.outcomes {
-        if !expected.remove(outcome.name.as_str()) {
-            return None;
+    let total = f.outcomes.len().checked_add(ignored)?;
+    let names = observed_names(f, total)?;
+    (names.ran.len() == f.outcomes.len() && names.ignored.len() == ignored).then_some(names)
+}
+
+fn complete_group(f: &Finished, args: &[String], replay_of: Option<&Finished>) -> bool {
+    let Some(names) = complete_names(f) else {
+        return false;
+    };
+    let total = names.ran.len() + names.ignored.len();
+    if let Some(first) = replay_of {
+        let Some(original) = observed_names(first, total) else {
+            return false;
+        };
+        if !original.ran.is_subset(&names.ran) || !original.ignored.is_subset(&names.ignored) {
+            return false;
         }
-        if !outcome.passed {
-            failures.insert(outcome.name.clone());
+        if ran_to_end(first)
+            && result_counts(first).is_none_or(|(p, n, i)| {
+                p.checked_add(n) != Some(names.ran.len()) || i != names.ignored.len()
+            })
+        {
+            return false;
         }
     }
-    (failures.len() == failed).then_some(failures)
+    // Pool-created groups always end in --exact followed by every selected
+    // name. Check those directly to avoid quadratic scans of large groups.
+    if f.hide_filtered.is_some() {
+        let Some(index) = args.iter().position(|a| a == "--exact") else {
+            return false;
+        };
+        let expected: HashSet<_> = args[index + 1..].iter().map(String::as_str).collect();
+        return expected.len() == total
+            && args.len() - index - 1 == total
+            && names.ran.is_subset(&expected)
+            && names.ignored.is_subset(&expected);
+    }
+    let Some(selection) = Selection::parse(args) else {
+        return false;
+    };
+    selection.exact_count().is_none_or(|n| n == 0 || n == total)
+        && names
+            .ran
+            .iter()
+            .chain(&names.ignored)
+            .all(|name| selection.matches(name))
+}
+
+fn confirmed_failures(f: &Finished, names: &[&str]) -> Option<HashSet<String>> {
+    let mut confirmed = complete_names(f)?;
+    if !confirmed.ignored.is_empty()
+        || confirmed.ran.len() != names.len()
+        || !names.iter().all(|name| confirmed.ran.remove(*name))
+    {
+        return None;
+    }
+    Some(failed_names(f).into_iter().map(str::to_owned).collect())
 }
 
 /// libtest printed its `test result:` line, so every test it ran has an
@@ -1996,6 +2094,9 @@ mod tests {
         assert!(confirmed_failures(&r, &names).is_none());
         r.lines.push(line("test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.10s"));
         assert_eq!(confirmed_failures(&r, &names), Some(HashSet::new()));
+        r.lines.push(line("running 3 tests"));
+        assert!(confirmed_failures(&r, &names).is_none());
+        r.lines.pop();
         assert!(confirmed_failures(&r, &["a", "c"]).is_none());
         assert!(confirmed_failures(&r, &["a", "a"]).is_none());
         r.exit = 134;
@@ -2016,13 +2117,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn empty_successful_replay_cannot_clear_a_split_failure_or_crash() {
+    fn empty_successful_replay_cannot_clear_a_failure_or_crash() {
         let dir = TmpDir(std::env::temp_dir().join(format!("jr-empty-{}", std::process::id())));
         std::fs::create_dir_all(dir.path()).unwrap();
         let bin = dir.path().join("empty");
         std::fs::write(&bin, "#!/bin/sh\necho attempt >> calls\necho 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s'\n").unwrap();
         crate::sys::set_mode(&bin, 0o755).unwrap();
-        let req = Request {
+        let mut req = Request {
             bin: bin.to_string_lossy().into_owned(),
             args: s(&["--exact", "slow"]),
             cwd: dir.path().to_string_lossy().into_owned(),
@@ -2042,11 +2143,89 @@ mod tests {
             assert_eq!(confirmed.exit, exit);
             assert_eq!(confirmed.hide_filtered, Some(1));
         }
+        for args in [s(&["--exact", "slow"]), Vec::new()] {
+            req.args = args;
+            let mut first = fin(&[]);
+            first.exit = 134;
+            let confirmed = confirm_alone(&pool.inner, &req, "empty", &req.args, first);
+            assert_eq!(confirmed.exit, 134);
+        }
         assert_eq!(
             std::fs::read_to_string(dir.path().join("calls")).unwrap(),
-            "attempt\nattempt\n"
+            "attempt\n".repeat(4)
         );
+        std::fs::write(&bin, "#!/bin/sh\necho 'test slow ... ok'\necho 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.01s'\n").unwrap();
+        for (name, exit) in [("other", 134), ("slow", 0)] {
+            req.args = s(&["--exact", name]);
+            let mut first = fin(&[]);
+            first.exit = 134;
+            let confirmed = confirm_alone(&pool.inner, &req, "slow", &req.args, first);
+            assert_eq!(confirmed.exit, exit, "{name}");
+        }
         pool.finish();
+    }
+
+    #[test]
+    fn confirmations_require_a_complete_result_line() {
+        let mut f = fin(&[("a", true, 0.1)]);
+        let prefix = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured";
+        for suffix in [
+            "",
+            "; 0 filtered out",
+            "; 0 filtered out; finished in 0.01",
+            "; many filtered out; finished in 0.01s",
+            "; 0 filtered out; finished in NaNs",
+            "; 0 filtered out; finished in 0.01s; extra",
+        ] {
+            f.lines = vec![(0.0, "o", format!("{prefix}{suffix}").into_bytes())];
+            assert_eq!(confirmed_failures(&f, &["a"]), None, "{suffix}");
+            assert!(!complete_group(&f, &[], None), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn group_replay_requires_the_original_names_once_including_ignored() {
+        let line = |s: &str| (0.0, "o", s.as_bytes().to_vec());
+        let mut first = fin(&[("a", true, 0.1)]);
+        first.exit = 134;
+        first.lines = vec![line("running 3 tests"), line("test b ... ")];
+        let mut replay = fin(&[("b", true, 0.1), ("a", true, 0.1)]);
+        replay.lines = vec![
+            line("test c ... ignored, needs network"),
+            line(
+                "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 5 filtered out; finished in 0.01s",
+            ),
+        ];
+        let args = s(&["--report-time", "--exact", "a", "b", "c"]);
+        for split in [None, Some(5)] {
+            replay.hide_filtered = split;
+            assert!(complete_group(&replay, &args, Some(&first)));
+            assert!(!complete_group(
+                &replay,
+                &s(&["--exact", "a", "b", "d"]),
+                None
+            ));
+            replay.outcomes[0].name = "a".into();
+            assert!(!complete_group(&replay, &args, None));
+            replay.outcomes[0].name = "b".into();
+            replay.lines[0] = line("test b ... ignored");
+            assert!(!complete_group(&replay, &args, None));
+            replay.lines[0] = line("test c ... ignored");
+        }
+        replay.hide_filtered = None;
+        assert!(complete_group(&replay, &[], Some(&first)));
+        first.lines[0] = line("running 4 tests");
+        assert!(!complete_group(&replay, &[], Some(&first)));
+        first.lines.clear();
+        first.outcomes[0].name = "other".into();
+        assert!(!complete_group(&replay, &[], Some(&first)));
+        replay.outcomes.pop();
+        assert!(!complete_group(&replay, &[], None));
+        replay.outcomes.clear();
+        replay.lines[1] = line(
+            "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 5 filtered out; finished in 0.01s",
+        );
+        assert!(!complete_group(&replay, &[], None));
     }
 
     #[cfg(unix)]
