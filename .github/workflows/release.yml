@@ -12,6 +12,10 @@ on:
         description: "Publish only a missing Linux x86_64 artifact"
         type: boolean
         default: false
+      recover_macos_x86:
+        description: "Recover only a missing Intel Mac artifact on a native Intel runner"
+        type: boolean
+        default: false
 
 permissions:
   # write: a newer release cancels older runs that only wait for optional
@@ -73,7 +77,7 @@ jobs:
       # runner capacity goes to the newest tag. Runs with work in progress
       # are never touched, and failure to cancel never blocks this release.
       - name: Supersede older releases waiting only for optional runners
-        if: ${{ !inputs.recover_linux_x86 }}
+        if: ${{ !inputs.recover_linux_x86 && !inputs.recover_macos_x86 }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -90,6 +94,28 @@ jobs:
           python3 ci/release-policy.py freeze --protocol-source "$RUNNER_TEMP/release-toolchain-policy.rs" --output "$RUNNER_TEMP/release-policy.json" >> "$GITHUB_OUTPUT"
           cp ci/release-policy.py "$RUNNER_TEMP/release-policy.py"
 
+      # A cross-build can time out before GitHub allocates an ARM runner.
+      # Recover only an absent platform on the already published release.
+      - name: Check native Intel recovery against published Linux provenance
+        if: ${{ inputs.recover_macos_x86 }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          SHA: ${{ steps.tag.outputs.sha }}
+          POLICY_SHA256: ${{ steps.policy.outputs.policy_sha256 }}
+          RECOVER_LINUX: ${{ inputs.recover_linux_x86 }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/stable && "$RECOVER_LINUX" == false ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -es --arg tag "$TAG" '
+            length == 1 and (.[0] | .tag_name == $tag and .draft == false and .prerelease == false and
+            any(.assets[]; .name == "compiler-x86_64-unknown-linux-musl.json" and .state == "uploaded") and
+            all(.assets[]; .name | contains("x86_64-apple-darwin") | not))'
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern compiler-x86_64-unknown-linux-musl.json --output - |
+            jq -es --arg sha "$SHA" --arg policy "$POLICY_SHA256" '
+              length == 1 and (.[0] | .source_revision == $sha and .policy_sha256 == $policy and
+              .target == "x86_64-unknown-linux-musl" and .place == "hosted")'
+
       # The client that builds a release is the published production client,
       # resolved once so both Linux targets use the same bytes. It must be a
       # tag on stable history, and its checksum is the published one.
@@ -105,6 +131,7 @@ jobs:
           cat "$RUNNER_TEMP/bootstrap.env" >> "$GITHUB_OUTPUT"
 
       - name: Prepare shared release draft
+        if: ${{ !inputs.recover_macos_x86 }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
@@ -142,7 +169,9 @@ jobs:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON(inputs.recover_linux_x86 &&
+          ${{ fromJSON(inputs.recover_macos_x86 &&
+            '[{"target":"x86_64-apple-darwin","os":"macos-15-intel","zig":false}]' ||
+            inputs.recover_linux_x86 &&
             '[{"target":"x86_64-unknown-linux-musl","os":"ubuntu-latest","zig":true}]' ||
             '[{"target":"x86_64-unknown-linux-musl","os":"ubuntu-latest","zig":true},
               {"target":"aarch64-unknown-linux-musl","os":"ubuntu-latest","zig":true},
@@ -223,10 +252,13 @@ jobs:
       - name: Verify native release executable
         if: ${{ !matrix.zig }}
         shell: bash
+        env:
+          NATIVE_RECOVERY: ${{ inputs.recover_macos_x86 }}
         run: |
           set -euo pipefail
           host=$(rustc +"$RUSTUP_TOOLCHAIN" -vV | awk '/^host:/ {print $2}')
           if [[ "$host" != "${{ matrix.target }}" ]]; then
+            [[ "$NATIVE_RECOVERY" != true ]] || { echo 'Recovery requires a native Intel Mac' >&2; exit 1; }
             echo "Cross-target binary: native execution requires its target platform"
             exit 0
           fi
@@ -390,7 +422,7 @@ jobs:
   # acceptance starts then. It does not wait for macOS or Windows runners.
   # The latest pointer still moves only in `release`, after every platform.
   linux-published:
-    if: ${{ !inputs.recover_linux_x86 }}
+    if: ${{ !inputs.recover_linux_x86 && !inputs.recover_macos_x86 }}
     needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 95

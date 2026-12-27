@@ -39,6 +39,15 @@ An existing remote tag is reused without force-pushing or duplicate dispatch.
 For an actually failed build, inspect the reported Actions run and explicitly
 rerun that workflow before retrying the command. Never move a published tag.
 
+If GitHub repeatedly fails to allocate the ARM runner for the Intel Mac
+cross-build, first confirm the job is terminal and **no** Intel assets were
+uploaded. Recover just that platform on a native runner with
+`gh workflow run release.yml --ref stable -f tag="$TAG" -f recover_macos_x86=true`.
+This requires the existing published Linux provenance to match the tag and
+compiler policy. It runs the native release smoke and normal append-only
+publisher, then checks all five platforms before moving global latest. It
+does not create a draft, rebuild Linux or repeat the Linux test suite.
+
 The local activation helper currently supports Linux x86_64/aarch64. It refuses
 unsupported platforms before creating or pushing a tag.
 
