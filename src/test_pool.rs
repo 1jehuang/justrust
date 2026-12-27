@@ -472,7 +472,7 @@ fn run_job(inner: &Arc<Inner>, job: Job) {
                     // It ran next to other test processes: confirm alone.
                     fin = confirm_alone(inner, &job.req, &job.stem, &g.args, fin);
                 }
-                report(inner, &fin);
+                report(inner, &mut fin);
                 let mut st = inner.state.lock().unwrap();
                 if fin.exit != 0 && inner.fail_fast {
                     st.stopped = true;
@@ -620,6 +620,24 @@ fn execute(inner: &Inner, req: &Request, args: &[String], stem: &str) -> Finishe
 
 type OutputLines = Vec<(f64, &'static str, Vec<u8>)>;
 
+/// Scan only the newly arrived bytes. Splitting the entire remaining buffer
+/// off after each newline copied whole suffixes and kept their capacities in
+/// the saved lines. A long line with no newline was rescanned on every read.
+fn complete_lines(chunk: &[u8], partial: &mut Vec<u8>, mut emit: impl FnMut(Vec<u8>)) {
+    let mut start = 0;
+    for end in memchr::memchr_iter(b'\n', chunk) {
+        let bytes = &chunk[start..end];
+        if partial.is_empty() {
+            emit(bytes.to_vec());
+        } else {
+            partial.extend_from_slice(bytes);
+            emit(std::mem::take(partial));
+        }
+        start = end + 1;
+    }
+    partial.extend_from_slice(&chunk[start..]);
+}
+
 /// Read one output stream (`s`: "o" or "e") of a test process on a thread:
 /// its lines, and whether the stream was still open when reading stopped.
 ///
@@ -655,11 +673,7 @@ fn read_output<R: crate::sys::OutputPipe>(
                 Err(_) => break,
             };
             let now = paths::now();
-            partial.extend_from_slice(&chunk[..n]);
-            while let Some(i) = partial.iter().position(|&b| b == b'\n') {
-                let rest = partial.split_off(i + 1);
-                let mut line = std::mem::replace(&mut partial, rest);
-                line.pop();
+            complete_lines(&chunk[..n], &mut partial, |line| {
                 if long_running_warning(&line) {
                     // These are diagnostics, not outcomes. Send them while the
                     // child is alive, including during confirmation retries.
@@ -670,7 +684,7 @@ fn read_output<R: crate::sys::OutputPipe>(
                 } else {
                     out.push((now, s, line));
                 }
-            }
+            });
         }
         // Output that ends without a newline, such as libtest's `test x ... `
         // before the test that killed the process.
@@ -702,21 +716,22 @@ fn long_running_warning(line: &[u8]) -> bool {
 /// Print one finished process as a block: a `Running` header (the summary
 /// attributes the lines below it to the binary), its output, and for a
 /// failure the error line cargo would have printed.
-fn report(inner: &Inner, f: &Finished) {
+fn report(inner: &Inner, f: &mut Finished) {
     let header = format!(
         "     Running `{} {} {}`",
         inner.me,
         crate::test_runner::SUBCOMMAND,
         f.bin
     );
-    let mut block = vec![(f.start, "e", header.into_bytes())];
-    for (t, s, l) in &f.lines {
-        let l = match f.hide_filtered {
-            Some(n) => adjust_filtered(l, n),
-            None => l.clone(),
-        };
-        block.push((*t, *s, l));
+    // History needs only outcomes and times. The recorder owns the output
+    // after this block, even when the pool has many more binaries to run.
+    let mut block = std::mem::take(&mut f.lines);
+    if let Some(n) = f.hide_filtered {
+        for (_, _, line) in &mut block {
+            adjust_filtered(line, n);
+        }
     }
+    block.insert(0, (f.start, "e", header.into_bytes()));
     if f.exit != 0 {
         let msg = format!(
             "error: test failed: {} exited with code {} (justrust ran test binaries in parallel; JUSTRUST_TEST_PARALLEL=0 runs them one at a time)",
@@ -728,19 +743,19 @@ fn report(inner: &Inner, f: &Finished) {
 }
 
 /// Subtract `n` from the "N filtered out" count of a `test result:` line.
-fn adjust_filtered(line: &[u8], n: u64) -> Vec<u8> {
+fn adjust_filtered(line: &mut Vec<u8>, n: u64) {
     let text = String::from_utf8_lossy(line);
     if !text.trim_start().starts_with("test result: ") {
-        return line.to_vec();
+        return;
     }
     let Some(end) = text.find(" filtered out") else {
-        return line.to_vec();
+        return;
     };
     let start = text[..end].rfind(' ').map_or(0, |i| i + 1);
     let Ok(v) = text[start..end].parse::<u64>() else {
-        return line.to_vec();
+        return;
     };
-    format!("{}{}{}", &text[..start], v.saturating_sub(n), &text[end..]).into_bytes()
+    *line = format!("{}{}{}", &text[..start], v.saturating_sub(n), &text[end..]).into_bytes();
 }
 
 /// Prefer selective serial retries only for a small, inexpensive failure set.
@@ -1506,6 +1521,80 @@ mod tests {
     }
 
     #[test]
+    fn output_chunks_preserve_every_byte_and_only_keep_line_storage() {
+        let bytes = b"\n\n\xFF\0\r\nshort\na\nb\npartial";
+        for size in 1..=bytes.len() {
+            let mut lines = Vec::new();
+            let mut partial = Vec::new();
+            for chunk in bytes.chunks(size) {
+                complete_lines(chunk, &mut partial, |line| lines.push(line));
+            }
+            assert_eq!(partial, b"partial");
+            assert_eq!(lines, [&b""[..], b"", b"\xFF\0\r", b"short", b"a", b"b"]);
+        }
+        let mut partial = Vec::new();
+        let mut retained = 0;
+        complete_lines(&b"x\n".repeat(4096), &mut partial, |line| {
+            retained += line.capacity();
+        });
+        assert!(retained <= 8192, "retained {retained} bytes for 4 KiB");
+        assert!(partial.is_empty());
+    }
+
+    /// Run explicitly with `justrust test --remote --locked --lib measure_pool_output
+    /// -- --ignored --nocapture`. Only the byte splitting loop is timed.
+    #[test]
+    #[ignore = "output capture microbenchmark"]
+    fn measure_pool_output() {
+        for (case, bytes) in [
+            (
+                "4096 timed results",
+                b"test suite::example ... ok <1.001s>\n".repeat(4096),
+            ),
+            ("512 KiB diagnostic", vec![b'x'; 512 * 1024]),
+        ] {
+            let mut times = [Vec::new(), Vec::new()];
+            let mut retained = [0; 2];
+            for i in 0..7 {
+                for arm in [i % 2, 1 - i % 2] {
+                    let mut lines = Vec::new();
+                    let mut partial = Vec::new();
+                    let start = std::time::Instant::now();
+                    for chunk in bytes.chunks(8192) {
+                        if arm == 0 {
+                            // Original per-line suffix-copy implementation.
+                            partial.extend_from_slice(chunk);
+                            while let Some(pos) = partial.iter().position(|&b| b == b'\n') {
+                                let rest = partial.split_off(pos + 1);
+                                let mut line = std::mem::replace(&mut partial, rest);
+                                line.pop();
+                                lines.push(line);
+                            }
+                        } else {
+                            complete_lines(chunk, &mut partial, |line| lines.push(line));
+                        }
+                    }
+                    times[arm].push(start.elapsed());
+                    retained[arm] =
+                        lines.iter().map(Vec::capacity).sum::<usize>() + partial.capacity();
+                    let mut restored = Vec::with_capacity(bytes.len());
+                    for line in lines {
+                        restored.extend_from_slice(&line);
+                        restored.push(b'\n');
+                    }
+                    restored.extend_from_slice(&partial);
+                    assert_eq!(restored, bytes);
+                }
+            }
+            times.iter_mut().for_each(|v| v.sort_unstable());
+            eprintln!(
+                "{case}, median of 7: {:?} -> {:?}, retained bytes {} -> {}",
+                times[0][3], times[1][3], retained[0], retained[1]
+            );
+        }
+    }
+
+    #[test]
     fn drop_failures_counts_flaky_tests_as_passed() {
         let line = |t: &str| (0.0, "o", t.as_bytes().to_vec());
         let out = |name: &str, passed| TestOutcome {
@@ -2130,7 +2219,7 @@ mod tests {
                  [ -f release ] || exit 99; \
                  echo 'test module::slow ... FAILED'; echo 'failure details' >&2; exit 101"
             );
-            let result = execute(&pool.inner, &req, &["-c".into(), script], "fixture");
+            let mut result = execute(&pool.inner, &req, &["-c".into(), script], "fixture");
             assert_eq!(result.exit, 101, "warning was not delivered before exit");
             assert_eq!(failed_names(&result), ["module::slow"]);
             assert!(
@@ -2140,7 +2229,8 @@ mod tests {
                     .any(|(_, s, l)| *s == "e" && l == b"failure details")
             );
             assert!(!result.lines.iter().any(|(_, _, l)| long_running_warning(l)));
-            report(&pool.inner, &result);
+            report(&pool.inner, &mut result);
+            assert!(result.lines.is_empty());
         }
         let lines = sink.lines.lock().unwrap();
         assert_eq!(
