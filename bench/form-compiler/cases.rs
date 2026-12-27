@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "sessions.rs"]
+mod sessions;
+
 #[test]
 fn edit_two_bodies_and_run_unchanged_caller() {
     let mut p = Pilot::new(8);
@@ -340,6 +343,7 @@ fn replay_against_fresh_images_and_independent_values() {
 enum Change {
     Body,
     Edge,
+    Retarget,
     Dense,
 }
 
@@ -354,7 +358,11 @@ struct Revision {
 fn workload(n: usize, steps: usize, kind: Change) -> Vec<Revision> {
     (0..steps)
         .map(|step| {
-            let value = if kind == Change::Edge { 0 } else { step as u32 };
+            let value = if matches!(kind, Change::Edge | Change::Retarget) {
+                0
+            } else {
+                step as u32
+            };
             let mut items = vec![
                 format!("fn f0(x:u32)->u32{{x+{value}}}"),
                 format!("fn f1(x:u32)->u32{{x*{}}}", value + 2),
@@ -363,6 +371,8 @@ fn workload(n: usize, steps: usize, kind: Change) -> Vec<Revision> {
             let b = 41 * (value + 2);
             let (expr, result) = if kind == Change::Edge && step % 2 == 1 {
                 ("f1(x)-f0(x)", b.wrapping_sub(a))
+            } else if kind == Change::Retarget && step % 2 == 1 {
+                ("f1(x)-f1(x)", 0)
             } else if kind == Change::Dense && step % 2 == 1 {
                 ("f0(x)+f1(x)", a + b)
             } else {
@@ -379,7 +389,7 @@ fn workload(n: usize, steps: usize, kind: Change) -> Vec<Revision> {
             let answer = result ^ ((n - 1) as u32 + suffix);
             let delta = match (step, kind) {
                 (0, _) | (_, Change::Dense) => (0..n).collect(),
-                (_, Change::Edge) => vec![2],
+                (_, Change::Edge | Change::Retarget) => vec![2],
                 (_, Change::Body) => vec![0, 1],
             };
             Revision {
@@ -470,11 +480,11 @@ fn session_comparison() {
         assert_eq!(totals[0], [full; 3]);
         let partial = match kind {
             Change::Body => 2,
-            Change::Edge => 1,
+            Change::Edge | Change::Retarget => 1,
             Change::Dense => n,
         };
         let touched = (n + (steps - 1) * partial) as u64;
-        let shapes = if kind == Change::Edge {
+        let shapes = if matches!(kind, Change::Edge | Change::Retarget) {
             n + (steps - 1) * (n - 2)
         } else {
             n

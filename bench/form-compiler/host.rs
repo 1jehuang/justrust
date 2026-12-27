@@ -25,10 +25,39 @@ struct Edit {
     len: usize,
 }
 
+// Form retains interior pointers (and the index points into the session).
+// Keep one raw allocation for its entire lifetime, even when the owner moves.
+// Do not create fresh unique slice borrows between FFI calls.
+struct Storage(NonNull<[u64]>);
+
+impl Storage {
+    fn zeroed(bytes: usize) -> Self {
+        assert!(bytes > 0 && bytes.is_multiple_of(8));
+        let words = vec![0u64; bytes / 8].into_boxed_slice();
+        Self(NonNull::new(Box::into_raw(words)).unwrap())
+    }
+    fn ptr(&self) -> *mut u64 {
+        self.0.as_ptr().cast::<u64>()
+    }
+    fn get(&self, index: usize) -> u64 {
+        assert!(index < self.0.len());
+        // SAFETY: initialized and in bounds, with no active Form call.
+        unsafe { self.ptr().add(index).read() }
+    }
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        // SAFETY: the sole owner recovers the original allocation once, after
+        // the last use of any pointers saved in Form's arena and index.
+        unsafe { drop(Box::from_raw(self.0.as_ptr())) }
+    }
+}
+
 // Memory is never writable and executable at the same time. The host holds
 // exclusive ownership. No entry pointer escapes a call, even on an edit.
 struct Pilot {
-    arena: Box<[u64]>,
+    arena: Storage,
     image: NonNull<u8>,
     bytes: usize,
     executable: bool,
@@ -44,8 +73,7 @@ impl Pilot {
         // jrBytes returns the exact byte count for a supported capacity.
         unsafe {
             let size = jrBytes(capacity);
-            assert!(size > 0 && size.is_multiple_of(8));
-            let mut arena = vec![0u64; size / 8].into_boxed_slice();
+            let arena = Storage::zeroed(size);
             let bytes = 32 * capacity;
             let raw = mmap(ptr::null_mut(), bytes, RW, PRIVATE_ANONYMOUS, -1, 0);
             assert_ne!(
@@ -55,7 +83,7 @@ impl Pilot {
                 std::io::Error::last_os_error()
             );
             let image = NonNull::new(raw).unwrap();
-            assert_eq!(jrInit(arena.as_mut_ptr(), size, capacity, raw, bytes), 0);
+            assert_eq!(jrInit(arena.ptr(), size, capacity, raw, bytes), 0);
             Self {
                 arena,
                 image,
@@ -66,22 +94,22 @@ impl Pilot {
     }
 
     fn generation(&self) -> u64 {
-        self.arena[1]
+        self.arena.get(1)
     }
     fn pending(&self) -> u64 {
-        self.arena[3]
+        self.arena.get(3)
     }
     fn checked(&self) -> u64 {
-        self.arena[4]
+        self.arena.get(4)
     }
     fn shaped(&self) -> u64 {
-        self.arena[5]
+        self.arena.get(5)
     }
     fn emitted(&self) -> u64 {
-        self.arena[6]
+        self.arena.get(6)
     }
     fn error(&self) -> (u64, u64) {
-        (self.arena[7], self.arena[8])
+        (self.arena.get(7), self.arena.get(8))
     }
 
     fn check_at(&mut self, base: u64, delta: &[(usize, Option<&str>)]) -> usize {
@@ -95,7 +123,7 @@ impl Pilot {
             .collect();
         // SAFETY: all borrowed text and the edit vector outlive the call.
         // No text pointers are retained, and check never writes the image.
-        unsafe { jrApply(self.arena.as_mut_ptr(), base, edits.as_ptr(), edits.len()) }
+        unsafe { jrApply(self.arena.ptr(), base, edits.as_ptr(), edits.len()) }
     }
 
     fn check(&mut self, delta: &[(usize, Option<&str>)]) -> usize {
@@ -124,7 +152,7 @@ impl Pilot {
             self.protect(false);
         }
         // SAFETY: only the private image registered at init can be updated.
-        let status = unsafe { jrBuild(self.arena.as_mut_ptr(), expected) };
+        let status = unsafe { jrBuild(self.arena.ptr(), expected) };
         if status == 0 {
             self.protect(true);
         }
@@ -143,7 +171,7 @@ impl Pilot {
 
     fn available(&self, generation: u64, id: usize) -> bool {
         // SAFETY: reads the valid arena and checks the index before lookup.
-        !unsafe { jrEntry(self.arena.as_ptr(), generation, id) }.is_null()
+        !unsafe { jrEntry(self.arena.ptr(), generation, id) }.is_null()
     }
 
     fn run(&self, id: usize, arg: u32) -> u32 {
@@ -152,7 +180,7 @@ impl Pilot {
         // implementation and the backend's SysV encoding. The code remains RX
         // for the entire call and the entry must be exactly the expected slot.
         unsafe {
-            let entry = jrEntry(self.arena.as_ptr(), self.generation(), id);
+            let entry = jrEntry(self.arena.ptr(), self.generation(), id);
             assert_eq!(entry, self.image.as_ptr().add(id * 32));
             let f: unsafe extern "C" fn(u32) -> u32 = std::mem::transmute(entry);
             f(arg)
@@ -172,7 +200,7 @@ impl Drop for Pilot {
 // particular, never cache a pointer to the caller's temporary input.
 struct FilePilot {
     p: Pilot,
-    names: Box<[u64]>,
+    names: Storage,
     source: Option<std::rc::Rc<str>>,
 }
 
@@ -182,13 +210,9 @@ impl FilePilot {
         // pairing and no resizing. The index is never used after arena drop.
         unsafe {
             let bytes = jrIndexBytes(capacity);
-            assert!(bytes > 0 && bytes.is_multiple_of(8));
-            let mut p = Pilot::new(capacity);
-            let mut names = vec![0u64; bytes / 8].into_boxed_slice();
-            assert_eq!(
-                jrIndexInit(p.arena.as_mut_ptr(), names.as_mut_ptr(), bytes),
-                0
-            );
+            let p = Pilot::new(capacity);
+            let names = Storage::zeroed(bytes);
+            assert_eq!(jrIndexInit(p.arena.ptr(), names.ptr(), bytes), 0);
             Self {
                 p,
                 names,
@@ -201,14 +225,7 @@ impl FilePilot {
         let next: std::rc::Rc<str> = src.into();
         // SAFETY: both the last accepted and candidate bytes remain readable
         // throughout refresh. Only committed spans survive into the next diff.
-        let status = unsafe {
-            jrRefresh(
-                self.names.as_mut_ptr(),
-                generation,
-                next.as_ptr(),
-                next.len(),
-            )
-        };
+        let status = unsafe { jrRefresh(self.names.ptr(), generation, next.as_ptr(), next.len()) };
         if status == 0 {
             self.source = Some(next);
         }
@@ -221,7 +238,7 @@ impl FilePilot {
 
     fn id(&self, name: &str) -> Option<usize> {
         // SAFETY: lookup borrows the string and reads only the committed index.
-        let id = unsafe { jrLookup(self.names.as_ptr(), name.as_ptr(), name.len()) };
+        let id = unsafe { jrLookup(self.names.ptr(), name.as_ptr(), name.len()) };
         (id < self.p.bytes / 32).then_some(id)
     }
 

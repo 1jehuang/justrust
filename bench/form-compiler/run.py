@@ -103,7 +103,7 @@ overflow-checks = false
 name = "form-pilot"
 version = "0.1.0"
 ''')
-    for file in ['host.rs', 'build.rs', 'cases.rs', 'files.rs']:
+    for file in ['host.rs', 'build.rs', 'cases.rs', 'files.rs', 'sessions.rs']:
         shutil.copyfile(HERE / file, root / file)
 
 
