@@ -837,14 +837,11 @@ mod tests {
                 &probe,
             )
         };
-        use std::os::fd::AsRawFd;
         let lock = std::fs::File::open(&base).unwrap();
-        assert_eq!(
-            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
+        lock.try_lock().unwrap();
         assert_eq!(sweep(), (0, 0));
-        drop(lock);
+        // A child forked by another test may still hold a copy of this file.
+        lock.unlock().unwrap();
         assert_eq!(sweep(), (1, 10));
         assert!(!paths[0].exists() && paths[1].exists() && paths[2].exists());
         std::fs::remove_dir_all(base).unwrap();
@@ -869,6 +866,11 @@ mod tests {
         assert_eq!((n, bytes), (1, 10));
         assert!(!base.join(tok('1')).exists());
         assert!(base.join(tok('2')).exists());
+        // A concurrent fork can retain the first sweep's lock until exec.
+        // Wait only for that lock, never retry a sweep or its assertions.
+        let lock = std::fs::File::open(&base).unwrap();
+        crate::test_fork::relock(|| lock.try_lock().map_err(Into::into)).unwrap();
+        lock.unlock().unwrap();
         // A large deficit still never touches the recently changed one.
         let (n, _) = sweep_mirror_namespaces(
             &base,
