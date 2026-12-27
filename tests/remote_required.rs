@@ -77,8 +77,8 @@ fn macos_link_local_commands_stay_offline_and_prepare_requires_hosted_linux() {
 
 #[test]
 fn strict_remote_rejects_local_and_unsupported_builds_before_cargo() {
-    let root = std::env::temp_dir().join(format!("jr-required-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
     for args in [
         vec!["build", "--local", "--release"],
         vec!["build", "--remote"],
@@ -118,9 +118,10 @@ fn strict_remote_rejects_local_and_unsupported_builds_before_cargo() {
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_justrust"))
             .args(&args)
-            .current_dir(&root)
+            .current_dir(root)
             .env("JUSTRUST_HOME", root.join("home"))
-            // These fixtures test routing guards, not detached background work.
+            // A daemon can outlive a rejected command and race home cleanup.
+            .env("JUSTRUST_BUILDD", "0")
             .env("JUSTRUST_NO_TELEMETRY", "1")
             .env("JUSTRUST_NO_UPDATE", "1")
             .env("JUSTRUST_REQUIRE_LOCAL_REASON", "0")
@@ -138,13 +139,17 @@ fn strict_remote_rejects_local_and_unsupported_builds_before_cargo() {
         );
         assert!(!root.join("target").exists());
     }
-    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        !root.join("home/buildd").exists(),
+        "routing guard test started a background build daemon"
+    );
+    dir.close().unwrap();
 }
 
 #[test]
 fn strict_toolchain_rejects_system_and_uninstalled_pins_before_cargo() {
-    let root = std::env::temp_dir().join(format!("jr-required-toolchain-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
     std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"strict-toolchain-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n").unwrap();
     std::fs::write(root.join("lib.rs"), "pub fn fixture() {}\n").unwrap();
     for (pin, disable) in [
@@ -155,9 +160,10 @@ fn strict_toolchain_rejects_system_and_uninstalled_pins_before_cargo() {
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_justrust"))
             .args(["build", "--local", "--release"])
-            .current_dir(&root)
+            .current_dir(root)
             .env("JUSTRUST_HOME", root.join("home"))
-            // These fixtures test routing guards, not detached background work.
+            // Exercise the toolchain guard without a detached build daemon.
+            .env("JUSTRUST_BUILDD", "0")
             .env("JUSTRUST_NO_TELEMETRY", "1")
             .env("JUSTRUST_NO_UPDATE", "1")
             .env("JUSTRUST_REQUIRE_LOCAL_REASON", "0")
@@ -179,5 +185,9 @@ fn strict_toolchain_rejects_system_and_uninstalled_pins_before_cargo() {
         );
         assert!(!root.join("target").exists());
     }
-    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        !root.join("home/buildd").exists(),
+        "toolchain guard test started a background build daemon"
+    );
+    dir.close().unwrap();
 }
