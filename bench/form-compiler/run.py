@@ -111,6 +111,36 @@ version = "0.1.0"
         shutil.copyfile(HERE / file, root / file)
 
 
+def corpus(root, revision):
+    # A coverage probe of *committed* client source, not an upload of a dirty
+    # working tree. Only regular .rs blobs in src/ are sent to the test host.
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=HERE.parents[1])
+
+    commit = git('rev-parse', '--verify', '--end-of-options', revision + '^{commit}').strip().decode('ascii')
+    blobs = []
+    for entry in git('ls-tree', '-rz', commit, '--', 'src/').split(b'\0'):
+        if not entry.endswith(b'.rs'):
+            continue
+        mode, kind, oid = entry.split(b'\t', 1)[0].split()
+        if kind != b'blob' or mode not in (b'100644', b'100755'):
+            raise SystemExit('Unexpected non-regular .rs entry')
+        blobs.append(oid.decode('ascii'))
+    if not blobs:
+        raise SystemExit('No src/ Rust sources in this revision')
+    with (root / 'corpus.bin').open('wb') as out:
+        out.write(commit.encode('ascii') + b'\n')
+        out.write(len(blobs).to_bytes(4, 'little'))
+        for oid in blobs:
+            data = git('cat-file', 'blob', oid)
+            out.write(len(data).to_bytes(4, 'little'))
+            out.write(data)
+    shutil.copyfile(HERE / 'coverage.rs', root / 'coverage.rs')
+    with (root / 'host.rs').open('a') as host:
+        host.write('\nmod coverage;\n')
+    print('Hosted source coverage:', commit, len(blobs), 'files', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--form', type=Path, default=os.environ.get(
@@ -118,9 +148,11 @@ def main():
     parser.add_argument('--check', action='store_true', help='Only check Form and its flow plan')
     parser.add_argument('--controls', action='store_true', help='Test proof rejection on modified copies')
     parser.add_argument('--measure', action='store_true', help='Include alternating session measurements')
+    parser.add_argument('--coverage', metavar='REV',
+                        help='Send the committed src/**/*.rs at REV for hosted, check-only file coverage')
     args = parser.parse_args()
-    if args.measure and args.check:
-        parser.error('--measure requires hosted tests')
+    if (args.measure or args.coverage) and args.check:
+        parser.error('--measure and --coverage require hosted tests')
     form = args.form.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix='jr-form-', dir=os.getenv('JCODE_SCRATCH_DIR')) as tmp:
         work = Path(tmp).resolve()
@@ -132,6 +164,8 @@ def main():
         if args.check:
             return
         package(root)
+        if args.coverage:
+            corpus(root, args.coverage)
         cmd = ['justrust', 'test', '--remote', '--release', '--locked', '--lib', '--',
                '--test-threads=1', '--nocapture']
         if args.measure:
