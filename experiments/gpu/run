@@ -1,0 +1,33 @@
+#!/usr/bin/bash
+# Single-job lab on Linux/Intel. Build first with: justrust build --remote --locked --release
+# Source on stdin, checked ELF on stdout in build/cpu mode only. No in-process execution.
+set -euo pipefail
+export PATH=/usr/bin
+cd -- "$(dirname -- "$0")"
+[[ $# == 1 ]] || { echo 'usage: ./run probe|check|cpu|build|bench|shadow < file.rs' >&2; exit 2; }
+device=()
+case $1 in
+    check|cpu) ;;
+    probe|build|bench|shadow)
+        # No display/card devices, host proc, D-Bus, home, driver overrides or cache.
+        node=/dev/dri/renderD128
+        sys=$(realpath -e /sys/class/drm/renderD128)
+        pci=$(realpath -e "$sys/device")
+        [[ -c $node && $(cat "$pci/vendor") == 0x8086 && $(cat "$sys/dev") == 226:128 ]]
+        driver=$(realpath -e "$pci/driver")
+        icd=/usr/share/vulkan/icd.d/intel_icd.json
+        device=(--dev-bind "$node" "$node" --ro-bind "$icd" "$icd"
+                --ro-bind "$pci" "$pci" --dir "$driver"
+                --symlink "$sys" /sys/class/drm/renderD128 --symlink "$sys" /sys/dev/char/226:128
+                --setenv VK_DRIVER_FILES "$icd" --setenv MESA_SHADER_CACHE_DISABLE true) ;;
+    *) echo 'unknown mode' >&2; exit 2 ;;
+esac
+# The Intel Vulkan driver reserves a large sparse memfd on startup. Limit real
+# scratch writes separately via the private 8 MiB tmpfs, not the memfd size.
+exec timeout --kill-after=1s 20s prlimit --cpu=15 --core=0 --nofile=128 --fsize=1073741824 --as=4294967296 -- \
+    bwrap --die-with-parent --new-session --unshare-all --unshare-user --disable-userns --cap-drop ALL \
+    --clearenv --setenv HOME /tmp --setenv XDG_RUNTIME_DIR /tmp \
+    --ro-bind /usr/lib /usr/lib --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --dev /dev --proc /proc --size 8388608 --perms 0700 --tmpfs /tmp --chdir /tmp \
+    --ro-bind "$PWD/target/release/jr-gpu" /jr-gpu "${device[@]}" --remount-ro / \
+    -- /jr-gpu "$1"

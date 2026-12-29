@@ -1,0 +1,21 @@
+[package]
+name = "jr-gpu"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license-file = "../../LICENSE"
+
+# Not a default member or a dependency of the compiler or the shipping client.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+bytemuck = "1"
+pollster = "0.4"
+wgpu = { version = "=29.0.4", default-features = false, features = ["std", "vulkan", "wgsl"] }
+
+[profile.release]
+strip = "debuginfo"
+
+[lints.rust]
+unsafe_code = "forbid"
