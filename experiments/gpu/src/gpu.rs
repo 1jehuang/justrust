@@ -3,8 +3,10 @@
 //! submission and a single readback. Only `bench` reuses storage, for one input.
 use crate::const_eval::Table;
 use crate::ir::Program;
+use crate::{Output, verify};
 use anyhow::{Context, Result, ensure};
 use pollster::block_on;
+use std::borrow::Borrow;
 use std::{ops::Range, sync::mpsc, time::Duration};
 use wgpu::{Buffer, BufferUsages as Usage, ComputePipeline, Device};
 
@@ -95,6 +97,23 @@ fn binding<'a>(binding: u32, buffer: &'a Buffer, range: &Range<usize>) -> wgpu::
 
 impl Gpu {
     pub fn open() -> Result<Self> {
+        // Catch accidentally launching the artifact instead of `./run`. These
+        // checks are not an attestation. Isolation comes from the launcher and
+        // only an operator-owned test process may have the render node.
+        let status = std::fs::read_to_string("/proc/self/status")?;
+        let net = std::fs::read_to_string("/proc/self/net/dev")?;
+        ensure!(
+            std::env::current_exe()? == std::path::Path::new("/jr-gpu")
+                && status.lines().any(|s| s == "NoNewPrivs:\t1")
+                && status.lines().any(|s| s == "CapEff:\t0000000000000000")
+                && net
+                    .lines()
+                    .skip(2)
+                    .all(|s| s.trim_start().starts_with("lo:"))
+                && !std::path::Path::new("/home").try_exists()?
+                && !std::path::Path::new("/dev/dri/card0").try_exists()?,
+            "expected isolated hardware runner, use ./run"
+        );
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(desc);
@@ -144,7 +163,7 @@ impl Gpu {
         })
     }
 
-    fn dispatch(&self, batch: &Batch<'_>) -> Result<()> {
+    fn submit(&self, batch: &Batch<'_>) -> wgpu::SubmissionIndex {
         let bytes = batch.output_size as u64;
         self.queue.write_buffer(&self.input, 0, &batch.upload);
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -167,7 +186,10 @@ impl Gpu {
             }
         }
         encoder.copy_buffer_to_buffer(&self.output, 0, &self.staging, 0, bytes);
-        let submission = self.queue.submit([encoder.finish()]);
+        self.queue.submit([encoder.finish()])
+    }
+
+    fn readback(&self, submission: wgpu::SubmissionIndex, bytes: u64) -> Result<()> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.staging
             .slice(..bytes)
@@ -182,7 +204,15 @@ impl Gpu {
         Ok(())
     }
 
-    pub fn compile(&mut self, p: &Program, tables: &[Table]) -> Result<(Vec<[u32; 4]>, Vec<u8>)> {
+    /// Submit first so the independent CPU oracle and the Vulkan queue run
+    /// concurrently. The benchmark can borrow a precomputed oracle. No path
+    /// returns unvalidated machine code or constants.
+    pub fn compile<R: Borrow<Output>>(
+        &mut self,
+        p: &Program,
+        tables: &[Table],
+        oracle: impl FnOnce() -> Result<R>,
+    ) -> Result<Output> {
         let mut batch = Batch::default();
         let code: Vec<_> = p.code.iter().map(|i| [i.op as u32, i.a, i.b, 0]).collect();
         batch.add(&self.encode, bytemuck::cast_slice(&code), code.len(), 16)?;
@@ -195,7 +225,9 @@ impl Gpu {
                 4,
             )?;
         }
-        self.dispatch(&batch)?;
+        let submission = self.submit(&batch);
+        let reference = oracle()?;
+        self.readback(submission, batch.output_size as u64)?;
         let mapped = self
             .staging
             .slice(..batch.output_size as u64)
@@ -207,6 +239,8 @@ impl Gpu {
         let fragments = bytemuck::cast_slice(&mapped[batch.dispatches[0].dest.clone()]).to_vec();
         drop(mapped);
         self.staging.unmap();
-        Ok((fragments, data))
+        let output = (fragments, data);
+        verify(&output, reference.borrow())?;
+        Ok(output)
     }
 }

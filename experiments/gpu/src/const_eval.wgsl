@@ -9,7 +9,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= arrayLength(&table)) { return; }
     let count = min(tape[0], 128u);
     var r: array<u32, 8>;
-    r[0] = tape[4u + 4u * count + id.x];
+    r[0] = id.x;
+    if (tape[3] == 0u) { r[0] = tape[4u + 4u * count + id.x]; }
     for (var pc = 0u; pc < count; pc++) {
         let base = 4u + 4u * pc;
         let tag = tape[base];

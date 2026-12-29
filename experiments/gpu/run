@@ -9,6 +9,10 @@ device=()
 case $1 in
     check|cpu) ;;
     probe|build|bench|shadow)
+        # A second lab job must not queue more work on the laptop's display GPU.
+        # The outer timeout process owns this lock, not the compiler.
+        exec 9<run
+        flock -n 9 || { echo 'GPU trial busy' >&2; exit 75; }
         # No display/card devices, host proc, D-Bus, home, driver overrides or cache.
         node=/dev/dri/renderD128
         sys=$(realpath -e /sys/class/drm/renderD128)
@@ -25,7 +29,7 @@ esac
 # The Intel Vulkan driver reserves a large sparse memfd on startup. Limit real
 # scratch writes separately via the private 8 MiB tmpfs, not the memfd size.
 exec timeout --kill-after=1s 20s prlimit --cpu=15 --core=0 --nofile=128 --fsize=1073741824 --as=4294967296 -- \
-    bwrap --die-with-parent --new-session --unshare-all --unshare-user --disable-userns --cap-drop ALL \
+    bwrap --die-with-parent --new-session --unshare-all --unshare-net --unshare-user --disable-userns --cap-drop ALL \
     --clearenv --setenv HOME /tmp --setenv XDG_RUNTIME_DIR /tmp \
     --ro-bind /usr/lib /usr/lib --symlink usr/lib /lib --symlink usr/lib /lib64 \
     --dev /dev --proc /proc --size 8388608 --perms 0700 --tmpfs /tmp --chdir /tmp \

@@ -31,16 +31,16 @@ impl Job {
         Ok(Self { program, tables })
     }
 
-    fn constants(&self) -> Result<Vec<u8>> {
+    fn constants(&self, parallel: bool) -> Result<Vec<u8>> {
         let mut data = self.program.data.clone();
         for t in &self.tables {
-            t.evaluate(&mut data)?;
+            t.evaluate(&mut data, parallel)?;
         }
         Ok(data)
     }
 
     fn cpu(&self) -> Result<Output> {
-        Ok((native::encode(&self.program.code), self.constants()?))
+        Ok((native::encode(&self.program.code), self.constants(true)?))
     }
 
     fn image(&self, output: &Output) -> Result<Vec<u8>> {
@@ -48,9 +48,7 @@ impl Job {
     }
 
     fn checked(&self, gpu: &mut Gpu) -> Result<Vec<u8>> {
-        let reference = self.cpu()?;
-        let output = gpu.compile(&self.program, &self.tables)?;
-        verify(&output, &reference)?;
+        let output = gpu.compile(&self.program, &self.tables, || self.cpu())?;
         self.image(&output)
     }
 }
@@ -82,11 +80,7 @@ fn probe(gpu: &mut Gpu) -> Result<()> {
             });
         }
     }
-    let (fragments, _) = gpu.compile(&all, &[])?;
-    ensure!(
-        fragments == native::encode(&all.code),
-        "GPU opcode parity failed"
-    );
+    let (fragments, _) = gpu.compile(&all, &[], || Ok((native::encode(&all.code), Vec::new())))?;
     // Mix immediate, shared and live-across-operation values. Exercise
     // multiple dispatches and workgroups that end in a partial tile.
     let job = Job::parse(
@@ -131,7 +125,7 @@ fn run(mode: &str) -> Result<()> {
     }
     let job = Job::parse(&source)?;
     if mode == "check" {
-        job.constants()?;
+        job.constants(true)?;
         return Ok(());
     }
     if mode == "shadow" {
@@ -185,17 +179,17 @@ fn bench(source: &str) -> Result<()> {
     let cold = Job::parse(source)?.checked(&mut gpu)?;
     let cold_time = first.elapsed() + setup;
     ensure!(cold == elf, "cold image mismatch");
-    let mut times: [Vec<u128>; 3] = Default::default();
+    let mut times: [Vec<u128>; 4] = Default::default();
     for sample in 0..9 {
-        for i in 0..3 {
-            let path = (sample + i) % 3;
+        for i in 0..4 {
+            let path = (sample + i) % 4;
             let now = Instant::now();
             let j = Job::parse(source)?;
             let bytes = match path {
-                0 => j.image(&j.cpu()?)?,
-                1 => {
-                    let out = gpu.compile(&j.program, &j.tables)?;
-                    verify(&out, &expected)?;
+                0 => j.image(&(native::encode(&j.program.code), j.constants(false)?))?,
+                1 => j.image(&j.cpu()?)?,
+                2 => {
+                    let out = gpu.compile(&j.program, &j.tables, || Ok(&expected))?;
                     j.image(&out)?
                 }
                 _ => j.checked(&mut gpu)?,
@@ -213,9 +207,14 @@ fn bench(source: &str) -> Result<()> {
         setup.as_micros(),
         cold_time.as_micros()
     );
-    for (name, mut ns) in ["cpu", "gpu_precomputed_oracle", "gpu_checked"]
-        .into_iter()
-        .zip(times)
+    for (name, mut ns) in [
+        "cpu1",
+        "cpu_up_to_4",
+        "gpu_precomputed_oracle",
+        "gpu_checked",
+    ]
+    .into_iter()
+    .zip(times)
     {
         ns.sort_unstable();
         println!(
@@ -249,12 +248,12 @@ mod tests {
     fn const_overflow_is_not_runtime_wrapping() -> Result<()> {
         let source =
             "const fn f(x:u32)->u32 { x + 1 } const T:[u32;1]=[f(0xffffffff)]; fn main(){}";
-        assert!(Job::parse(source)?.constants().is_err());
+        assert!(Job::parse(source)?.constants(true).is_err());
         let wrapping = source.replace("x + 1", "x.wrapping_add(1)");
-        assert_eq!(Job::parse(&wrapping)?.constants()?, [0; 4]);
+        assert_eq!(Job::parse(&wrapping)?.constants(true)?, [0; 4]);
         assert!(
             Job::parse(&source.replace("x + 1", "x << 32"))?
-                .constants()
+                .constants(true)
                 .is_err()
         );
         Ok(())
@@ -271,7 +270,7 @@ mod tests {
                 (!a | (a ^ x)).rotate_left(x).to_le_bytes()
             })
             .collect();
-        assert_eq!(job.constants()?, expected);
+        assert_eq!(job.constants(true)?, expected);
         let packet = job.tables[0].packet(&job.program.data)?;
         assert_eq!(packet[0], 5);
         Ok(())

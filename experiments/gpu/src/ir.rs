@@ -57,9 +57,10 @@ impl Inst {
 
 #[derive(Debug)]
 pub struct Map {
-    pub function: usize, // start of the const fn (Enter)
-    pub offset: usize,   // aligned byte offset in data: inputs replaced by results
-    pub len: usize,      // u32 elements
+    pub function: usize,   // start of the const fn (Enter)
+    pub offset: usize,     // aligned byte offset in data: inputs replaced by results
+    pub len: usize,        // u32 elements
+    pub index_input: bool, // generated i -> f(i), do not upload the input sequence
 }
 
 #[derive(Debug, Default)]

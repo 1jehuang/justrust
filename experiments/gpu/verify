@@ -1,0 +1,103 @@
+#!/usr/bin/python3 -I
+"""Hardware integration checks for the trusted fixtures below. Never run uploaded code.
+
+Build with `justrust build --remote --locked --release`, then `./verify`.
+`justrust build --remote --locked --release --example palette` builds the
+ordinary Rust oracle. Its stdout is pinned here so this test needs no rustc.
+"""
+from pathlib import Path
+from subprocess import run, PIPE, DEVNULL
+from tempfile import TemporaryDirectory
+import fcntl
+import os
+
+ROOT = Path(__file__).resolve().parent
+
+
+def compile_source(mode, source, success=True):
+    proc = run([ROOT / 'run', mode], input=source, stdout=PIPE, stderr=PIPE, timeout=25)
+    if success:
+        if proc.returncode:
+            raise RuntimeError(proc.stderr.decode(errors='replace'))
+    elif proc.returncode != 1 or proc.stdout:
+        raise RuntimeError(f'bad rejection ({proc.returncode}) for {mode}')
+    return proc.stdout
+
+
+def case(name, source, expected, status=0):
+    cpu = compile_source('cpu', source)
+    gpu = compile_source('build', source)
+    if cpu != gpu or not gpu.startswith(b'\x7fELF'):
+        raise RuntimeError(f'{name}: ELF mismatch')
+    # Even trusted test outputs run outside the GPU sandbox. No driver, GPU,
+    # /proc, libraries, environment, writable host path or network is exposed.
+    with TemporaryDirectory(dir=os.environ.get('JCODE_SCRATCH_DIR')) as tmp:
+        binary = Path(tmp) / 'program'
+        binary.write_bytes(gpu)
+        binary.chmod(0o500)
+        proc = run(['/usr/bin/timeout', '-k', '1s', '4s', '/usr/bin/prlimit',
+                    '--cpu=2', '--as=67108864', '--core=0', '--fsize=65536', '--nofile=32', '--',
+                    '/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--disable-userns',
+                    '--clearenv', '--die-with-parent', '--new-session', '--cap-drop', 'ALL',
+                    '--ro-bind', binary, '/program', '--remount-ro', '/', '--', '/program'],
+                   stdin=DEVNULL, stdout=PIPE, timeout=6)
+    if (proc.returncode, proc.stdout) != (status, expected):
+        raise RuntimeError(f'{name}: {proc.returncode}, {proc.stdout!r}')
+    print(f'{name}: {len(gpu)} identical ELF bytes, exit {status}, stdout matched')
+
+
+def palette(index):
+    def channel(i):
+        c = (index >> i) & 63
+        c = (c << 2) | (c >> 4)
+        return (c * c + 128) >> 8
+    r, g, b = map(channel, (12, 6, 0))
+    y = (77 * r + 150 * g + 29 * b) >> 8
+    return sum(((3 * c + y) >> 2) << shift for c, shift in zip((r, g, b), (16, 8, 0)))
+
+
+if __name__ == '__main__':
+    direct = run([ROOT / 'target/release/jr-gpu', 'probe'], stdout=PIPE, stderr=PIPE, timeout=5)
+    if direct.returncode != 1 or b'isolated hardware runner' not in direct.stderr:
+        raise RuntimeError('unwrapped hardware probe was not refused')
+    with (ROOT / 'run').open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        busy = run([ROOT / 'run', 'shadow'], input=b'fn main(){}', stdout=PIPE, stderr=PIPE, timeout=5)
+        if busy.returncode != 75 or busy.stdout:
+            raise RuntimeError('concurrent GPU job was not refused')
+    run([ROOT / 'run', 'probe'], stdin=DEVNULL, check=True, timeout=25)
+    fixture = ROOT / '../../tests/fixtures/full_programs/03_collatz.rs'
+    case('Collatz', fixture.read_bytes(), fixture.with_suffix('.stdout').read_bytes())
+    source = (ROOT / 'examples/palette.rs').read_bytes()
+    case('palette', source, b'604937 2943722 3959343338\n')
+    n = 262144
+    expected = f'{palette(n//2)} {palette(n-1)} {sum(map(palette, range(n)))}\n'.encode()
+    case('full palette', source.replace(b'= 4096;', b'= 262144;'), expected)
+    case('recursion, short circuit, 64-bit output', b'''
+        fn main() {
+            let x = 18446744073709551615u64;
+            if x > 0 && (true || test(0) == 0) {
+                println!("{} {} {}", gcd(48, 18), x, x as u32);
+            }
+        }
+        fn test(x:u32)->u32 { 10 / x }
+        fn gcd(a:u64,b:u64)->u64 { if b == 0 {a} else {gcd(b,a%b)} }
+    ''', b'6 18446744073709551615 4294967295\n')
+    case('explicit map', b'''
+        const fn step(x:u32)->u32 { x.wrapping_add(1) }
+        const VALUES: [u32; 3] = [step(99),step(0xffffffff),step(3)];
+        fn main(){println!("{} {} {}", VALUES[0],VALUES[1],VALUES[2]);}
+    ''', b'100 0 4\n')
+    case('out of bounds', b'''
+        const fn f(x:u32)->u32{x}
+        const A:[u32;1]=[f(0)];
+        fn read(i:u64)->u32{A[i as usize]}
+        fn main(){println!("{}",read(4294967296));}
+    ''', b'', 101)
+    case('divide by zero', b'fn div(x:u32)->u32{1/x} fn main(){println!("{}",div(0));}', b'', 101)
+    for invalid in [b'fn main(){ let x:u32=1u64; }', b'fn main(){unsafe {}}',
+                    b'fn main(){} const fn f(x:u32)->u32{x+1} const V:[u32;1]=[f(0xffffffff)];',
+                    b' ' * (2 * 1024 * 1024 + 1), b'\xff']:
+        for mode in ('check', 'build', 'shadow'):
+            compile_source(mode, invalid, success=False)
+    print('Invalid, unsupported, overflowing and oversize inputs: no artifacts')

@@ -13,7 +13,22 @@ impl Parser<'_> {
             "invalid table length"
         );
         self.expect("=")?;
-        let function = if self.eat("[") {
+        let index_input = !self.eat("[");
+        let function = if index_input {
+            let id = self.table_loop(len)?;
+            // Keep real arguments for the independent CPU oracle. The GPU
+            // derives them from the invocation ID instead of staging 1 MiB.
+            self.out.data.resize(offset + 4 * len, 0);
+            for (n, dst) in self.out.data[offset..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                *dst = (n as u32).to_le_bytes();
+            }
+            id
+        } else {
             let mut mapper = None;
             for i in 0..len {
                 if i > 0 {
@@ -34,18 +49,13 @@ impl Parser<'_> {
             self.eat(",");
             self.expect("]")?;
             mapper.context("empty map")?
-        } else {
-            let id = self.table_loop(len)?;
-            for i in 0..len {
-                self.out.data.extend_from_slice(&(i as u32).to_le_bytes());
-            }
-            id
         };
         self.expect(";")?;
         self.out.maps.push(Map {
             function,
             offset,
             len,
+            index_input,
         });
         Ok(())
     }

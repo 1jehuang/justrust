@@ -26,6 +26,7 @@ struct Step {
 #[derive(Debug)]
 pub struct Table {
     pub bytes: Range<usize>,
+    index_input: bool,
     steps: Vec<Step>,
     result: Value,
 }
@@ -59,13 +60,13 @@ pub fn lower(p: &Program) -> Result<Vec<Table>> {
             "overlapping tables"
         );
         let code = p.code.get(map.function..).context("missing const fn")?;
-        tables.push(Table::new(code, map.offset..end)?);
+        tables.push(Table::new(code, map.offset..end, map.index_input)?);
     }
     Ok(tables)
 }
 
 impl Table {
-    fn new(code: &[Inst], bytes: Range<usize>) -> Result<Self> {
+    fn new(code: &[Inst], bytes: Range<usize>, index_input: bool) -> Result<Self> {
         use Op::*;
         let frame = code.first().context("empty const fn")?;
         ensure!(frame.op == Enter && frame.a <= 1024, "invalid const frame");
@@ -93,6 +94,7 @@ impl Table {
                     ensure!(a == 1 && stack.len() == 1, "expected const fn(u32) -> u32");
                     return Ok(Self {
                         bytes,
+                        index_input,
                         steps,
                         result: stack[0],
                     });
@@ -141,8 +143,13 @@ impl Table {
         let mut slots = [0u32; MAX_STEPS + 1];
         let mut free_at = [0; REGISTERS];
         free_at[0] = last[0];
-        let mut words = Vec::with_capacity(4 + self.steps.len() * 4 + self.bytes.len() / 4);
-        words.extend([self.steps.len() as u32, 0, 0, 0]);
+        let inputs = if self.index_input {
+            &[]
+        } else {
+            &data[self.bytes.clone()]
+        };
+        let mut words = Vec::with_capacity(4 + self.steps.len() * 4 + inputs.len() / 4);
+        words.extend([self.steps.len() as u32, 0, 0, u32::from(self.index_input)]);
         for (pc, step) in self.steps.iter().enumerate() {
             let dst = free_at
                 .iter()
@@ -170,7 +177,7 @@ impl Table {
             Value::Id(i) => words[1] = slots[i],
         }
         words.extend(
-            data[self.bytes.clone()]
+            inputs
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -180,11 +187,33 @@ impl Table {
         Ok(words)
     }
 
+    pub fn evaluate(&self, data: &mut [u8], parallel: bool) -> Result<()> {
+        let bytes = &mut data[self.bytes.clone()];
+        if !parallel || bytes.len() < 64 * 1024 {
+            return self.tiles(bytes);
+        }
+        std::thread::scope(|scope| {
+            let width = bytes.len().div_ceil(4).next_multiple_of(TILE * 4);
+            let mut chunks = bytes.chunks_mut(width);
+            let first = chunks.next().expect("nonempty table");
+            let workers: Vec<_> = chunks
+                .map(|chunk| scope.spawn(|| self.tiles(chunk)))
+                .collect();
+            self.tiles(first)?;
+            for worker in workers {
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("constant worker failed"))??;
+            }
+            Ok(())
+        })
+    }
+
     /// One ALU operation across a cache tile at a time, so the CPU comparison
     /// can auto-vectorize instead of interpreting one bytecode per scalar.
-    pub fn evaluate(&self, data: &mut [u8]) -> Result<()> {
+    fn tiles(&self, data: &mut [u8]) -> Result<()> {
         let mut values = [[0u32; TILE]; MAX_STEPS + 1];
-        for tile in data[self.bytes.clone()].chunks_mut(TILE * 4) {
+        for tile in data.chunks_mut(TILE * 4) {
             let count = tile.len() / 4;
             for (dst, src) in values[0].iter_mut().zip(tile.as_chunks::<4>().0) {
                 *dst = u32::from_le_bytes(*src);
