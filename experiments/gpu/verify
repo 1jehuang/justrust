@@ -9,6 +9,8 @@ ordinary Rust oracle. Its stdout is pinned here so this test needs no rustc.
 offline Python 3.12 wheels from warp/launch.py and the Intel OpenCL ICD.
 `./run warp-build 4096 < leaf.rs > leaf.o` exports an ELF64 relocatable
 object for one const fn f(x: u32) -> u32. Symbols: f (SysV), f_table (u32[]).
+`warp-batch COUNT` accepts NUL-separated functions and returns one object
+per input, in order, each exactly 2048 + 4 * COUNT bytes, or no objects.
 """
 from pathlib import Path
 from subprocess import run, PIPE, DEVNULL
@@ -100,6 +102,10 @@ def warp_case(source, name, n, oracle):
 
 
 def warp():
+    direct = run(['/usr/bin/python3', '-I', ROOT / 'warp/drive.py', 'warp-bench'],
+                 stdin=DEVNULL, stdout=PIPE, stderr=PIPE, timeout=5)
+    if direct.returncode != 1 or direct.stdout or b'isolated hardware runner' not in direct.stderr:
+        raise RuntimeError('unwrapped OpenCL driver was not refused')
     with (ROOT / 'run').open() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         busy = run([ROOT / 'run', 'warp-bench'], stdin=DEVNULL, stdout=PIPE, timeout=6)
@@ -117,11 +123,25 @@ def warp():
         let a = a - (x & 63);
         !((a << 3) ^ (a >> 7))
     }''', b'invert', 1025, invert)
-    for src in [b'const fn f(i:u32)->u32 { 1023-i }', b' ' * 1025]:
-        rejected = run([ROOT / 'run', 'warp-build', '1025'], input=src,
+    batch = b'\0'.join(f'const fn f{k}(x:u32)->u32 {{ x+{k} }}'.encode() for k in range(7))
+    objects = run([ROOT / 'run', 'warp-batch', '65'], input=batch, stdout=PIPE,
+                  timeout=225, check=True).stdout
+    stride = 2048 + 4*65
+    if len(objects) != 7*stride:
+        raise RuntimeError('incomplete output batch')
+    for k in range(7):
+        obj = objects[stride*k:stride*(k+1)]
+        if (f'f{k}\0f{k}_table\0'.encode() not in obj[448:576]
+                or struct.unpack_from('<65I', obj, 2048) != tuple(range(k, k+65))):
+            raise RuntimeError('mixed output slots')
+    bad = b'const fn f(i:u32)->u32 { 1023-i }'
+    for mode, src in [('warp-build', bad), ('warp-build', b' ' * 1025),
+                      ('warp-batch', batch + b'\0' + bad), ('warp-batch', batch + b'\0\0')]:
+        rejected = run([ROOT / 'run', mode, '1025'], input=src,
                        stdout=PIPE, stderr=PIPE, timeout=225)
         if rejected.returncode != 1 or rejected.stdout:
             raise RuntimeError('invalid input produced Warp output')
+    print('Seven ordered objects matched. Bad final requests produced zero bytes.')
 
 
 if __name__ == '__main__':

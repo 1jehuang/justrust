@@ -1,6 +1,7 @@
 """In-jail OpenCL driver. Rust source is only ever uploaded as data."""
 from pathlib import Path
 from statistics import median
+from tempfile import TemporaryFile
 import struct
 import subprocess as sp
 import sys
@@ -62,6 +63,7 @@ class Batch:
         # touching the payload. The source is never a CL string or an option.
         self.request = b''.join(struct.pack('<III1024s', len(s), self.fuel, quantum, s) for s in sources)
         self.reply = np.empty(16*self.groups + self.jobs*self.stride, np.uint8)
+        self.control = np.empty(self.jobs*self.stride, np.uint8)
         self.src = cl.Buffer(engine.ctx, cl.mem_flags.READ_ONLY, len(self.request))
         self.dst = cl.Buffer(engine.ctx, cl.mem_flags.WRITE_ONLY, self.reply.size)
 
@@ -86,21 +88,33 @@ class Batch:
 
     def complete(self):
         # The status of *every* workgroup is required, including partial tails.
-        for i, (error, used, left, turns) in enumerate(self.status):
-            if error:
-                reason = ERRORS[error] if error < len(ERRORS) else 'invalid compiler status'
-                raise ValueError(f'group {i}: {reason}')
-            expect = min(TILE, self.width - i % self.tiles * TILE)
-            if (not self.quantum or used != expect or left != 0
-                    or turns != (expect + self.quantum - 1) // self.quantum):
-                raise ValueError('inconsistent workgroup accounting')
+        failed = np.flatnonzero(self.status[:, 0])
+        if len(failed):
+            i = failed[0]
+            error = self.status[i, 0]
+            reason = ERRORS[error] if error < len(ERRORS) else 'invalid compiler status'
+            raise ValueError(f'group {i}: {reason}')
+        counts = np.minimum(TILE, self.width - TILE*np.arange(self.tiles))
+        states = self.status.reshape(self.jobs, self.tiles, 4)
+        if (not self.quantum or np.any(states[:, :, 1] != counts) or np.any(states[:, :, 2])
+                or np.any(states[:, :, 3] != (counts + self.quantum - 1) // self.quantum)):
+            raise ValueError('inconsistent workgroup accounting')
 
     def reference(self, team):
         # No candidate bytes, tokens, names or offsets are sent to this process.
-        control = sp.run(['/jr-gpu', 'warp-reference'], timeout=5, stdout=sp.PIPE,
-                         input=struct.pack('<II', self.width, team) + self.request, check=True)
-        elapsed, = struct.unpack_from('<Q', control.stdout)
-        if memoryview(control.stdout)[8:] != self.objects:
+        # Anonymous files live on the jail's private, bounded tmpfs. Avoid
+        # multi-MiB pipe traffic and Python per-byte comparisons.
+        with TemporaryFile() as src, TemporaryFile() as dst:
+            src.write(struct.pack('<II', self.width, team))
+            src.write(self.request)
+            src.seek(0)
+            sp.run(['/jr-gpu', 'warp-reference'], timeout=5, stdin=src, stdout=dst,
+                   stderr=sp.PIPE, check=True)
+            dst.seek(0)
+            elapsed, = struct.unpack('<Q', dst.read(8))
+            if dst.readinto(self.control) != self.control.size or dst.read(1):
+                raise ValueError('invalid reference size')
+        if not np.array_equal(self.control, np.frombuffer(self.objects, dtype=np.uint8)):
             raise ValueError('Warp object mismatch, refusing output')
         return elapsed
 
@@ -142,6 +156,13 @@ def verify(engine):
     for i, (status, *_) in enumerate(bad.status):
         if status not in (1, 2, 4):
             raise RuntimeError(f'bad rejection for {invalid[i]!r}: {status}')
+    # Nine nonliteral results needed at once must not alias eight registers.
+    names = [f'a{i}' for i in range(9)]
+    prefix = ''.join(f'let {name}=i+{j};' for j, name in enumerate(names))
+    pressure = Batch(engine, [cases.source(prefix + '+'.join(names))], 65)
+    pressure.gpu()
+    if pressure.status[0, 0] != 2:
+        raise RuntimeError('excessive register pressure was not refused')
     # A late failure cannot be hidden by tile 0's valid ELF prefix.
     for expr, fuel, error in [('1023-i', 1025, 4), ('i', 1024, 5)]:
         tail = Batch(engine, [cases.source(expr)], 1025, fuel=fuel)
@@ -177,7 +198,8 @@ def bench(engine):
         samples = []
         for i in range(11):
             batch.checked()
-            batch.times['cpu1'] = batch.reference(1)
+            for team in ((1, 16) if i%2 else (16, 1)):
+                batch.times[f'cpu{team}'] = batch.reference(team)
             if i >= 2:
                 samples.append(batch.times)
         print(f'jobs={jobs} entries_each={width} groups={batch.groups} n=9 us (median/min/max)')
@@ -188,13 +210,19 @@ def bench(engine):
 
 def main():
     match sys.argv[1:]:
-        case ['warp-build', count]:
+        case ['warp-build' | 'warp-batch' as mode, count]:
             if sys.stdout.isatty():
                 raise ValueError('redirect output to a new object file')
-            src = sys.stdin.buffer.read(1025)
-            if not 0 < len(src) <= 1024:
-                raise ValueError('expected one const fn of at most 1024 bytes')
-            image = Batch(Engine(), [src], int(count)).checked()
+            # A NUL separator is transport framing, not Rust tokenization.
+            # Write nothing until *all* independent objects agree byte-for-byte.
+            if mode == 'warp-batch':
+                raw = sys.stdin.buffer.read(1024*1025 + 1)
+                sources = raw.removesuffix(b'\0').split(b'\0', 1024)
+            else:
+                sources = [sys.stdin.buffer.read(1025)]
+            if len(sources) > 1024 or any(not 0 < len(src) <= 1024 for src in sources):
+                raise ValueError('expected up to 1024 const functions of 1..1024 bytes each')
+            image = Batch(Engine(), sources, int(count)).checked()
             sys.stdout.buffer.write(image)
         case ['warp-verify']:
             verify(Engine())

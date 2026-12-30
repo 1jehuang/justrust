@@ -1,7 +1,7 @@
 //! Host-side reference only. The OpenCL compiler receives raw source, not this
 //! parser's IR. Compare complete ELF objects, including the symbol names,
 //! machine instructions, padding, and every table entry, after the dispatch.
-use crate::ir::{Inst, MAX_ELEMENTS, Map, Op};
+use crate::ir::{Inst, MAX_ELEMENTS, Op};
 use crate::{const_eval, front};
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{self, IsTerminal, Read, Write};
@@ -88,7 +88,8 @@ fn encode(code: &[Inst]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn object(name: &str, code: &[u8], table: &[u8], out: &mut [u8]) -> Result<()> {
+fn object(name: &str, code: &[u8], out: &mut [u8]) -> Result<()> {
+    let table_bytes = out.len() - PREFIX;
     ensure!(
         name.len() <= 15 && code.len() <= PREFIX - TEXT,
         "Warp object limit"
@@ -106,7 +107,7 @@ fn object(name: &str, code: &[u8], table: &[u8], out: &mut [u8]) -> Result<()> {
     out[52..64].copy_from_slice(&[64, 0, 0, 0, 0, 0, 64, 0, 6, 0, 4, 0]);
     let sections = [
         (1, 1, 6, TEXT, code.len(), 16),
-        (7, 1, 2, PREFIX, table.len(), 4),
+        (7, 1, 2, PREFIX, table_bytes, 4),
         (15, 2, 0, 576, 3 * 24, 8),
         (23, 3, 0, 448, strings.len(), 1),
         (31, 1, 0, TEXT, 0, 1),
@@ -132,7 +133,7 @@ fn object(name: &str, code: &[u8], table: &[u8], out: &mut [u8]) -> Result<()> {
     out[448..448 + strings.len()].copy_from_slice(&strings);
     for (base, label, info, section, length) in [
         (600, f, 0x12, 1, code.len()),
-        (624, t, 0x11, 2, table.len()),
+        (624, t, 0x11, 2, table_bytes),
     ] {
         out[base] = label as u8;
         out[base + 4] = info;
@@ -140,26 +141,18 @@ fn object(name: &str, code: &[u8], table: &[u8], out: &mut [u8]) -> Result<()> {
         out[base + 16..base + 24].copy_from_slice(&(length as u64).to_le_bytes());
     }
     out[TEXT..TEXT + code.len()].copy_from_slice(code);
-    out[PREFIX..].copy_from_slice(table);
     Ok(())
 }
 
-fn compile(src: &str, out: &mut [u8], parallel: bool) -> Result<()> {
-    let (name, mut p) = front::leaf(src)?;
+fn compile(src: &str, out: &mut [u8], threads: usize) -> Result<()> {
+    let (name, p) = front::leaf(src)?;
     let code = encode(&p.code)?;
-    let len = (out.len() - PREFIX) / 4;
-    p.maps.push(Map {
-        function: 0,
-        offset: 0,
-        len,
-        index_input: true,
-    });
-    p.data = (0..len as u32).flat_map(u32::to_le_bytes).collect();
-    const_eval::lower(&p)?[0].evaluate(&mut p.data, parallel)?;
-    object(name, &code, &p.data, out)
+    const_eval::Table::indexed(&p.code, &mut out[PREFIX..], threads)?;
+    object(name, &code, out)
 }
 
-fn batch(input: &[u8], width: usize, parallel: bool) -> Result<Vec<u8>> {
+fn batch(input: &[u8], width: usize, threads: usize) -> Result<Vec<u8>> {
+    ensure!(matches!(threads, 1 | 4 | 16), "invalid worker count");
     let jobs = input.len() / REQUEST;
     ensure!(
         jobs > 0
@@ -171,7 +164,7 @@ fn batch(input: &[u8], width: usize, parallel: bool) -> Result<Vec<u8>> {
     );
     let stride = PREFIX + 4 * width;
     let mut result = vec![0; stride * jobs];
-    let chunk = if parallel { jobs.div_ceil(4) } else { jobs };
+    let chunk = jobs.div_ceil(threads);
     let work = |requests: &[u8], outputs: &mut [u8]| -> Result<()> {
         for (req, out) in requests
             .as_chunks::<REQUEST>()
@@ -181,7 +174,11 @@ fn batch(input: &[u8], width: usize, parallel: bool) -> Result<Vec<u8>> {
         {
             let len = u32::from_le_bytes(req[..4].try_into()?) as usize;
             let src = req[12..].get(..len).context("oversize Warp source")?;
-            compile(std::str::from_utf8(src)?, out, jobs == 1 && parallel)?;
+            compile(
+                std::str::from_utf8(src)?,
+                out,
+                if jobs == 1 { threads } else { 1 },
+            )?;
         }
         Ok(())
     };
@@ -203,7 +200,7 @@ fn batch(input: &[u8], width: usize, parallel: bool) -> Result<Vec<u8>> {
     Ok(result)
 }
 
-// Private lab pipe: width, parallel flag, then fixed-size input slots. No
+// Private lab pipe: width, team limit, then fixed-size input slots. No
 // result is written until every job has succeeded. Timing excludes pipe I/O.
 pub fn reference() -> Result<()> {
     ensure!(
@@ -217,9 +214,8 @@ pub fn reference() -> Result<()> {
     ensure!(input.len() >= 8, "missing Warp header");
     let width = u32::from_le_bytes(input[..4].try_into()?) as usize;
     let team = u32::from_le_bytes(input[4..8].try_into()?);
-    ensure!(matches!(team, 1 | 4), "invalid worker count");
     let now = Instant::now();
-    let images = batch(&input[8..], width, team == 4)?;
+    let images = batch(&input[8..], width, team as usize)?;
     let ns = now.elapsed().as_nanos() as u64;
     let mut pipe = io::stdout().lock();
     pipe.write_all(&ns.to_le_bytes())?;
@@ -237,8 +233,9 @@ mod tests {
         record[0] = src.len() as u8;
         record[12..12 + src.len()].copy_from_slice(src);
         let input = record.repeat(7);
-        let serial = batch(&input, 65, false)?;
-        assert_eq!(serial, batch(&input, 65, true)?);
+        let serial = batch(&input, 65, 1)?;
+        assert_eq!(serial, batch(&input, 65, 4)?);
+        assert_eq!(serial, batch(&input, 65, 16)?);
         for image in serial.as_chunks::<{ PREFIX + 260 }>().0 {
             assert_eq!(&image[..4], b"\x7fELF");
             assert_eq!(&image[495..519], b"brighten\0brighten_table\0");
@@ -258,12 +255,18 @@ mod tests {
             "const fn f(i:u32)->u32{i<<32}",
         ] {
             assert!(
-                compile(source, &mut [0; PREFIX + 65 * 4], false).is_err(),
+                compile(source, &mut [0; PREFIX + 65 * 4], 1).is_err(),
                 "{source}"
             );
         }
         for width in [0, 1, MAX_ELEMENTS + 1] {
-            assert!(batch(&[0; REQUEST + 1], width, false).is_err());
+            assert!(batch(&[0; REQUEST + 1], width, 1).is_err());
+        }
+        for team in [1, 4, 16] {
+            let mut image = vec![0; PREFIX + 65537 * 4];
+            let src = "const fn f(i:u32)->u32{let dead=65535-i;i}";
+            assert!(compile(src, &mut image, team).is_err());
+            compile(src, &mut image[..PREFIX + 65536 * 4], team).unwrap();
         }
     }
 }

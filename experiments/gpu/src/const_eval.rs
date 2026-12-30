@@ -66,6 +66,19 @@ pub fn lower(p: &Program) -> Result<Vec<Table>> {
 }
 
 impl Table {
+    /// Standalone const fn: the caller already owns the destination section.
+    pub fn indexed(code: &[Inst], out: &mut [u8], threads: usize) -> Result<()> {
+        ensure!(
+            out.len().is_multiple_of(4) && (1..=MAX_ELEMENTS).contains(&(out.len() / 4)),
+            "invalid index table"
+        );
+        let table = Self::new(code, 0..out.len(), true)?;
+        for (i, word) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *word = (i as u32).to_le_bytes();
+        }
+        table.evaluate_with(out, threads)
+    }
+
     fn new(code: &[Inst], bytes: Range<usize>, index_input: bool) -> Result<Self> {
         use Op::*;
         let frame = code.first().context("empty const fn")?;
@@ -188,12 +201,16 @@ impl Table {
     }
 
     pub fn evaluate(&self, data: &mut [u8], parallel: bool) -> Result<()> {
+        self.evaluate_with(data, if parallel { 4 } else { 1 })
+    }
+
+    fn evaluate_with(&self, data: &mut [u8], threads: usize) -> Result<()> {
         let bytes = &mut data[self.bytes.clone()];
-        if !parallel || bytes.len() < 64 * 1024 {
+        if threads <= 1 || bytes.len() < 64 * 1024 {
             return self.tiles(bytes);
         }
         std::thread::scope(|scope| {
-            let width = bytes.len().div_ceil(4).next_multiple_of(TILE * 4);
+            let width = bytes.len().div_ceil(threads).next_multiple_of(TILE * 4);
             let mut chunks = bytes.chunks_mut(width);
             let first = chunks.next().expect("nonempty table");
             let workers: Vec<_> = chunks
@@ -232,25 +249,29 @@ impl Table {
                     };
                 }
                 macro_rules! arithmetic {
-                    ($wrap:ident, $checked:ident) => {
+                    ($wrap:ident, $overflowing:ident) => {
                         if step.wrap {
                             apply!(u32::$wrap);
                         } else {
+                            // Reduce flags over the tile instead of branching on
+                            // every lane. A fault anywhere still rejects the job.
+                            let mut overflow = false;
                             for j in 0..count {
-                                dst[j] = lhs[j]
-                                    .$checked(rhs[j])
-                                    .context("overflow in constant evaluation")?;
+                                let (value, error) = lhs[j].$overflowing(rhs[j]);
+                                dst[j] = value;
+                                overflow |= error;
                             }
+                            ensure!(!overflow, "overflow in constant evaluation");
                         }
                     };
                 }
                 use Op::*;
                 match step.op {
-                    Add => arithmetic!(wrapping_add, checked_add),
-                    Sub => arithmetic!(wrapping_sub, checked_sub),
-                    Mul => arithmetic!(wrapping_mul, checked_mul),
-                    Shl => arithmetic!(wrapping_shl, checked_shl),
-                    Shr => arithmetic!(wrapping_shr, checked_shr),
+                    Add => arithmetic!(wrapping_add, overflowing_add),
+                    Sub => arithmetic!(wrapping_sub, overflowing_sub),
+                    Mul => arithmetic!(wrapping_mul, overflowing_mul),
+                    Shl => arithmetic!(wrapping_shl, overflowing_shl),
+                    Shr => arithmetic!(wrapping_shr, overflowing_shr),
                     Rol => apply!(u32::rotate_left),
                     Ror => apply!(u32::rotate_right),
                     And => apply!(|x, y| x & y),

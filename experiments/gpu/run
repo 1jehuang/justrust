@@ -6,10 +6,12 @@ export PATH=/usr/bin
 cd -- "$(dirname -- "$0")"
 case ${1:-} in
     warp-verify|warp-bench) [[ $# == 1 ]] || exit 2 ;;
-    warp-build) [[ $# == 2 && $2 =~ ^[1-9][0-9]{0,5}$ && $2 -le 262144 ]] || {
-        echo 'usage: ./run warp-build COUNT < const_fn.rs > function.o' >&2; exit 2; } ;;
+    warp-build|warp-batch) [[ $# == 2 && $2 =~ ^[1-9][0-9]{0,5}$ && $2 -le 262144 ]] || {
+        echo 'usage: ./run warp-build COUNT < const_fn.rs > function.o' >&2
+        echo 'warp-batch COUNT: NUL-separated functions in, (2048+4*COUNT)-byte objects out' >&2
+        exit 2; } ;;
     warp-*) echo 'unknown Warp mode' >&2; exit 2 ;;
-    *) [[ $# == 1 ]] || { echo 'usage: ./run probe|check|cpu|build|bench|shadow|warp-verify|warp-bench|warp-build COUNT' >&2; exit 2; } ;;
+    *) [[ $# == 1 ]] || { echo 'usage: ./run probe|check|cpu|build|bench|shadow|warp-verify|warp-bench|warp-build COUNT|warp-batch COUNT' >&2; exit 2; } ;;
 esac
 if [[ $1 == warp-* ]]; then
     # launch.py holds the same render lock through the entire OpenCL run.
