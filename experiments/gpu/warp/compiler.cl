@@ -18,15 +18,19 @@ kernel void compile_batch(global const Request *batch, uint width, uint tile_siz
     const uint size = min(tile_size, width - first);
     global const Request *req = batch + job;
     global uint *obj = output + 4*get_num_groups(0) + job*(512+width);
-    local uint ir[2*MAX_OPS], tape[256+32+16+2*(MAX_OPS+1)];
+    // Only the stack owner reads the lexed source. After parsing that same
+    // lane reuses its storage for the evaluator and publishes it at a barrier.
+    local union { wfr_lexed lex; uint tape[256+32+16+2*(MAX_OPS+1)]; } scratch;
+    local uint ir[2*MAX_OPS];
     local uint status, overflow, count;
 
     if (!first) for (uint j = lane; j < 512; j += lanes) obj[j] = 0;
-    barrier(CLK_GLOBAL_MEM_FENCE);
+    wfr_lex(req->text, req->len, &scratch.lex);
+    barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
     if (lane == 0) {
         uint name = 0;
-        count = compile_fn(req->text, req->len, ir, &name);
-        uint bytes = lower(ir, count, tape);
+        count = compile_fn(&scratch.lex, req->len, ir, &name);
+        uint bytes = lower(ir, count, scratch.tape);
         status = !count ? 1u : !bytes ? 2u : bytes > 2048u - 768u ? 3u : 0u;
         overflow = 0;
         if (!status && !first) {
@@ -49,7 +53,7 @@ kernel void compile_batch(global const Request *batch, uint width, uint tile_siz
             if (next.x != remaining - take || next.y != fuel - take) break;
             uint start = first + size - remaining;
             for (uint j = lane; j < take; j += lanes) {
-                obj[512 + start + j] = evaluate(tape, start + j, &fault);
+                obj[512 + start + j] = evaluate(scratch.tape, start + j, &fault);
             }
             remaining = next.x;
             fuel = next.y;

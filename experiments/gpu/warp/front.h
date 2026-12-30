@@ -1,53 +1,103 @@
 // One ASCII Rust const fn. Identifier spans pack (byte offset << 4) | length,
-// never a hash. One lane owns the parse. No recursive calls or heap allocation.
+// never a hash. Cooperative lexing, one stack owner. No recursion or heap.
 enum {
-    wfr_id = 256, wfr_num, wfr_shl, wfr_shr, wfr_arrow, wfr_eof, wfr_bad,
+    wfr_punct = 255, wfr_id, wfr_num, wfr_shl, wfr_shr, wfr_arrow, wfr_eof, wfr_bad, wfr_gap,
     wfr_stmt, wfr_operand, wfr_infix
 };
 typedef struct { uint pos, arg; } wfr_cursor;
+typedef struct { uchar text[1024]; ushort heads[1024]; } wfr_lexed;
 
 static inline uint wfr_alpha(uint c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
 }
 
-static inline uint wfr_next(global const uchar *src, uint len, wfr_cursor *cur) {
+static inline uint wfr_word(uint c) { return wfr_alpha(c) || (c >= '0' && c <= '9'); }
+static inline uint wfr_space(uint c) { return c == ' ' || (c >= 9u && c <= 13u); }
+
+static inline uint wfr_number(global const uchar *src, uint i, uint end, uint *value) {
+    if (end - i >= 3 && src[end-3] == 'u' && src[end-2] == '3' && src[end-1] == '2') end -= 3;
+    uint base = 10, v = 0, seen = 0;
+    if (end - i >= 2 && src[i] == '0') {
+        uint prefix = src[i+1];
+        base = prefix == 'x' ? 16u : prefix == 'o' ? 8u : prefix == 'b' ? 2u : 10u;
+        if (base != 10) i += 2;
+    }
+    for (; i < end; ++i) {
+        uint c = src[i], lower = c | 32u;
+        if (c == '_') continue;
+        uint d = c >= '0' && c <= '9' ? c - '0' :
+                 lower >= 'a' && lower <= 'f' ? 10u + lower - 'a' : 16u;
+        if (d >= base || mul_hi(v, base) || v * base > 0xffffffffu - d) return 0;
+        v = v * base + d;
+        seen = 1;
+    }
+    *value = v;
+    return seen;
+}
+
+// A run is scanned only by the lane owning its first byte, even across
+// workgroup stripes. Each head packs a token class and an exclusive end.
+// The parser follows those links, so no atomic token queue or sort is needed.
+static inline void wfr_lex(global const uchar *src, uint len, local wfr_lexed *lex) {
+    if (len > 1024u) return;
+    for (uint i = get_local_id(0); i < len; i += get_local_size(0)) {
+        uint c = src[i], prev = i ? src[i-1] : 0, end = i + 1, tok = wfr_punct;
+        lex->text[i] = c;
+        if (wfr_space(c)) {
+            if (wfr_space(prev)) continue;
+            while (end < len && wfr_space(src[end])) ++end;
+            tok = wfr_gap;
+        } else if (wfr_word(c)) {
+            if (wfr_word(prev)) continue;
+            while (end < len && wfr_word(src[end])) ++end;
+            tok = wfr_id;
+            if (!wfr_alpha(c)) {
+                // A one- or two-byte literal fits in a byte. Longer values
+                // own at least two unused continuation heads. No other lane
+                // writes those heads, and name comparisons only read names.
+                uint value = 0;
+                tok = wfr_number(src, i, end, &value) ? wfr_num : wfr_bad;
+                if (end - i <= 2) lex->text[i] = (uchar)value;
+                else {
+                    lex->heads[i+1] = (ushort)value;
+                    lex->heads[i+2] = (ushort)(value >> 16);
+                }
+            }
+        } else if (end < len) {
+            uint next = src[end];
+            if (c == '-' && next == '>') tok = wfr_arrow;
+            else if (c == '<' && next == '<') tok = wfr_shl;
+            else if (c == '>' && next == '>') tok = wfr_shr;
+            if (tok != wfr_punct) ++end;
+        }
+        lex->heads[i] = (ushort)(((tok - wfr_punct) << 11) | end);
+    }
+}
+
+static inline uint wfr_next(local const wfr_lexed *lex, uint len, wfr_cursor *cur) {
     uint i = cur->pos;
-    for (; i < len; ++i) {
-        uint c = src[i];
-        if (c != ' ' && (c < 9u || c > 13u)) break;
-    }
     if (i == len) return wfr_eof;
-    uint start = i, tok = src[i++];
-    if (wfr_alpha(tok)) {
-        for (; i < len; ++i) {
-            uint c = src[i];
-            if (!wfr_alpha(c) && (c < '0' || c > '9')) break;
-            if (i - start >= 15u) return wfr_bad;
-        }
-        cur->arg = (start << 4) | (i - start);
-        tok = wfr_id;
-    } else if (tok >= '0' && tok <= '9') {
-        uint v = tok - '0';
-        for (; i < len && src[i] >= '0' && src[i] <= '9'; ++i) {
-            uint d = src[i] - '0';
-            if (v > 429496729u || (v == 429496729u && d > 5u)) return wfr_bad;
-            v = 10u * v + d;
-        }
-        cur->arg = v;
-        tok = wfr_num;
-    } else if (i < len) {
-        uint c = src[i];
-        if (tok == '-' && c == '>') tok = wfr_arrow;
-        else if (tok == '<' && c == '<') tok = wfr_shl;
-        else if (tok == '>' && c == '>') tok = wfr_shr;
-        if (tok >= 256u) ++i;
+    uint head = lex->heads[i];
+    if ((head >> 11) == wfr_gap - wfr_punct) {
+        i = head & 2047u;
+        if (i == len) return wfr_eof;
+        head = lex->heads[i];
     }
-    cur->pos = i;
+    uint end = head & 2047u, tok = wfr_punct + (head >> 11);
+    cur->pos = end;
+    if (tok == wfr_punct) return lex->text[i];
+    if (tok == wfr_id) {
+        if (end - i > 15u) return wfr_bad;
+        cur->arg = (i << 4) | (end - i);
+    } else if (tok == wfr_num) {
+        cur->arg = end - i <= 2 ? lex->text[i] :
+                   (uint)lex->heads[i+1] | ((uint)lex->heads[i+2] << 16);
+    }
     return tok;
 }
 
 // The supplied string contains adjacent words of the same width.
-static inline uint wfr_member(global const uchar *src, uint span,
+static inline uint wfr_member(local const uchar *src, uint span,
                               constant const char *words, uint size) {
     uint n = span & 15u;
     for (uint i = 0u; n && i + n <= size; i += n) {
@@ -60,7 +110,7 @@ static inline uint wfr_member(global const uchar *src, uint span,
 
 // Strict and reserved Rust keywords through edition 2024. Only declarations
 // need this check: all expression names must resolve to a declaration.
-static inline uint wfr_name_ok(global const uchar *src, uint span) {
+static inline uint wfr_name_ok(local const uchar *src, uint span) {
 #define WFR_IN(words) wfr_member(src, span, words, sizeof(words) - 1u)
     switch (span & 15u) {
     case 1: return src[span >> 4] != '_';
@@ -77,7 +127,7 @@ static inline uint wfr_name_ok(global const uchar *src, uint span) {
 #undef WFR_IN
 }
 
-static inline uint wfr_same(global const uchar *src, uint a, uint b) {
+static inline uint wfr_same(local const uchar *src, uint a, uint b) {
     uint n = a & 15u;
     if (n != (b & 15u)) return 0u;
     for (uint i = 0u; i < n; ++i)
@@ -103,11 +153,12 @@ static inline uint wfr_binary(uint tok) {
 // Only the first 2 * count words are output. The unused tail serves as a
 // backward-growing shunting-yard stack of (operator, depth). Each pending
 // operator will emit one instruction, so count <= top <= MAX_OPS.
-static inline uint compile_fn(global const uchar *src, uint len, local uint *ir, uint *name) {
+static inline uint compile_fn(local const wfr_lexed *lex, uint len, local uint *ir, uint *name) {
     if (len == 0u || len > 1024u) return 0u;
+    local const uchar *src = lex->text;
     wfr_cursor cur = {0u, 0u};
     ushort names[32];
-#define WFR_NEXT() wfr_next(src, len, &cur)
+#define WFR_NEXT() wfr_next(lex, len, &cur)
 #define WFR_IS(s) ((cur.arg & 15u) == sizeof(s) - 1u && wfr_member(src, cur.arg, s, sizeof(s) - 1u))
     if (WFR_NEXT() != wfr_id || !WFR_IS("const") ||
         WFR_NEXT() != wfr_id || !WFR_IS("fn") ||
@@ -128,7 +179,12 @@ static inline uint compile_fn(global const uchar *src, uint len, local uint *ir,
             if (tok == wfr_id && WFR_IS("let")) {
                 if (slots >= 32u || WFR_NEXT() != wfr_id || !wfr_name_ok(src, cur.arg)) return 0u;
                 binding = cur.arg;
-                if (WFR_NEXT() != '=') return 0u;
+                tok = WFR_NEXT();
+                if (tok == ':') {
+                    if (WFR_NEXT() != wfr_id || !WFR_IS("u32")) return 0u;
+                    tok = WFR_NEXT();
+                }
+                if (tok != '=') return 0u;
                 continue;
             }
         }

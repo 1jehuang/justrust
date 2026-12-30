@@ -21,6 +21,9 @@ def expressions():
     yield 'i', lambda i: i
     yield '0', lambda i: 0
     yield '4294967295-i', lambda i: MAX - i
+    yield 'let mask: u32 = 0xFFFF_ffff_u32; mask-i', lambda i: MAX - i
+    yield '(i&0o7_7)<<0b10u32|1u32', lambda i: (i % 64) * 4 + 1
+    yield 'i+4_294_966_271u32', lambda i: MAX - 1024 + i
     yield 'i*i+3*i+7', lambda i: i * (i + 3) + 7
     yield 'i*17-i-i*3', lambda i: 13 * i
     yield 'i<<7>>3', lambda i: 16 * i
@@ -44,6 +47,11 @@ def expressions():
 def valid(n):
     for body, result in expressions():
         yield source(body), b''.join(pack('<I', result(i)) for i in range(n))
+    # Cross every 64-lane boundary with names, punctuation, short and long
+    # numbers. Each job has a different table, even at the same input.
+    for pad in range(64):
+        body = f'let field_123456789:u32=i+{pad:02};\n(field_123456789<<1)^0xAB_CD_EFu32'
+        yield b' ' * pad + source(body), b''.join(pack('<I', 2*(i+pad) ^ 0xabcdef) for i in range(n))
 
 
 def invalid():
@@ -59,7 +67,9 @@ def invalid():
     for name in ('_', 'as', 'gen', 'Self', 'async', 'return', 'virtual', 'continue', 'a' * 16):
         yield source(f'let {name}=i;{name}')
     for body in ('', 'i;', 'i+', 'i i', '(i', 'i)', '()', '-i', 'i/2', 'i%2', 'i&&i',
-                 'let a=i a', 'let a=;a', 'let a=i;', 'let a=a+1;a', 'j', 'i+1u32', '0xff',
+                 'let a=i a', 'let a=;a', 'let a=i;', 'let a=a+1;a', 'j', 'i+1u64', '0xffi32',
+                 '0x', '0b2', '0o8', '0x_u32', '0b__', '1u32u32', '1_u8', '0x1_0000_0000',
+                 '4_294_967_296u32', 'let x:u64=i;i', 'let x:=1;i', '1_2abc', '7i',
                  '4294967296', 'let i=i+1;' * 32 + 'i', stack(17), 'i+' * 96 + 'i',
                  '4294967295+1', 'i-1', 'i<<32', 'i>>32', 'let dead=63-i;i',
                  # These first fail at input 64, including an intermediate overflow.

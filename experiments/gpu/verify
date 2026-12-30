@@ -119,9 +119,9 @@ def warp():
         a = ((i ^ 61440) | 1) * 17 + 64 - i % 64
         return (~((a << 3) ^ (a >> 7))) & 0xffffffff
     warp_case(b'''const fn invert(x:u32)->u32 {
-        let a = ((x ^ 61440) | 1) * 17 + 64;
-        let a = a - (x & 63);
-        !((a << 3) ^ (a >> 7))
+        let a: u32 = ((x ^ 0xF0_00u32) | 1) * 17 + 64;
+        let a = a - (x & 0o77);
+        !((a << 0b11) ^ (a >> 7u32))
     }''', b'invert', 1025, invert)
     batch = b'\0'.join(f'const fn f{k}(x:u32)->u32 {{ x+{k} }}'.encode() for k in range(7))
     objects = run([ROOT / 'run', 'warp-batch', '65'], input=batch, stdout=PIPE,
