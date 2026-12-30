@@ -4,7 +4,19 @@
 set -euo pipefail
 export PATH=/usr/bin
 cd -- "$(dirname -- "$0")"
-[[ $# == 1 ]] || { echo 'usage: ./run probe|check|cpu|build|bench|shadow < file.rs' >&2; exit 2; }
+case ${1:-} in
+    warp-verify|warp-bench) [[ $# == 1 ]] || exit 2 ;;
+    warp-build) [[ $# == 2 && $2 =~ ^[1-9][0-9]{0,5}$ && $2 -le 262144 ]] || {
+        echo 'usage: ./run warp-build COUNT < const_fn.rs > function.o' >&2; exit 2; } ;;
+    warp-*) echo 'unknown Warp mode' >&2; exit 2 ;;
+    *) [[ $# == 1 ]] || { echo 'usage: ./run probe|check|cpu|build|bench|shadow|warp-verify|warp-bench|warp-build COUNT' >&2; exit 2; } ;;
+esac
+if [[ $1 == warp-* ]]; then
+    # launch.py holds the same render lock through the entire OpenCL run.
+    # Only use locally cached wheels. No package downloads or builds.
+    exec timeout -k 1s 220s "$HOME/.local/bin/uv" run --no-config --offline --no-build \
+        --python 3.12 --script warp/launch.py "$@"
+fi
 device=()
 case $1 in
     check|cpu) ;;

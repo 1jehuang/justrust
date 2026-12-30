@@ -15,6 +15,23 @@ const MAX_DEPTH: usize = 48;
 const MAX_LOCALS: u32 = 1024;
 const MAX_ARGS: usize = 128;
 
+/// Independent input to the Warp oracle: no GPU tokens, IR, names or offsets.
+pub fn leaf(source: &str) -> Result<(&str, Program)> {
+    ensure!(source.len() <= 1024, "Warp source exceeds 1024 bytes");
+    let mut p = Parser {
+        tokens: lex(source)?,
+        ..Parser::default()
+    };
+    p.expect("const")?;
+    p.expect("fn")?;
+    let name = p.ident()?;
+    let item = p.signature(name, true)?;
+    p.items.insert(name, item);
+    ensure!(p.peek().is_empty(), "expected one const fn");
+    p.bodies(0)?;
+    Ok((name, p.out))
+}
+
 pub fn parse(source: &str) -> Result<Program> {
     ensure!(source.len() <= MAX_SOURCE, "source too large");
     let mut p = Parser {
@@ -265,6 +282,10 @@ impl<'s> Parser<'s> {
             self.pos = pos;
             self.table()?;
         }
+        self.bodies(main)
+    }
+
+    fn bodies(&mut self, main: usize) -> Result<()> {
         for id in 0..self.functions.len() {
             self.current = id;
             self.slots = 0;

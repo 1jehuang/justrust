@@ -4,12 +4,19 @@
 Build with `justrust build --remote --locked --release`, then `./verify`.
 `justrust build --remote --locked --release --example palette` builds the
 ordinary Rust oracle. Its stdout is pinned here so this test needs no rustc.
+
+`./verify warp` additionally needs ~/form-lang with experiments/warp, uv's
+offline Python 3.12 wheels from warp/launch.py and the Intel OpenCL ICD.
+`./run warp-build 4096 < leaf.rs > leaf.o` exports an ELF64 relocatable
+object for one const fn f(x: u32) -> u32. Symbols: f (SysV), f_table (u32[]).
 """
 from pathlib import Path
 from subprocess import run, PIPE, DEVNULL
 from tempfile import TemporaryDirectory
 import fcntl
 import os
+import struct
+import sys
 
 ROOT = Path(__file__).resolve().parent
 
@@ -29,11 +36,16 @@ def case(name, source, expected, status=0):
     gpu = compile_source('build', source)
     if cpu != gpu or not gpu.startswith(b'\x7fELF'):
         raise RuntimeError(f'{name}: ELF mismatch')
+    execute(gpu, expected, status)
+    print(f'{name}: {len(gpu)} identical ELF bytes, exit {status}, stdout matched')
+
+
+def execute(image, expected, status):
     # Even trusted test outputs run outside the GPU sandbox. No driver, GPU,
     # /proc, libraries, environment, writable host path or network is exposed.
     with TemporaryDirectory(dir=os.environ.get('JCODE_SCRATCH_DIR')) as tmp:
         binary = Path(tmp) / 'program'
-        binary.write_bytes(gpu)
+        binary.write_bytes(image)
         binary.chmod(0o500)
         proc = run(['/usr/bin/timeout', '-k', '1s', '4s', '/usr/bin/prlimit',
                     '--cpu=2', '--as=67108864', '--core=0', '--fsize=65536', '--nofile=32', '--',
@@ -42,8 +54,7 @@ def case(name, source, expected, status=0):
                     '--ro-bind', binary, '/program', '--remount-ro', '/', '--', '/program'],
                    stdin=DEVNULL, stdout=PIPE, timeout=6)
     if (proc.returncode, proc.stdout) != (status, expected):
-        raise RuntimeError(f'{name}: {proc.returncode}, {proc.stdout!r}')
-    print(f'{name}: {len(gpu)} identical ELF bytes, exit {status}, stdout matched')
+        raise RuntimeError(f'native test failed: {proc.returncode}, {proc.stdout!r}')
 
 
 def palette(index):
@@ -56,7 +67,69 @@ def palette(index):
     return sum(((3 * c + y) >> 2) << shift for c, shift in zip((r, g, b), (16, 8, 0)))
 
 
+def warp_case(source, name, n, oracle):
+    obj = run([ROOT / 'run', 'warp-build', str(n)], input=source, stdout=PIPE,
+              check=True, timeout=225).stdout
+    if (len(obj) != 2048 + 4*n or obj[:7] != b'\x7fELF\x02\x01\x01'
+            or obj[16:20] != b'\x01\x00\x3e\x00'
+            or name + b'\0' + name + b'_table\0' not in obj[448:576]):
+        raise RuntimeError('bad Warp object')
+    for i, (value,) in enumerate(struct.iter_unpack('<I', obj[2048:])):
+        if value != oracle(i):
+            raise RuntimeError(f'wrong {name!r} value at {i}')
+    # Fixed test linker for these two trusted functions only. RX code and
+    # read-only data occupy separate pages. Test every result using SysV:
+    # for (ebx=0; ebx<n; ++ebx) if (f(ebx)!=table[ebx]) exit(1); exit(0).
+    base = 0x400000
+    exe = bytearray(4096) + obj[2048:]
+    struct.pack_into('<16sHHIQQQIHHHHHH', exe, 0, obj[:16], 2, 62, 1,
+                     base+256, 64, 0, 0, 64, 56, 3, 0, 0, 0)
+    for i, (kind, flags, pos, size) in enumerate([(1, 5, 0, 2048), (1, 4, 4096, 4*n),
+                                                  (0x6474e551, 6, 0, 0)]):
+        struct.pack_into('<IIQQQQQQ', exe, 64+56*i, kind, flags, pos,
+                         base+pos, base+pos, size, size, 4096)
+    loop = (bytes.fromhex('31 db 89 df e8') + struct.pack('<i', 768-265)
+            + bytes.fromhex('3b 04 9d 00 10 40 00 75 0e ff c3 81 fb') + struct.pack('<I', n)
+            + bytes.fromhex('72 e6 31 ff eb 05 bf 01 00 00 00 b8 3c 00 00 00 0f 05'))
+    exe[256:256+len(loop)] = loop
+    exe[768:2048] = obj[768:2048]
+    execute(exe, b'', 0)
+    exe[-1] ^= 1  # Negative control: the last comparison must be reached.
+    execute(exe, b'', 1)
+    print(f'{name.decode()}: {n} native calls matched the table and scalar oracle')
+
+
+def warp():
+    with (ROOT / 'run').open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        busy = run([ROOT / 'run', 'warp-bench'], stdin=DEVNULL, stdout=PIPE, timeout=6)
+        if busy.returncode != 75 or busy.stdout:
+            raise RuntimeError('concurrent OpenCL job was not refused')
+    run([ROOT / 'run', 'warp-verify'], stdin=DEVNULL, check=True, timeout=225)
+    sample = (ROOT / 'examples/palette.rs').read_bytes()
+    start = sample.index(b'const fn color(')
+    warp_case(sample[start:sample.index(b'\n}', start)+2], b'color', 262144, palette)
+    def invert(i):
+        a = ((i ^ 61440) | 1) * 17 + 64 - i % 64
+        return (~((a << 3) ^ (a >> 7))) & 0xffffffff
+    warp_case(b'''const fn invert(x:u32)->u32 {
+        let a = ((x ^ 61440) | 1) * 17 + 64;
+        let a = a - (x & 63);
+        !((a << 3) ^ (a >> 7))
+    }''', b'invert', 1025, invert)
+    for src in [b'const fn f(i:u32)->u32 { 1023-i }', b' ' * 1025]:
+        rejected = run([ROOT / 'run', 'warp-build', '1025'], input=src,
+                       stdout=PIPE, stderr=PIPE, timeout=225)
+        if rejected.returncode != 1 or rejected.stdout:
+            raise RuntimeError('invalid input produced Warp output')
+
+
 if __name__ == '__main__':
+    if sys.argv[1:] == ['warp']:
+        warp()
+        sys.exit(0)
+    if len(sys.argv) != 1:
+        sys.exit('usage: ./verify [warp]')
     direct = run([ROOT / 'target/release/jr-gpu', 'probe'], stdout=PIPE, stderr=PIPE, timeout=5)
     if direct.returncode != 1 or b'isolated hardware runner' not in direct.stderr:
         raise RuntimeError('unwrapped hardware probe was not refused')

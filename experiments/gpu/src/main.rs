@@ -9,6 +9,7 @@ mod front;
 mod gpu;
 mod ir;
 mod native;
+mod warp;
 
 use anyhow::{Context, Result, bail, ensure};
 use const_eval::Table;
@@ -108,6 +109,9 @@ fn probe(gpu: &mut Gpu) -> Result<()> {
 }
 
 fn run(mode: &str) -> Result<()> {
+    if mode == "warp-reference" {
+        return warp::reference();
+    }
     if mode == "probe" {
         return probe(&mut Gpu::open()?);
     }
