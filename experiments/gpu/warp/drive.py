@@ -2,6 +2,7 @@
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryFile
+import mmap
 import struct
 import subprocess as sp
 import sys
@@ -63,14 +64,15 @@ class Batch:
         # touching the payload. The source is never a CL string or an option.
         self.request = b''.join(struct.pack('<III1024s', len(s), self.fuel, quantum, s) for s in sources)
         self.reply = np.empty(16*self.groups + self.jobs*self.stride, np.uint8)
-        self.control = np.empty(self.jobs*self.stride, np.uint8)
         self.src = cl.Buffer(engine.ctx, cl.mem_flags.READ_ONLY, len(self.request))
         self.dst = cl.Buffer(engine.ctx, cl.mem_flags.WRITE_ONLY, self.reply.size)
 
-    def gpu(self):
+    def poison(self):
         # Poison between trials so an incomplete kernel cannot reuse a valid
         # image. This test-only fill is outside the compiler timings.
         cl.enqueue_fill_buffer(self.e.q, self.dst, np.uint8(0xa5), 0, self.reply.size).wait()
+
+    def gpu(self):
         begin = clock()
         cl.enqueue_copy(self.e.q, self.src, self.request, is_blocking=True)
         placed = clock()
@@ -82,7 +84,6 @@ class Batch:
         copied = clock()
         self.times = dict(device=event.profile.end-event.profile.start,
                           resident=done-placed, transfers_included=copied-begin)
-        self.started = begin
         self.status = self.reply[:16*self.groups].view('<u4').reshape(-1, 4)
         self.objects = memoryview(self.reply)[16*self.groups:]
 
@@ -100,29 +101,41 @@ class Batch:
                 or np.any(states[:, :, 3] != (counts + self.quantum - 1) // self.quantum)):
             raise ValueError('inconsistent workgroup accounting')
 
-    def reference(self, team):
+    def reference(self, team, *, dispatch=False):
         # No candidate bytes, tokens, names or offsets are sent to this process.
-        # Anonymous files live on the jail's private, bounded tmpfs. Avoid
-        # multi-MiB pipe traffic and Python per-byte comparisons.
+        # Anonymous files live on the jail's private, bounded tmpfs. The CPU
+        # can start immediately, without waiting for any OpenCL result.
         with TemporaryFile() as src, TemporaryFile() as dst:
             src.write(struct.pack('<II', self.width, team))
             src.write(self.request)
             src.seek(0)
-            sp.run(['/jr-gpu', 'warp-reference'], timeout=5, stdin=src, stdout=dst,
-                   stderr=sp.PIPE, check=True)
-            dst.seek(0)
-            elapsed, = struct.unpack('<Q', dst.read(8))
-            if dst.readinto(self.control) != self.control.size or dst.read(1):
+            with sp.Popen(['/jr-gpu', 'warp-reference'], stdin=src, stdout=dst,
+                          stderr=sp.PIPE) as cpu:
+                try:
+                    if dispatch:
+                        self.gpu()
+                        self.complete()
+                    cpu.communicate(timeout=5)
+                except BaseException:
+                    cpu.kill()
+                    raise
+                if cpu.returncode:
+                    raise ValueError('CPU reference refused the batch')
+            if dst.seek(0, 2) != 8 + len(self.objects):
                 raise ValueError('invalid reference size')
-        if not np.array_equal(self.control, np.frombuffer(self.objects, dtype=np.uint8)):
-            raise ValueError('Warp object mismatch, refusing output')
-        return elapsed
+            # Compare every word including ELF metadata and padding. Object
+            # sizes are multiples of four, even for odd-sized tables.
+            with mmap.mmap(dst.fileno(), 0, access=mmap.ACCESS_READ) as control:
+                if not np.array_equal(np.frombuffer(control, '<u4', offset=8),
+                                      np.frombuffer(self.objects, '<u4')):
+                    raise ValueError('Warp object mismatch, refusing output')
+                return struct.unpack_from('<Q', control)[0]
 
     def checked(self):
-        self.gpu()
-        self.complete()
-        self.times['cpu4'] = self.reference(4)
-        self.times['checked_wall'] = clock() - self.started
+        self.poison()
+        begin = clock()
+        self.reference(4, dispatch=True)
+        self.times['checked_wall'] = clock() - begin
         return self.objects
 
 
@@ -145,11 +158,21 @@ def verify(engine):
         data[offset] ^= 1
         try:
             trial.reference(1)
-        except ValueError:
-            pass
+        except ValueError as error:
+            if 'object mismatch' not in str(error):
+                raise
         else:
             raise RuntimeError('changed object accepted')
         data[offset] ^= 1
+    # Even a complete GPU result is unusable if the independent compiler
+    # fails. Request an unsupported CPU worker count to force this branch.
+    try:
+        trial.reference(0, dispatch=True)
+    except ValueError as error:
+        if 'CPU reference refused' not in str(error):
+            raise
+    else:
+        raise RuntimeError('accepted missing CPU reference')
     invalid = list(cases.invalid())
     bad = Batch(engine, invalid, 65)
     bad.gpu()
@@ -188,7 +211,9 @@ def verify(engine):
 
 def bench(engine):
     print(f'OpenCL setup_us={engine.setup_ns/1000:.2f} (excludes process and Form setup)')
-    for jobs, width in [(1, 4096), (1, 65536), (1, 262144), (256, 1024), (1024, 256)]:
+    # The final workload minimizes table evaluation, retaining the full
+    # source, object and x86 work for each of 1024 different functions.
+    for jobs, width in [(1, 4096), (1, 65536), (1, 262144), (256, 1024), (1024, 256), (1024, 1)]:
         # Vary real instructions and names, not just whitespace or object slots.
         src = palette()
         sources = [src] if jobs == 1 else [
@@ -197,13 +222,21 @@ def bench(engine):
         batch = Batch(engine, sources, width)
         samples = []
         for i in range(11):
+            # Standalone timings must not include contention from the other
+            # compiler. Validate this extra GPU run against all three teams.
+            batch.poison()
+            batch.gpu()
+            batch.complete()
+            times = batch.times
+            teams = (1, 4, 16)
+            for team in teams[i%3:] + teams[:i%3]:
+                times[f'cpu{team}'] = batch.reference(team)
             batch.checked()
-            for team in ((1, 16) if i%2 else (16, 1)):
-                batch.times[f'cpu{team}'] = batch.reference(team)
+            times['checked_wall'] = batch.times['checked_wall']
             if i >= 2:
-                samples.append(batch.times)
+                samples.append(times)
         print(f'jobs={jobs} entries_each={width} groups={batch.groups} n=9 us (median/min/max)')
-        for path in samples[0]:
+        for path in ('device', 'resident', 'transfers_included', 'cpu1', 'cpu4', 'cpu16', 'checked_wall'):
             ts = [s[path]/1000 for s in samples]
             print(f'  {path}: {median(ts):.2f}/{min(ts):.2f}/{max(ts):.2f}')
 
