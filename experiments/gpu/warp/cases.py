@@ -36,6 +36,7 @@ def expressions():
     yield 'let i=i+1;' * 31 + 'i', lambda i: i + 31
     yield stack(16), lambda i: 16 * i
     yield '!(' + 'i+' * 95 + 'i)', lambda i: MAX - 96 * i  # 192 ops
+    yield '!(' + '1*' * 95 + '1)', lambda i: MAX - 1  # 1168 bytes of x86
     body = 'let _id123456789012=i;_id123456789012^4294967295'
     yield body.rjust(1024 - len(source(''))), lambda i: MAX - i
 

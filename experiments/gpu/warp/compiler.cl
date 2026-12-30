@@ -4,8 +4,8 @@
 #define MAX_OPS 192u
 enum { IMM=1, LOAD, STORE, ADD, SUB, MUL, AND, OR, XOR, SHL, SHR, NOT };
 #include "front.h"
-#include "regs.h"
 #include "native.h"
+#include "regs.h"
 #include "slice.h"
 
 typedef struct { uint len, fuel, quantum; uchar text[1024]; } Request;
@@ -19,21 +19,23 @@ kernel void compile_batch(global const Request *batch, uint width, uint tile_siz
     global const Request *req = batch + job;
     global uint *obj = output + 4*get_num_groups(0) + job*(512+width);
     local uint ir[2*MAX_OPS], tape[256+32+16+2*(MAX_OPS+1)];
-    local uint status, overflow;
+    local uint status, overflow, count;
 
     if (!first) for (uint j = lane; j < 512; j += lanes) obj[j] = 0;
     barrier(CLK_GLOBAL_MEM_FENCE);
     if (lane == 0) {
-        uint name = 0, count = compile_fn(req->text, req->len, ir, &name);
-        status = !count ? 1u : !lower(ir, count, tape) ? 2u : 0u;
+        uint name = 0;
+        count = compile_fn(req->text, req->len, ir, &name);
+        uint bytes = lower(ir, count, tape);
+        status = !count ? 1u : !bytes ? 2u : bytes > 2048u - 768u ? 3u : 0u;
         overflow = 0;
         if (!status && !first) {
-            uint bytes = emit_x64(ir, count, (global uchar *)obj + 768);
-            if (bytes) object(obj, req->text, name, bytes, width);
-            else status = 3;
+            x64_frame((global uchar *)obj + 768, bytes);
+            object(obj, req->text, name, bytes, width);
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
+    if (!status && !first) emit_x64(ir, count, (global uchar *)obj + 768);
 
     // Every lane advances the same small scheduler state. CHARGE: one
     // credit per table entry. A depleted or incomplete tile is not an object.

@@ -1,34 +1,27 @@
-// SysV x86-64: uint f(uint). Validate before writing. Slots [0,fresh) are
-// initialized locals. The 16-entry operand stack grows below the 128B frame.
-static inline uint emit_x64(local const uint *ir, uint count, global uchar *out) {
-    if (!count || count > MAX_OPS) return 0;
-    uint depth = 0, fresh = 1;
-    for (uint i = 0; i < count; ++i) {
-        uint op = ir[2*i], arg = ir[2*i+1];
-        if (op == IMM || op == LOAD) {
-            if (depth == 16 || (op == LOAD && arg >= fresh)) return 0;
-            ++depth;
-        } else if (op == STORE) {
-            if (!depth || fresh == 32 || arg != fresh) return 0;
-            ++fresh;
-            --depth;
-        } else {
-            if (op < ADD || op > NOT || arg || depth < (op == NOT ? 1u : 2u)) return 0;
-            if (op != NOT) --depth;
-        }
-    }
-    if (depth != 1) return 0;
+// SysV x86-64: uint f(uint). 13 + 6 * MAX_OPS + 5 <= 1170 bytes.
+enum { X64_ENTER = 13, X64_RET = 5 };
+static inline uint x64_size(uint op) {
+    return op == IMM || op == MUL ? 6u : op == LOAD || op == STORE || op == NOT ? 4u : 5u;
+}
 
-    // 13-byte prologue + <=6 bytes per op + 5-byte return <=1170 bytes.
-    // RDX = entry RSP. Slot j is [rdx-128+4*j], encoded with signed disp8.
+// RDX = entry RSP. Slot j is [rdx-128+4*j], encoded with signed disp8.
+static inline void x64_frame(global uchar *out, uint bytes) {
     uint n = 0;
     out[n++] = 0x48; out[n++] = 0x89; out[n++] = 0xe2;  // mov rdx,rsp
     out[n++] = 0x48; out[n++] = 0x81; out[n++] = 0xec;  // sub rsp,128
     out[n++] = 0x80; out[n++] = 0; out[n++] = 0; out[n++] = 0;
     out[n++] = 0x89; out[n++] = 0x7a; out[n++] = 0x80;  // [rdx-128] = edi
+    n = bytes - X64_RET;
+    out[n++] = 0x58;
+    out[n++] = 0x48; out[n++] = 0x89; out[n++] = 0xd4;  // mov rsp,rdx
+    out[n++] = 0xc3;
+}
 
-    for (uint i = 0; i < count; ++i) {
-        uint op = ir[2*i], arg = ir[2*i+1];
+// Only after lower() has validated the entire stack and frame. Each lane
+// owns disjoint byte ranges, even when instructions straddle word boundaries.
+static inline void emit_x64(local const uint *ir, uint count, global uchar *out) {
+    for (uint i = get_local_id(0); i < count; i += get_local_size(0)) {
+        uint w = ir[2*i], op = w & 255u, n = w >> 8, arg = ir[2*i+1];
         if (op == IMM) {
             out[n++] = 0xb8;  // mov eax,imm32
             for (uint b = 0; b < 32; b += 8) out[n++] = (uchar)(arg >> b);
@@ -55,10 +48,6 @@ static inline uint emit_x64(local const uint *ir, uint count, global uchar *out)
         }
         out[n++] = 0x50;  // push rax, zero-extended u32
     }
-    out[n++] = 0x58;
-    out[n++] = 0x48; out[n++] = 0x89; out[n++] = 0xd4;  // mov rsp,rdx
-    out[n++] = 0xc3;
-    return n;
 }
 
 // Each actor owns a disjoint, zeroed 2048-byte prefix. All offsets and

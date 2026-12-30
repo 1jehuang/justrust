@@ -1,10 +1,12 @@
 // One lowering lane. 256 words of code/literals, then 434 scratch words.
-// Return 1 + arithmetic instruction count, or 0 on invalid IR or pressure.
-static inline uint lower(local const uint *ir, uint count, local uint *tape) {
+// Return the text size, or 0 on invalid IR or pressure. The instruction
+// offsets fit in the unused upper bits of each opcode, not its u32 operand.
+static inline uint lower(local uint *ir, uint count, local uint *tape) {
     if (!count || count > MAX_OPS) return 0;
     local uint *slot = tape + 256, *stack = slot + 32;
     local uint *last = stack + 16, *loc = last + MAX_OPS + 1;
     uint depth = 0, fresh = 1, pool = 256, n = 0;
+    uint bytes = X64_ENTER;
     slot[0] = 0; last[0] = 0; loc[0] = 0; // input
 
     // SSA names are 1-based IR positions. Loads and stores are aliases.
@@ -28,6 +30,8 @@ static inline uint lower(local const uint *ir, uint count, local uint *tape) {
             tape[++n] = op | (i << 8) | (a << 16) | (b << 24);
             stack[depth++] = i;
         }
+        ir[2*i-2] = op | (bytes << 8);
+        bytes += x64_size(op);
     }
     if (depth != 1) return 0;
     last[stack[0]] = count + 1;
@@ -49,7 +53,7 @@ static inline uint lower(local const uint *ir, uint count, local uint *tape) {
         tape[j] = (w & 15) | (dst << 4) | (x << 8) | (y << 16);
     }
     tape[0] = n | (loc[stack[0]] << 8);
-    return n + 1;
+    return bytes + X64_RET;
 }
 
 // Only read a successfully lowered tape after the workgroup barrier.
