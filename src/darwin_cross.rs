@@ -4,6 +4,7 @@
 //! Zig provides Darwin libc. Our independently specified framework subset
 //! supplies only allowlisted imports and declarations, never an Apple SDK.
 mod interfaces;
+mod rustup;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -18,16 +19,27 @@ const LIBS: &[&str] = &["System", "c", "m", "pthread", "dl"];
 
 pub(crate) fn apply(
     cmd: &mut Command,
-    tc: &crate::toolchain::Toolchain,
+    pinned: Option<&crate::toolchain::Toolchain>,
     target: &str,
+    args: &[std::ffi::OsString],
 ) -> Result<()> {
-    let lld = tc
-        .dir
+    let (sysroot, allow_install) = match pinned {
+        Some(tc) => (tc.dir.clone(), true),
+        None => match rustup::sysroot(cmd, target, args)? {
+            Some(selection) => selection,
+            None => return Ok(()),
+        },
+    };
+    let lld = sysroot
         .join("lib/rustlib")
         .join(crate::toolchain::TARGET)
         .join("bin/rust-lld");
-    ensure!(lld.is_file(), "missing Mach-O linker in {}", tc.id);
-    let tools = crate::release_tools::ensure()?;
+    ensure!(
+        lld.is_file(),
+        "missing Mach-O linker in {}",
+        sysroot.display()
+    );
+    let tools = crate::release_tools::ensure_with_install(allow_install)?;
     let zig = tools
         .get(1)
         .context("missing pinned Zig directory")?

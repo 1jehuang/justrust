@@ -510,8 +510,7 @@ fn apply_cross_tools(
     pinned: Option<&crate::toolchain::Toolchain>,
     args: &[OsString],
 ) -> Result<()> {
-    // A system-toolchain opt-out preserves the user's own linker configuration.
-    if !cfg!(target_os = "linux") || pinned.is_none() {
+    if !cfg!(target_os = "linux") {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
@@ -523,16 +522,16 @@ fn apply_cross_tools(
             subcommand(args).as_deref(),
             Some("build" | "check" | "clippy" | "test")
         ) || crate::macos_link::capturing(args))
-        && let Some(tc) = pinned
         && std::env::var_os(crate::route::ON_AGENT).is_some()
     {
-        crate::darwin_cross::apply(cmd, tc, target).map_err(|error| {
+        crate::darwin_cross::apply(cmd, pinned, target, args).map_err(|error| {
             ToolchainRequired(format!("macOS cross tools unavailable: {error:#}"))
         })?;
     }
-    if requested_targets(args, std::env::var_os("CARGO_BUILD_TARGET"))
-        .iter()
-        .any(|target| target.to_str().is_some_and(crate::cross_tools::supported))
+    if pinned.is_some()
+        && requested_targets(args, std::env::var_os("CARGO_BUILD_TARGET"))
+            .iter()
+            .any(|target| target.to_str().is_some_and(crate::cross_tools::supported))
     {
         let root = crate::cross_tools::ensure().map_err(|error| {
             ToolchainRequired(format!("Windows GNU tools unavailable: {error:#}"))
@@ -623,11 +622,26 @@ fn target_has_core(rustc: &Path, target: &OsString) -> bool {
         return false;
     }
     let dir = String::from_utf8_lossy(&output.stdout);
-    std::fs::read_dir(dir.trim()).is_ok_and(|entries| {
+    has_core_in(Path::new(dir.trim()))
+}
+
+pub(crate) fn has_core_in(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
         entries.filter_map(Result::ok).any(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             name.starts_with("libcore-") && (name.ends_with(".rlib") || name.ends_with(".rmeta"))
+        })
+    })
+}
+
+pub(crate) fn builds_std(args: &[OsString]) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|arg| {
+        arg.to_str().is_some_and(|s| {
+            s == "build-std"
+                || s.starts_with("build-std=")
+                || s == "-Zbuild-std"
+                || s.starts_with("-Zbuild-std=")
         })
     })
 }
@@ -638,14 +652,7 @@ fn compatible_toolchain(
 ) -> Result<Option<crate::toolchain::Toolchain>> {
     let Some(tc) = pinned else { return Ok(None) };
     // build-std deliberately builds missing sysroot libraries with nightly.
-    if args.iter().take_while(|a| *a != "--").any(|arg| {
-        arg.to_str().is_some_and(|s| {
-            s == "build-std"
-                || s.starts_with("build-std=")
-                || s == "-Zbuild-std"
-                || s.starts_with("-Zbuild-std=")
-        })
-    }) {
+    if builds_std(args) {
         return Ok(Some(tc));
     }
     let targets = requested_targets(args, std::env::var_os("CARGO_BUILD_TARGET"));

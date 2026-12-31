@@ -246,6 +246,45 @@ pub fn project_pinned(cwd: &Path) -> bool {
     })
 }
 
+/// A rustup file selects a compiler, not an opt-out of the hosted target tools.
+/// An explicit JustRust channel (including `system`) or an invalid config wins.
+#[cfg(target_os = "linux")]
+pub(crate) fn rustup_project(cwd: &Path, rustup_override: bool) -> bool {
+    if let Some(path) = find_config(cwd)
+        && !matches!(read_config(&path), Ok(None))
+    {
+        return false;
+    }
+    rustup_override
+        || cwd
+            .ancestors()
+            .any(|d| d.join("rust-toolchain.toml").is_file() || d.join("rust-toolchain").is_file())
+}
+
+/// Rustup also installs floating `1.100` and `stable` channels. They are
+/// valid for `rustup target add`, not for JustRust's exact compiler pins.
+#[cfg(target_os = "linux")]
+pub(crate) fn rustup_channel(channel: &str) -> bool {
+    let named = |s: &str| matches!(s, "stable" | "beta" | "nightly");
+    if let Some((name, date)) = channel.split_once('-') {
+        return named(name) && is_date(date);
+    }
+    let parts: Vec<_> = channel.split('.').collect();
+    named(channel)
+        || (matches!(parts.len(), 2 | 3)
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+}
+
+// Called only after resolve() returned no JustRust pin. Do not undo the
+// remote agent's decision to leave a forwarded Rustup override in charge.
+fn default_allowed(cwd: &Path, set: impl Fn(&str) -> bool) -> bool {
+    !(set("JUSTRUST_TOOLCHAIN")
+        || (set(crate::route::ON_AGENT) && set("RUSTUP_TOOLCHAIN"))
+        || project_pinned(cwd))
+}
+
 /// The toolchain a build in `cwd` should use, or `None` for the system one.
 pub fn resolve(cwd: &Path) -> Result<Option<Pin>> {
     if let Ok(v) = std::env::var("JUSTRUST_TOOLCHAIN") {
@@ -439,17 +478,11 @@ pub fn for_build() -> Option<Toolchain> {
     let cwd = std::env::current_dir().ok()?;
     let pin = match resolve(&cwd) {
         Ok(Some(p)) => p,
-        // Nothing pinned: justrust's own compiler when one is installed
-        // (`justrust toolchain jr-install`). `JUSTRUST_TOOLCHAIN=system`
-        // resolves to Ok(None) too, so check the variable.
         Ok(None) => {
-            let off = std::env::var("JUSTRUST_TOOLCHAIN").is_ok_and(|v| is_off(v.trim()));
-            // A `rust-toolchain` file is the project's pin: leave it to the
-            // system cargo (rustup), as stock cargo would.
-            return if off || project_pinned(&cwd) {
-                None
-            } else {
+            return if default_allowed(&cwd, |name| std::env::var_os(name).is_some()) {
                 unpinned_default()
+            } else {
+                None
             };
         }
         Err(e) => {
@@ -1635,6 +1668,18 @@ available = false
 [renames.clippy]
 to = "clippy-preview"
 "#;
+
+    #[test]
+    fn worker_default_never_supersedes_a_forwarded_rustup_pin() {
+        let cwd = tempfile::tempdir().unwrap();
+        let default = |keys: &[&str]| default_allowed(cwd.path(), |k| keys.contains(&k));
+        let agent = crate::route::ON_AGENT;
+        assert!(default(&[agent]));
+        assert!(!default(&[agent, "RUSTUP_TOOLCHAIN"]));
+        assert!(!default(&[agent, "JUSTRUST_TOOLCHAIN"]));
+        std::fs::write(cwd.path().join("rust-toolchain"), "stable").unwrap();
+        assert!(!default(&[agent]));
+    }
 
     #[test]
     fn staged_compilers_never_become_default_even_on_fresh_hosts() {

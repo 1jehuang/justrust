@@ -15,10 +15,11 @@ case $1 in
     python3 -IS "$fixture/../test-darwin-worker.py"
     mkdir "$handoff"
     # Keep the two bad imports out of normal builds, even with --all-features.
-    for dir in smoke missing-framework missing-symbol sdk-only; do
+    for dir in smoke rustup-pin missing-framework missing-symbol sdk-only; do
       mkdir "$dir"
       cp -R "$fixture"/{Cargo.toml,Cargo.lock,build.rs,answer.c,foundation.m,src} "$dir"
     done
+    printf '[toolchain]\nchannel = "stable"\n' > rustup-pin/rust-toolchain.toml
     sed -i 's/"CoreFoundation"/"JustrustMissingFramework"/' missing-framework/src/main.rs
     sed -i 's/CFAbsoluteTimeGetCurrent/CFJustrustMissingSymbol/g' missing-symbol/src/main.rs
     # A real SDK import outside the Linux allowlist. Do not weaken normal
@@ -46,6 +47,14 @@ case $1 in
       cp "target/$target/release/darwin-smoke" "$handoff/$cpu.portable"
       "$bin" build "${args[@]}" --release --features=framework,headers,objc
       cp "target/$target/release/darwin-smoke" "$handoff/$cpu.framework"
+      # A project Rustup pin must keep the Darwin C tools even when no
+      # JustRust compiler is selected. Do not reuse the managed output.
+      (
+        cd "$work/rustup-pin"
+        unset JUSTRUST_TOOLCHAIN JUSTRUST_TOOLCHAIN_REQUIRED RUSTUP_TOOLCHAIN
+        "$bin" build "${args[@]}" --release --features=framework,headers,objc
+        cp "target/$target/release/darwin-smoke" "$handoff/$cpu.rustup.framework"
+      )
       "$bin" test "${args[@]}" --features=framework,headers,objc --no-run --message-format=json > tests.jsonl
       harness=$(jq -ers '[.[] | select(.reason == "compiler-artifact" and .profile.test
         and .target.name == "darwin-smoke") | .executable] |
@@ -100,7 +109,7 @@ case $1 in
     grep -Fx "$cpu" ran
     # Actions strips execute bits. Restore those only, without relinking or
     # re-signing any of the executables produced on Linux.
-    for kind in portable framework harness; do
+    for kind in portable framework rustup.framework harness; do
       file="$handoff/$cpu.$kind"
       chmod 700 "$file"
       lipo "$file" -verify_arch "$(uname -m)"
@@ -111,7 +120,7 @@ case $1 in
       grep -F "/$name.framework/" imports.txt
     done
     grep -F '/usr/lib/libobjc.A.dylib' imports.txt
-    for kind in portable framework; do
+    for kind in portable framework rustup.framework; do
       mkdir "$kind"
       (cd "$kind" && "$handoff/$cpu.$kind")
       grep -Fx "$cpu" "$kind/ran"

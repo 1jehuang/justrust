@@ -142,6 +142,13 @@ pub(crate) fn forwarded_env(
     if lookup("CARGO_BUILD_RUSTC_WRAPPER").as_deref() == Some("") {
         env.push(("CARGO_BUILD_RUSTC_WRAPPER".into(), String::new()));
     }
+    // Only transmit opt-outs. Never turn downloads back on at the worker.
+    if lookup("RUSTUP_AUTO_INSTALL").as_deref() == Some("0") {
+        env.push(("RUSTUP_AUTO_INSTALL".into(), "0".into()));
+    }
+    if lookup("CARGO_NET_OFFLINE").as_deref() == Some("true") {
+        env.push(("CARGO_NET_OFFLINE".into(), "true".into()));
+    }
     env.extend(crate::buildd::worker_opt_out(lookup));
     env
 }
@@ -149,6 +156,17 @@ pub(crate) fn forwarded_env(
 #[cfg(test)]
 mod platform_env_tests {
     use super::forwarded_env;
+
+    #[test]
+    fn only_forward_download_opt_outs() {
+        for (name, disabled) in [("CARGO_NET_OFFLINE", "true"), ("RUSTUP_AUTO_INSTALL", "0")] {
+            let forward = |value: &str| forwarded_env(|k| (k == name).then(|| value.into()));
+            assert_eq!(forward(disabled), vec![(name.into(), disabled.into())]);
+            for value in ["1", "false", "", "not-a-setting"] {
+                assert!(forward(value).is_empty());
+            }
+        }
+    }
 
     #[test]
     fn prebuild_opt_out_never_enables_or_disables_the_worker_daemon() {

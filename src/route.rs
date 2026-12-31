@@ -213,6 +213,20 @@ fn portable_darwin_command(args: &[String]) -> bool {
 /// An inferred CLI flag would override Cargo's project or user target. Do not
 /// guess through included or unreadable configuration, or echo config values.
 fn cargo_target_unset(cwd: &Path, cargo_home: Option<&Path>) -> bool {
+    cargo_configs_allow(cwd, cargo_home, |config| {
+        config.get("build").and_then(|b| b.get("target")).is_none()
+            && config
+                .get("env")
+                .and_then(|e| e.get("CARGO_BUILD_TARGET"))
+                .is_none()
+    })
+}
+
+pub(crate) fn cargo_configs_allow(
+    cwd: &Path,
+    cargo_home: Option<&Path>,
+    mut allows: impl FnMut(&toml::Table) -> bool,
+) -> bool {
     let dirs = cwd
         .ancestors()
         .map(|dir| dir.join(".cargo"))
@@ -228,13 +242,7 @@ fn cargo_target_unset(cwd: &Path, cargo_home: Option<&Path>) -> bool {
             let Ok(config) = toml::from_str::<toml::Table>(&text) else {
                 return false;
             };
-            if config.contains_key("include")
-                || config.get("build").and_then(|b| b.get("target")).is_some()
-                || config
-                    .get("env")
-                    .and_then(|e| e.get("CARGO_BUILD_TARGET"))
-                    .is_some()
-            {
+            if config.contains_key("include") || !allows(&config) {
                 return false;
             }
             break;

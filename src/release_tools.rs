@@ -65,6 +65,10 @@ fn ready(dir: &Path) -> bool {
 /// The versioned tool directories, in PATH order. No arbitrary host install is
 /// silently accepted. Explicit auto-install=0 also disables downloading these.
 pub fn ensure() -> Result<Vec<PathBuf>> {
+    ensure_with_install(true)
+}
+
+pub(crate) fn ensure_with_install(allow_install: bool) -> Result<Vec<PathBuf>> {
     if !cfg!(target_os = "linux") {
         bail!("pinned release tools are supported only on Linux");
     }
@@ -83,6 +87,9 @@ pub fn ensure() -> Result<Vec<PathBuf>> {
     };
     if ready(&dir) {
         return Ok(paths());
+    }
+    if !allow_install {
+        bail!("pinned release tools are missing and automatic installation is disabled");
     }
     if matches!(
         std::env::var("JUSTRUST_TOOLCHAIN_AUTO_INSTALL").as_deref(),

@@ -185,9 +185,19 @@ headers through `COREAUDIO_SDK_PATH`. This covers the `audio_unit` and
 No Apple SDK is bundled. Not every API in those frameworks is available and a
 successful link does not guarantee support on an older deployment OS.
 
-The default hosted toolchain selection installs matching Rust
-target libraries. An explicit `JUSTRUST_TOOLCHAIN=system` opts out of
-managed cross tools. Omit `--release` for a debug build. `test --no-run` returns
+The default hosted toolchain selection installs matching Rust target
+libraries. An explicit `JUSTRUST_TOOLCHAIN=system` opts out of managed
+cross tools.
+
+**Rustup pins (unreleased):** A standard `rust-toolchain.toml`,
+`rust-toolchain` or `RUSTUP_TOOLCHAIN` selects Rust without disabling the
+Darwin C tools. The Linux worker uses that compiler's `rust-lld` and adds
+missing target libraries to that same Rustup toolchain. For `--offline`,
+`--frozen` or `JUSTRUST_TOOLCHAIN_AUTO_INSTALL=0`, the tools and target
+must already be installed on the worker. Custom compilers, SDKs and target
+linkers keep their own setup.
+
+Omit `--release` for a debug build. `test --no-run` returns
 the selected test executables and prints their paths, including when a
 background build already compiled them. With `--message-format=json`, read
 the `executable` field of each `compiler-artifact` with `profile.test` set
