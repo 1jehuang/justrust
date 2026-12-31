@@ -2507,7 +2507,9 @@ fn ensure_link<'a>(
             }
         };
         drop_link(d, &mut st);
-        if !start && !st.backend.probably_up() {
+        // Warm and relink may share a live link above but must never call
+        // hosted ensure_ready, which can wake a host without a build.
+        if !st.backend.may_open_link(start) {
             let e = anyhow::anyhow!("remote machine is not running");
             lead.finish(Err(format!("{e:#}")));
             return (st, Err(e));

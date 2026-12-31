@@ -654,7 +654,7 @@ fn warm_if_up(full: &[OsString]) {
         .is_some_and(|s| matches!(s, "check" | "clippy" | "test" | "build" | "run"));
     if compiles
         && let Some(b) = remote_backend::load()
-        && b.probably_up()
+        && b.may_open_link(false)
     {
         warm();
     }
@@ -1202,9 +1202,10 @@ pub fn maybe_remote(full: &[OsString]) {
                     // Staying local: if this build will compile dependencies,
                     // bring the link up so they can come from the machine's
                     // cache instead (peer cache).
-                    if cold
-                        || local_median(&args, &cwd, &entries, now)
-                            .is_none_or(|l| l > EXPLORE_LOCAL_SECS)
+                    if backend != Backend::Hosted
+                        && (cold
+                            || local_median(&args, &cwd, &entries, now)
+                                .is_none_or(|l| l > EXPLORE_LOCAL_SECS))
                     {
                         warm();
                     }

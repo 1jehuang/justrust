@@ -122,6 +122,13 @@ impl Backend {
             Backend::Ssh { .. } => true,
         }
     }
+
+    /// Called only when opening a new link. Hosted ensure_ready can allocate
+    /// a lease even with a recent endpoint or a live SSH master. Only real
+    /// demand may take that path. Existing relays need no preparation.
+    pub fn may_open_link(&self, start: bool) -> bool {
+        start || (*self != Backend::Hosted && self.probably_up())
+    }
 }
 
 pub fn ssh_target(host: &str, extra_opts: &[String]) -> Result<Target> {
@@ -428,6 +435,18 @@ pub fn use_command(kind: &str, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_link_requires_demand_even_when_warming_recently_ready_machines() {
+        assert!(!Backend::Hosted.may_open_link(false));
+        assert!(Backend::Hosted.may_open_link(true));
+        assert!(Backend::Aws.may_open_link(true));
+        let ssh = Backend::Ssh {
+            host: "build".into(),
+            opts: vec![],
+        };
+        assert!(ssh.may_open_link(false));
+    }
 
     #[test]
     fn control_path_fits_the_socket_limit() {

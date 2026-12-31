@@ -2787,16 +2787,27 @@ pub fn master_alive() -> bool {
         .unwrap_or(false)
 }
 
-/// For routing on every build: the ControlMaster is up, or the host was
-/// ready a moment ago. Never touches the network.
+/// For routing only: recent readiness or a live local transport. The saved
+/// native endpoint itself can outlive its lease by weeks.
 pub fn probably_up() -> bool {
-    match load_state() {
-        None => false,
-        Some(st) => {
-            st.native.is_some()
-                || now().saturating_sub(st.ready_at) < RECENT_READY_S
-                || master_alive()
-        }
+    load_state().is_some_and(|st| ready_hint(now(), st.ready_at, transport_alive))
+}
+
+fn ready_hint(now: u64, ready_at: u64, alive: impl FnOnce() -> bool) -> bool {
+    now.checked_sub(ready_at)
+        .is_some_and(|age| age < RECENT_READY_S)
+        || alive()
+}
+
+#[test]
+fn saved_endpoint_alone_expires_and_clock_rollback_does_not_renew_it() {
+    let now = 10_000;
+    assert!(ready_hint(now, now - RECENT_READY_S + 1, || panic!(
+        "unexpected probe"
+    )));
+    for at in [0, now - RECENT_READY_S, now + 1] {
+        assert!(!ready_hint(now, at, || false));
+        assert!(ready_hint(now, at, || true));
     }
 }
 
