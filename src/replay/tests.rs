@@ -1,7 +1,6 @@
 //! Offline, synthetic replay formats and trust boundaries. No account or worker access.
 use super::*;
 use crate::remote_checkpoint::digest;
-use crate::remote_sync::{Manifest, Stamp};
 use pack::{Bundle, Pack};
 use serde_json::json;
 use std::fs;
@@ -367,6 +366,8 @@ fn frozen_transfer_does_not_rediscover_or_accept_changed_files() -> Result<()> {
 #[cfg(unix)]
 #[test]
 fn freeze_sibling_roots_hash_checks_and_no_link_following() -> Result<()> {
+    use crate::remote_sync::{Manifest, Stamp};
+
     let temp = tempfile::tempdir()?;
     let base = temp.path().canonicalize()?;
     let app = base.join("app");
