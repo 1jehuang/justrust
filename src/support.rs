@@ -47,6 +47,13 @@ pub(crate) enum Command {
         #[arg(last = true, required = true, num_args = 1..)]
         command: Vec<String>,
     },
+    /// Approve one locked compile-only attempt of a retained Linux build and
+    /// wait for one-use retries. No checkout needed. Uses normal hosted quota.
+    Replay {
+        id: String,
+        #[arg(long,value_parser=clap::value_parser!(u8).range(1..=5))]
+        retries: u8,
+    },
     /// Show the approval for this directory, time remaining and retry count.
     Status,
     /// Remove this directory's approval immediately, even when offline.
@@ -263,6 +270,28 @@ pub(crate) fn run(cmd: Command) -> Result<i32> {
                 eprintln!("justrust support: no active approval here");
             }
         }
+        Command::Replay { id, retries } => {
+            ensure!(
+                foreground(),
+                "support requires a direct foreground invocation"
+            );
+            hosted()?;
+            let replay = crate::replay::Replay::load(&id)?;
+            ensure!(
+                replay.linux(),
+                "support replay requires a hosted Linux build"
+            );
+            let cmd = Invocation::replay(replay.command()?)?;
+            replay.bind()?;
+            let client = Client::current()?;
+            let project = Project::for_replay()?;
+            eprintln!(
+                "Watching private build {id}, locked compile only. At most {} hosted attempts. No access to other builds.",
+                retries + 1
+            );
+            let a = start(&project, &client, cmd.target(), retries)?;
+            return run_watch(&project, &client, &a, &cmd, || replay.materialize());
+        }
         Command::Start { .. } | Command::Watch { .. } => {
             crate::platform_config::apply_defaults()?;
             ensure!(
@@ -294,13 +323,11 @@ pub(crate) fn run(cmd: Command) -> Result<i32> {
                         retries + 1
                     );
                     let a = start(&project, &client, target, retries)?;
-                    let result = crate::remote_build::with_watch_interrupts(|| {
-                        watch(&project, &client, &a, &cmd, &files)
+                    return run_watch(&project, &client, &a, &cmd, || {
+                        let dir = files.materialize()?;
+                        let cwd = dir.path().to_owned();
+                        Ok((dir, cwd))
                     });
-                    if let Err(e) = stop(&project, Some(&a)) {
-                        eprintln!("justrust support: cleanup failed: {e}");
-                    }
-                    return result;
                 }
                 _ => unreachable!(),
             }
@@ -309,7 +336,7 @@ pub(crate) fn run(cmd: Command) -> Result<i32> {
     Ok(0)
 }
 
-fn foreground() -> bool {
+pub(crate) fn foreground() -> bool {
     [
         route::ON_AGENT,
         "JUSTRUST_RUN_DIR",
@@ -370,18 +397,33 @@ pub(crate) fn route(args: &[OsString]) -> Result<Option<i32>> {
     Ok(Some(result.exit))
 }
 
+fn run_watch(
+    project: &Project,
+    client: &Client,
+    a: &Approval,
+    cmd: &Invocation,
+    restore: impl Fn() -> Result<(tempfile::TempDir, std::path::PathBuf)>,
+) -> Result<i32> {
+    let result =
+        crate::remote_build::with_watch_interrupts(|| watch(project, client, a, cmd, restore));
+    if let Err(e) = stop(project, Some(a)) {
+        eprintln!("justrust support: cleanup failed: {e}");
+    }
+    result
+}
+
 fn watch(
     project: &Project,
     client: &Client,
     a: &Approval,
     cmd: &Invocation,
-    files: &Frozen,
+    restore: impl Fn() -> Result<(tempfile::TempDir, std::path::PathBuf)>,
 ) -> Result<i32> {
     let deadline = Instant::now() + Duration::from_secs(3600);
     bind(project, a)?;
     let mut attempt = 0;
     loop {
-        let input = files.materialize()?;
+        let (input, cwd) = restore()?;
         let state = client.status(a, None)?.context("watch closed")?;
         if let Some(code) = crate::remote_build::interrupt_code() {
             return Ok(code);
@@ -399,7 +441,7 @@ fn watch(
         );
         // This foreground CLI owns its cwd. No Cargo, hooks or local compiler
         // is run to discover roots. Only the disposable tree is mirrored.
-        std::env::set_current_dir(input.path())?;
+        std::env::set_current_dir(cwd)?;
         let result = cmd.execute();
         std::env::set_current_dir(&project.root)?;
         input.close()?;

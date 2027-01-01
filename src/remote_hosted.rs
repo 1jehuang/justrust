@@ -153,6 +153,7 @@ pub fn creds() -> Result<Creds> {
     let mut c = Creds::new(api_base(), key)?;
     c.set_build_base(build_base())?;
     crate::support::verify_credentials(&c)?;
+    crate::replay::verify_credentials(&c)?;
     crate::hosted_worker::verify_login(&c)?;
     Ok(c)
 }

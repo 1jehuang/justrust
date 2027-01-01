@@ -17,6 +17,38 @@ pub(super) struct Outcome {
 }
 
 impl Invocation {
+    pub(super) fn replay(args: Vec<String>) -> Result<Self> {
+        ensure!(
+            args.first().is_none_or(|s| s != "test") || test_no_run(&args),
+            "support replay is compile-only"
+        );
+        let selected = build_target(&args);
+        let target = match selected {
+            None | Some("x86_64-unknown-linux-gnu") => Target::Linux,
+            Some("aarch64-apple-darwin") => Target::Apple,
+            Some("x86_64-apple-darwin") => Target::Intel,
+            Some("wasm32-unknown-unknown") => Target::Wasm,
+            _ => anyhow::bail!("unsupported hosted support target"),
+        };
+        let implicit = selected.is_none();
+        let mut invocation = Self::new(args, target, true)?;
+        // A synthetic --target changes Cargo's configuration, including
+        // which build scripts see RUSTFLAGS. Keep an implicit Linux host.
+        if implicit {
+            let inserted = invocation
+                .args
+                .iter()
+                .position(|a| a == "--target=x86_64-unknown-linux-gnu")
+                .expect("an implicit target is made explicit for a watch");
+            invocation.args.remove(inserted);
+        }
+        Ok(invocation)
+    }
+
+    pub(super) fn target(&self) -> Target {
+        self.target
+    }
+
     pub fn new(mut args: Vec<String>, target: Target, watch: bool) -> Result<Self> {
         ensure!(
             matches!(
@@ -198,5 +230,53 @@ pub(super) fn classify(text: &str, target: Target) -> &'static str {
         "rust"
     } else {
         "build"
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    fn command(args: &str) -> Result<Invocation> {
+        Invocation::replay(args.split_ascii_whitespace().map(String::from).collect())
+    }
+
+    #[test]
+    fn replay_is_locked_and_preserves_implicit_target_and_trailing_flags() {
+        let cmd = command("clippy -- -D warnings").unwrap();
+        assert_eq!(cmd.target(), Target::Linux);
+        assert_eq!(cmd.args, ["clippy", "--locked", "--", "-D", "warnings"]);
+        let cmd = command("build --frozen --target=aarch64-apple-darwin --release").unwrap();
+        assert_eq!(cmd.target(), Target::Apple);
+        assert_eq!(
+            cmd.args,
+            [
+                "build",
+                "--frozen",
+                "--target=aarch64-apple-darwin",
+                "--release"
+            ]
+        );
+        assert_eq!(
+            command("test --no-run --target x86_64-apple-darwin")
+                .unwrap()
+                .label(),
+            "test-no-run"
+        );
+    }
+    #[test]
+    fn replay_never_grants_arbitrary_commands_execution_or_multiple_targets() {
+        for args in [
+            "",
+            "run",
+            "test",
+            "test -- --no-run",
+            "rustc",
+            "build --config=other",
+            "build --manifest-path=unknown",
+            "check --target=x86_64-pc-windows-msvc",
+            "check --target=x86_64-apple-darwin --target=wasm32-unknown-unknown",
+        ] {
+            assert!(command(args).is_err(), "{args}");
+        }
     }
 }

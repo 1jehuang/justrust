@@ -158,6 +158,20 @@ mod platform_env_tests {
     use super::forwarded_env;
 
     #[test]
+    fn replay_admission_never_copies_arbitrary_arguments_into_operator_labels() {
+        let args = "--target=aarch64-apple-darwin --release --features private --config=secret -- --locked token"
+            .split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert_eq!(
+            super::admission_label("build", &args),
+            "build --target aarch64-apple-darwin --release"
+        );
+        assert_eq!(
+            super::admission_label("untrusted", &["--target=private.json".into()]),
+            "compile"
+        );
+    }
+
+    #[test]
     fn only_forward_download_opt_outs() {
         for (name, disabled) in [("CARGO_NET_OFFLINE", "true"), ("RUSTUP_AUTO_INSTALL", "0")] {
             let forward = |value: &str| forwarded_env(|k| (k == name).then(|| value.into()));
@@ -1584,6 +1598,7 @@ fn charge_hosted(
     cmd: &str,
     project: Option<&str>,
 ) -> ChargeResult {
+    crate::replay::verify_transport()?;
     if remote_backend::load() != Some(remote_backend::Backend::Hosted) {
         anyhow::ensure!(
             macos_scope.is_none()
@@ -2101,7 +2116,8 @@ fn run_scoped(
         let disconnected = matches!(&result, Err(e) if e.is::<RemoteConnectionLost>())
             || matches!(&result, Ok(Err(Infra(msg))) if msg == "sync daemon closed the connection"
                 || msg.starts_with("connection to the remote machine was lost"));
-        if !disconnected
+        if crate::replay::active()
+            || !disconnected
             || !matches!(
                 remote_backend::load(),
                 Some(remote_backend::Backend::Hosted)
@@ -2438,6 +2454,46 @@ fn settle_pending_overlap_admit(
     }
 }
 
+/// Operators need a build kind and platform hint, not arbitrary arguments
+/// (which can include secrets even on a build that cannot be retained).
+fn admission_label(sub: &str, args: &[String]) -> String {
+    let mut label = match sub {
+        "check"
+        | "build"
+        | "test"
+        | "clippy"
+        | "run"
+        | "zigbuild"
+        | "rustc"
+        | "verify"
+        | crate::macos_link::ARG => sub.to_owned(),
+        _ => "compile".to_owned(),
+    };
+    if let Some(
+        target @ ("aarch64-apple-darwin"
+        | "x86_64-apple-darwin"
+        | "x86_64-pc-windows-msvc"
+        | "x86_64-unknown-linux-gnu"
+        | "aarch64-unknown-linux-gnu"
+        | "wasm32-unknown-unknown"),
+    ) = crate::remote_artifacts::build_target(args)
+    {
+        label.push_str(" --target ");
+        label.push_str(target);
+    }
+    for flag in ["--release", "--no-run", "--locked", "--frozen"] {
+        if args
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| a == flag)
+        {
+            label.push(' ');
+            label.push_str(flag);
+        }
+    }
+    label
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_remote_inner(
     macos_scope: Option<&str>,
@@ -2470,7 +2526,10 @@ fn run_remote_inner(
     let infra = |m: String| Ok(Err(Infra(m)));
     // Only the approved project, never enclosing repositories, sibling
     // worktrees, or extra paths learned from an earlier compiler diagnostic.
-    let roots = if crate::support::active() {
+    let roots = if let Some(roots) = crate::replay::roots(&cwd)? {
+        crate::support::verify_transport()?;
+        roots
+    } else if crate::support::active() {
         crate::support::verify_transport()?;
         vec![cwd.clone()]
     } else {
@@ -2503,6 +2562,16 @@ fn run_remote_inner(
         .and_then(|r| r.file_name())
         .and_then(|n| n.to_str())
         .map(str::to_string);
+    let project = if crate::replay::active() || crate::support::active() {
+        None
+    } else {
+        project
+    };
+    let admission_label = if crate::replay::active() {
+        format!("{sub} (replay)")
+    } else {
+        admission_label(sub, args)
+    };
     mark("roots");
     crate::e2e::mark("remote_roots");
     diagnostic.stage = "remote_admission";
@@ -2530,7 +2599,7 @@ fn run_remote_inner(
         if overlap_admit {
             let (tx, rx) = std::sync::mpsc::channel();
             let rid = run_id.to_owned();
-            let cmd = label.join(" ");
+            let cmd = admission_label.clone();
             let proj = project.clone();
             std::thread::spawn(move || {
                 let _ = tx.send(charge_hosted(None, None, &rid, &cmd, proj.as_deref()));
@@ -2543,7 +2612,7 @@ fn run_remote_inner(
                 macos_scope,
                 prepare,
                 run_id,
-                &label.join(" "),
+                &admission_label,
                 project.as_deref(),
             )? {
                 Ok(h) => h,
@@ -2566,10 +2635,20 @@ fn run_remote_inner(
             ));
         }
         diagnostic.stage = "windows_transport";
-        let prepared = crate::remote_windows::prepare(sub, args, run_id, &cwd, &roots)?;
+        let mut prepared = crate::remote_windows::prepare(sub, args, run_id, &cwd, &roots)?;
+        let upload = prepared.replay.take().map(crate::replay::Capture::upload);
         hosted_run.running();
         diagnostic.may_have_started = true;
-        let native = crate::remote_windows::execute(prepared, run_id)?;
+        let native = crate::remote_windows::execute(prepared, run_id);
+        if let Some(upload) = upload {
+            let compiler = native
+                .as_ref()
+                .ok()
+                .and_then(|n| n.summary.as_ref())
+                .and_then(|v| v["toolchain"].as_str());
+            eprint!("{}", upload.finish(compiler, None));
+        }
+        let native = native?;
         diagnostic.exit = Some(native.code);
         let failure = native
             .summary
@@ -2618,11 +2697,15 @@ fn run_remote_inner(
     // sync.lock_wait, not unattributed sync: relay) and reuse its PreSyncStamp.
     let mut env = Vec::new();
     env.push((crate::remote_proto::CLIENT_LIVE_CPU.into(), "1".into()));
-    env.extend(forwarded_env(|name| std::env::var(name).ok()));
+    env.extend(
+        crate::replay::env().unwrap_or_else(|| forwarded_env(|name| std::env::var(name).ok())),
+    );
     // SSH login defaults can differ from the caller (Ubuntu: 0002 versus
     // local 0022), changing permissions and even security-sensitive tests.
     // This metadata is consumed before exec and never passed to Cargo.
-    if let Some(mask) = crate::procfs::current_umask() {
+    if !crate::replay::active()
+        && let Some(mask) = crate::procfs::current_umask()
+    {
         env.push((
             crate::remote_proto::CLIENT_UMASK.to_string(),
             format!("{mask:04o}"),
@@ -2630,7 +2713,8 @@ fn run_remote_inner(
     }
     // The machine builds with its cargo home at our path, so dependency
     // artifacts are interchangeable with ours (peer cache).
-    if macos_scope.is_none()
+    if !crate::replay::active()
+        && macos_scope.is_none()
         && let Some(h) = crate::depcache::cargo_home()
             .to_str()
             .filter(|h| !h.is_empty())
@@ -2640,11 +2724,12 @@ fn run_remote_inner(
             h.to_string(),
         ));
     }
-    if let Some(repo) = roots
-        .iter()
-        .find(|r| cwd == **r)
-        .and_then(|r| crate::remote_sync::repo_id(r))
-        .and_then(|id| id.root_commits.into_iter().next())
+    if !crate::replay::active()
+        && let Some(repo) = roots
+            .iter()
+            .find(|r| cwd == **r)
+            .and_then(|r| crate::remote_sync::repo_id(r))
+            .and_then(|id| id.root_commits.into_iter().next())
     {
         env.push(("JUSTRUST_CANONICAL_REPO".to_string(), repo));
     }
@@ -2692,6 +2777,7 @@ fn run_remote_inner(
     };
     diagnostic.transport_phase = "request_send";
     crate::support::verify_transport()?;
+    crate::replay::verify_transport()?;
     if let Some(scope) = prepare {
         scope.verify()?;
     }
@@ -2706,7 +2792,7 @@ fn run_remote_inner(
             start,
             run_id: run_id.to_owned(),
         },
-        &[],
+        &crate::replay::sync_request()?,
     )?;
     diagnostic.transport_phase = "source_sync";
     let mut sync = None;
@@ -2957,7 +3043,7 @@ fn run_remote_inner(
                 if let Some(hr) = admitted.as_mut() {
                     hr.finish("done", Some(code), failure.as_ref());
                 }
-                if code != 0 && !crate::support::active() {
+                if code != 0 && !crate::support::active() && !crate::replay::active() {
                     for file in learn_missing(&String::from_utf8_lossy(&summary), &cwd, &roots) {
                         eprintln!(
                             "justrust remote: {} exists here but was outside the mirrored roots, so the machine did not have it. It is mirrored from the next build on: run this again.",
@@ -2989,7 +3075,10 @@ fn run_remote_inner(
                             "justrust remote: {line}, {} private Mac harnesses",
                             tests.len()
                         )?;
-                    } else if code == 0 && crate::buildd::return_test_artifacts() {
+                    } else if code == 0
+                        && !crate::replay::active()
+                        && crate::buildd::return_test_artifacts()
+                    {
                         crate::remote_macos::verify_scope(macos_scope)?;
                         compile_stdout.require_success()?;
                         diagnostic.stage = "remote_artifacts";
@@ -3033,6 +3122,7 @@ fn run_remote_inner(
                 // A build is only done once its outputs are here. Counted in
                 // the client wall the router compares against local.
                 if code == 0
+                    && !crate::replay::active()
                     && sub == crate::macos_link::ARG
                     && let Some(scope) = prepare
                 {
@@ -3043,7 +3133,7 @@ fn run_remote_inner(
                             "compiled remotely, but returning the macOS link package failed",
                         )?;
                 }
-                if code == 0 && matches!(sub, "build" | "zigbuild") {
+                if code == 0 && !crate::replay::active() && matches!(sub, "build" | "zigbuild") {
                     diagnostic.stage = "remote_artifacts";
                     diagnostic.transport_phase = "artifact_download";
                     crate::remote_macos::verify_scope(macos_scope)?;

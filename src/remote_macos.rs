@@ -24,7 +24,7 @@ pub(crate) fn preflight(sub: &str, args: &[String]) -> Result<Option<String>> {
         sub,
         args,
         std::env::var_os("CARGO_BUILD_TARGET"),
-        cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        cfg!(all(target_os = "macos", target_arch = "aarch64")) || crate::replay::active(),
     )?;
     Ok(Some(crate::remote_hosted::native_scope()?))
 }

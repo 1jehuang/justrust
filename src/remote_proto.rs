@@ -39,11 +39,14 @@ pub fn restored_secs(line: &str) -> Option<f64> {
 pub const CACHE_VERSION: u32 = 3;
 /// First version whose agent sends `RunFiles` before `Exit`.
 pub const RUN_FILES_VERSION: u32 = 4;
+/// Daemon -> agent: older clients reject unknown run-file names.
+pub const RELEASE_CAP: &str = "rustc-release-v1";
 
 /// Run directory files a remote run ships back, so `justrust log`, `show`,
 /// and every per-unit statistic work for remote runs as for local ones.
 /// `summary.json` travels in `Exit` (it is rewritten locally).
 pub const RUN_FILES: &[&str] = &[
+    "rustc-release",
     "meta.json",
     "output.jsonl",
     "units.jsonl",
@@ -65,9 +68,12 @@ const MAX_RUN_FILE: u64 = 64 << 20;
 
 /// Pack the [`RUN_FILES`] present in `dir` as gzip of
 /// `[u32 name len][name][u32 len][bytes]...`. Empty when none exist.
-pub fn pack_run_files(dir: &std::path::Path) -> Vec<u8> {
+pub fn pack_run_files(dir: &std::path::Path, include_release: bool) -> Vec<u8> {
     let mut raw = Vec::new();
     for name in RUN_FILES {
+        if *name == "rustc-release" && !include_release {
+            continue;
+        }
         let Ok(f) = std::fs::File::open(dir.join(name)) else {
             continue;
         };
@@ -196,8 +202,9 @@ pub enum Msg {
     /// First frame in both directions.
     Hello {
         version: u32,
-        /// Agent -> daemon: optional frames this agent serves
-        /// (`remote_checkpoint::CAP`). Older peers omit and ignore it.
+        /// Optional capabilities in either direction (`remote_checkpoint::CAP`
+        /// from the agent, `RELEASE_CAP` from the daemon). Older peers omit
+        /// and ignore this field.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         caps: Vec<String>,
     },
@@ -740,14 +747,24 @@ mod tests {
         std::fs::write(src.join("output.jsonl"), b"{\"l\":\"error\"}\n").unwrap();
         std::fs::write(src.join("units.jsonl"), b"{}\n").unwrap();
         std::fs::write(src.join("secret"), b"no").unwrap();
-        let p = pack_run_files(&src);
+        std::fs::write(src.join("rustc-release"), b"1.101.0").unwrap();
+        let p = pack_run_files(&src, false);
         assert_eq!(unpack_run_files(&p, &dst).unwrap(), 2);
+        assert!(!dst.join("rustc-release").exists());
+        assert_eq!(
+            unpack_run_files(&pack_run_files(&src, true), &dst).unwrap(),
+            3
+        );
+        assert_eq!(
+            std::fs::read(dst.join("rustc-release")).unwrap(),
+            b"1.101.0"
+        );
         assert_eq!(
             std::fs::read(dst.join("output.jsonl")).unwrap(),
             b"{\"l\":\"error\"}\n"
         );
         assert!(!dst.join("secret").exists());
-        assert!(pack_run_files(&base.join("none")).is_empty());
+        assert!(pack_run_files(&base.join("none"), true).is_empty());
 
         // A hostile payload naming a path outside the allow-list is refused.
         let mut raw = Vec::new();

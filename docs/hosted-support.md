@@ -14,6 +14,33 @@ is no uploaded build from that request for support to rerun.
 
 ## Testing your own project
 
+### Use a retained build
+
+If the failing client printed a [replay ID](remote.md#recompile-a-hosted-build-by-id),
+you can use that build without recreating or sharing your checkout. First
+verify the ID under your own login. Only approve builds you trust:
+
+```sh
+justrust replay BUILD_ID --info
+justrust support replay BUILD_ID --retries 2
+```
+
+This starts one compile immediately on hosted Linux, then permits up to two
+one-use retries of that same snapshot on failure. The usual quota applies
+each time. Leave this terminal open. Share only the printed **Support ID**
+privately, not credentials or build logs. From the same directory, use
+`justrust support status` or `justrust support stop`. Approval expires in
+at most one hour. Closing the watch or deleting the snapshot prevents future
+retries, not a build already submitted. No retry renews snapshot retention.
+
+This mode uses the supported targets below and the watch command restrictions,
+not the tracked-only limits of `support preview`. It adds `--locked` if needed
+and never runs tests or programs. Build scripts and macros still run remotely.
+It cannot turn a Linux cross build into native execution. For a one-off
+compilation without authorizing a support session, use `justrust replay BUILD_ID`.
+
+### Use your current checkout
+
 Start in a self-contained project root with your own hosted login. Builds use
 your normal quota on your account's Linux worker. An Apple Silicon **target**
 does not enable a native Mac worker. Only you can start a support session

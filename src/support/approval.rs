@@ -33,6 +33,14 @@ pub(super) struct Project {
 
 impl Project {
     pub fn current(create: bool) -> Result<Option<Self>> {
+        Self::open(create, true)
+    }
+
+    pub fn for_replay() -> Result<Self> {
+        Self::open(true, false)?.context("missing support scope")
+    }
+
+    fn open(create: bool, checkout: bool) -> Result<Option<Self>> {
         let dir = crate::paths::home()?.join("support");
         if !create && !dir.try_exists()? {
             return Ok(None);
@@ -40,11 +48,11 @@ impl Project {
         let root = std::env::current_dir()?.canonicalize()?;
         if create {
             ensure!(
-                dir.is_absolute() && !dir.starts_with(&root),
+                dir.is_absolute() && (!checkout || !dir.starts_with(&root)),
                 "keep JUSTRUST_HOME outside the project at an absolute path"
             );
             ensure!(
-                root.join("Cargo.toml").is_file(),
+                !checkout || root.join("Cargo.toml").is_file(),
                 "run from the self-contained project root with Cargo.toml"
             );
             fs::create_dir_all(&dir)?;
@@ -55,7 +63,7 @@ impl Project {
         );
         if create {
             ensure!(
-                !dir.canonicalize()?.starts_with(&root),
+                !checkout || !dir.canonicalize()?.starts_with(&root),
                 "keep JustRust state outside the project"
             );
             crate::sys::set_mode(&dir, 0o700)?;

@@ -328,10 +328,11 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
     // Older daemons still speak v1, a subset of v2 (they never send
     // `Synced` and ignore the new fields): serve them in their version so a
     // machine shared by two justrust builds keeps working for both.
-    let version = match read_frame(&mut input)? {
-        Some((Msg::Hello { version, .. }, _)) if (MIN_VERSION..=VERSION).contains(&version) => {
-            version
-        }
+    let (version, include_release) = match read_frame(&mut input)? {
+        Some((Msg::Hello { version, caps }, _)) if (MIN_VERSION..=VERSION).contains(&version) => (
+            version,
+            caps.iter().any(|c| c == crate::remote_proto::RELEASE_CAP),
+        ),
         Some((Msg::Hello { version, .. }, _)) => {
             send(
                 &out,
@@ -685,7 +686,7 @@ pub fn serve<R: Read>(mut input: R, out: Box<dyn Write + Send>, prefix: String) 
                     if version >= RUN_FILES_VERSION
                         && let Some(dir) = run_dir(&run_id)
                     {
-                        let files = crate::remote_proto::pack_run_files(&dir);
+                        let files = crate::remote_proto::pack_run_files(&dir, include_release);
                         if !files.is_empty() {
                             send(&out, &Msg::RunFiles { id }, &files);
                         }

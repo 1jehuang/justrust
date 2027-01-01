@@ -127,6 +127,7 @@ mod remote_session {
 }
 mod remote_sync;
 mod remote_tunnel;
+mod replay;
 // Windows has no watcher backend yet (see the module docs).
 #[cfg_attr(windows, allow(dead_code))]
 mod remote_watch;
@@ -233,6 +234,8 @@ enum Command {
         #[command(subcommand)]
         cmd: support::Command,
     },
+    /// Recompile an account-private hosted snapshot by build ID (normal quota, no local fallback).
+    Replay(replay::Opts),
     /// `cargo check` with compact agent output and a timing profile.
     #[command(disable_help_flag = true)]
     Check(Passthrough),
@@ -1251,6 +1254,7 @@ fn command_name(c: &Command) -> Option<&'static str> {
         | Command::Cargo(_)
         | Command::Macos { .. }
         | Command::Support { .. }
+        | Command::Replay(_)
         | Command::Feedback { .. }
         | Command::Telemetry { .. } => return None,
         Command::SignRelease { .. } => "sign-release",
@@ -1313,6 +1317,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::MacosLink { cmd } => macos_link::run(cmd)?,
         Command::Macos { cmd } => std::process::exit(managed_macos::run(cmd)?),
         Command::Support { cmd } => std::process::exit(support::run(cmd)?),
+        Command::Replay(opts) => std::process::exit(replay::run(opts)?),
         Command::Check(p) => agent("check", p.args),
         Command::Test(p) => agent("test", p.args),
         Command::Build(p) => agent("build", p.args),

@@ -136,7 +136,7 @@ pub fn probe(target: &crate::remote_backend::Target) -> Result<()> {
 
 /// Reject paths whose meaning changes across Unix and Win32. No source links
 /// are followed and no unrepresentable filename is silently renamed.
-fn wire_path(path: &Path) -> Result<String> {
+pub(crate) fn wire_path(path: &Path) -> Result<String> {
     let mut out = Vec::new();
     for part in path.components() {
         let Component::Normal(part) = part else {
@@ -279,7 +279,46 @@ fn bundle(sub: &str, args: &[String], run: &str, cwd: &Path, roots: &[PathBuf]) 
     let mut files = Vec::new();
     let mut names: BTreeMap<String, (String, bool)> = BTreeMap::new();
     let mut size = 0usize;
-    for root in roots {
+    let mut add = |path: String, data: &[u8]| -> Result<()> {
+        // Case folding must also reject directory case collisions.
+        for (i, _) in path.match_indices('/') {
+            let prefix = &path[..i];
+            let folded = prefix.to_lowercase();
+            if let Some((existing, file)) = names.get(&folded) {
+                ensure!(
+                    !file && existing == prefix,
+                    "Windows source path case collision: {path}"
+                );
+            } else {
+                names.insert(folded, (prefix.to_owned(), false));
+            }
+        }
+        let folded = path.to_lowercase();
+        ensure!(
+            names.insert(folded, (path.clone(), true)).is_none(),
+            "Windows source path collision: {path}"
+        );
+        ensure!(
+            data.len() <= crate::remote_sync::MAX_FILE as usize,
+            "native source file grew beyond limit"
+        );
+        size += data.len();
+        ensure!(
+            size <= MAX_SOURCE && files.len() < 20000,
+            "native Windows source exceeds 64 MiB/20000 file bound"
+        );
+        files.push(SourceFile {
+            path,
+            data: encode(data),
+        });
+        Ok(())
+    };
+    let frozen = crate::replay::windows_files(&common, |name, data| {
+        let relative = Path::new(name);
+        ensure!(!sensitive_path(relative), "unsupported native replay input");
+        add(wire_path(relative)?, data)
+    })?;
+    for root in roots.iter().filter(|_| !frozen) {
         let scan = crate::remote_sync::scan(root)?;
         ensure!(
             scan.oversized.is_empty(),
@@ -291,24 +330,6 @@ fn bundle(sub: &str, args: &[String], run: &str, cwd: &Path, roots: &[PathBuf]) 
             }
             let full = root.join(relative);
             let path = wire_path(full.strip_prefix(&common)?)?;
-            // Case folding must also reject directory case collisions.
-            for (i, _) in path.match_indices('/') {
-                let prefix = &path[..i];
-                let folded = prefix.to_lowercase();
-                if let Some((existing, file)) = names.get(&folded) {
-                    ensure!(
-                        !file && existing == prefix,
-                        "Windows source path case collision: {path}"
-                    );
-                } else {
-                    names.insert(folded, (prefix.to_owned(), false));
-                }
-            }
-            let folded = path.to_lowercase();
-            ensure!(
-                names.insert(folded, (path.clone(), true)).is_none(),
-                "Windows source path collision: {path}"
-            );
             let meta = std::fs::symlink_metadata(&full)?;
             ensure!(
                 meta.file_type().is_file(),
@@ -316,19 +337,7 @@ fn bundle(sub: &str, args: &[String], run: &str, cwd: &Path, roots: &[PathBuf]) 
                 full.display()
             );
             let data = std::fs::read(&full)?;
-            ensure!(
-                data.len() <= crate::remote_sync::MAX_FILE as usize,
-                "native source file grew beyond limit"
-            );
-            size += data.len();
-            ensure!(
-                size <= MAX_SOURCE && files.len() < 20000,
-                "native Windows source exceeds 64 MiB/20000 file bound"
-            );
-            files.push(SourceFile {
-                path,
-                data: encode(&data),
-            });
+            add(path, &data)?;
         }
     }
     ensure!(
@@ -337,7 +346,8 @@ fn bundle(sub: &str, args: &[String], run: &str, cwd: &Path, roots: &[PathBuf]) 
             .any(|f| f.path == "Cargo.toml" || f.path.ends_with("/Cargo.toml")),
         "no Cargo.toml in native source snapshot"
     );
-    let env: BTreeMap<_, _> = crate::remote_build::forwarded_env(|name| std::env::var(name).ok())
+    let env: BTreeMap<_, _> = crate::replay::env()
+        .unwrap_or_else(|| crate::remote_build::forwarded_env(|name| std::env::var(name).ok()))
         .into_iter()
         .filter(|(name, _)| {
             matches!(
@@ -465,6 +475,7 @@ pub fn verify_certificate(certificate: &str, public_key: &str, now: u64) -> Resu
 }
 
 pub struct Prepared {
+    pub(crate) replay: Option<crate::replay::Capture>,
     target: crate::remote_backend::Target,
     payload: Vec<u8>,
     artifacts: PathBuf,
@@ -479,7 +490,8 @@ pub fn prepare(
     cwd: &Path,
     roots: &[PathBuf],
 ) -> Result<Prepared> {
-    let payload = serde_json::to_vec(&bundle(sub, args, run, cwd, roots)?)?;
+    let source = bundle(sub, args, run, cwd, roots)?;
+    let payload = serde_json::to_vec(&source)?;
     ensure!(
         payload.len() <= 96 << 20,
         "native source request exceeds 96 MiB bound"
@@ -504,6 +516,7 @@ pub fn prepare(
                     || a.starts_with("--example=")
             }));
     Ok(Prepared {
+        replay: crate::replay::Capture::windows(run, &source),
         target,
         payload,
         artifacts,
@@ -871,7 +884,7 @@ pub fn execute(prepared: Prepared, run: &str) -> Result<NativeResult> {
             receiver.paths.len(),
             receiver.executables,
         )?;
-        if result.code == 0 && !receiver.paths.is_empty() {
+        if result.code == 0 && !crate::replay::active() && !receiver.paths.is_empty() {
             let parent = prepared
                 .artifacts
                 .parent()

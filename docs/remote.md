@@ -56,6 +56,52 @@ justrust remote check|test|build|clippy <cargo args>
 With no backend configured nothing remote ever happens. Every build runs
 locally and routing costs one failed `stat`.
 
+### Recompile a hosted build by ID
+
+On a replay-capable client, look for `justrust replay-id: BUILD_ID` on
+stderr after an ordinary hosted compilation, **including a compiler error**.
+No Git commit, checkout or project directory is needed to use that ID:
+
+```sh
+justrust replay BUILD_ID --info     # verify and describe the private snapshot, no build
+justrust replay BUILD_ID            # new hosted compilation, normal quota
+justrust replay BUILD_ID --delete   # remove this mapping, not the build record
+```
+
+Sign in to the owning account and use the official hosted service. A build
+ID is not permission. `--info` downloads and checks the snapshot privately
+and prints a JSON receipt, not file contents, paths, arguments or environment
+values. A replay requires a fresh admission on the original worker platform.
+It does not fall back locally, grant native access or copy artifacts into the
+current directory. `run` becomes `build` and tests compile without running.
+Only replay code you trust: Cargo still executes build scripts and procedural
+macros on the worker. [Support retries](hosted-support.md#use-a-retained-build)
+require separate, explicit approval.
+
+**What is stored:** replay-capable clients automatically retain an account-private
+copy of the synchronized regular files (including dirty and untracked inputs,
+lockfiles and sibling roots), compile arguments, selected forwarded build
+controls, client version, platform and compiler identity when observed.
+Each mapping lasts up to seven days. Deleting one does not delete other
+builds using the same files. Set `JUSTRUST_REPLAY=0` before a build to opt out
+of replay storage, or `JUSTRUST_RECORDS=off` to opt out of records as well.
+This does not disable the ordinary transfer to a hosted machine. Keep secrets
+out of build inputs, including via `.justrustignore`. Screening for common
+credential files and token patterns cannot detect every secret.
+
+If retention fails, the build still returns its own result. Examples include
+unsafe inputs, unsupported commands or path overrides, changing files,
+storage failures and size or quota limits. The client accepts up to 150,000
+files, 2 GiB total and 1 GiB compressed, subject to the transport's stricter
+per-file and per-project limits. No backfill is possible from old summaries.
+Self-hosted machines and separate managed Mac job IDs are not covered.
+
+This restores **inputs**, not a machine image. A null `compiler` means the
+worker did not provide a usable identity. Compiler availability, SDK versions,
+unlocked dependencies, network services, external paths, generated files and
+build-script behavior can still change the outcome. Use a lockfile and pin
+the toolchain. SDK license acceptance is never inferred from a build ID.
+
 ### Continuous status and Waybar
 
 Use `justrust remote status --waybar --watch 15` as a continuous Waybar

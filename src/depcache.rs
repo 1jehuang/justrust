@@ -904,6 +904,16 @@ pub(crate) fn cargo_version_probe(
         && rustc_identity(real).as_deref() == Some(id.as_str())
     {
         let _ = remember_version(&file, &out.stdout);
+        // Preserve Cargo's observation, not a new query of a possibly
+        // different default toolchain after the build has finished.
+        if std::env::var_os(crate::route::ON_AGENT).is_some()
+            && let Some(release) = std::str::from_utf8(&out.stdout)
+                .ok()
+                .and_then(|s| s.lines().find_map(|l| l.strip_prefix("release: ")))
+            && crate::replay::stable_release(release)
+        {
+            let _ = remember_version(&run_dir.join("rustc-release"), release.as_bytes());
+        }
         if let Some(root) = cache_root {
             let _ = remember_version(&version_file(root, &id), &out.stdout);
         }
@@ -2653,12 +2663,15 @@ mod tests {
         let mut short = good.clone();
         short.stdout = b"rustc 1.2.3\n".to_vec();
         let observed = || observed_cargo_version(&real, &run, H128::new()).is_some();
+        let release = run.join("rustc-release");
         for out in [&failed, &noisy, &short] {
             assert_eq!(probe(out), *out);
             assert!(!observed());
+            assert!(!release.exists());
         }
         assert_eq!(probe(&good), good);
         assert!(observed());
+        let memo = cargo_version_receipt(&real, &run, H128::new()).unwrap().1;
         assert_eq!(probe(&failed), good);
         assert_eq!(
             rustc_version_on_disk(&real, Some(&cache))
@@ -2686,7 +2699,18 @@ mod tests {
             std::fs::write(&driver, "another version")?;
             Ok(good.clone())
         });
-        assert_eq!(std::fs::read_dir(&run).unwrap().count(), 1);
+        // Only one Cargo-process memo. A hosted invocation additionally
+        // sends the release alone, never the raw compiler query or path.
+        let hosted = std::env::var_os(crate::route::ON_AGENT).is_some();
+        assert_eq!(std::fs::read(&memo).unwrap(), good.stdout);
+        assert_eq!(release.exists(), hosted);
+        if hosted {
+            assert_eq!(std::fs::read(&release).unwrap(), b"1.2.3");
+        }
+        assert_eq!(
+            std::fs::read_dir(&run).unwrap().count(),
+            1 + usize::from(hosted)
+        );
         assert_eq!(probe(&failed), failed);
     }
 

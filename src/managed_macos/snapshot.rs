@@ -94,7 +94,7 @@ pub(crate) fn tracked(root: &Path, jobs: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn eligible(path: &str) -> Result<bool> {
+pub(crate) fn eligible(path: &str) -> Result<bool> {
     ensure!(
         path.len() <= 512
             && !path.contains([':', '\\'])
@@ -174,7 +174,7 @@ pub(crate) fn check_paths(mut paths: Vec<&str>, label: &str) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn working_file(root: &Path, path: &str, _: bool) -> Result<Option<(File, u32)>> {
+pub(crate) fn working_file(root: &Path, path: &str, _: bool) -> Result<Option<(File, u32)>> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::MetadataExt;
@@ -229,7 +229,11 @@ fn working_file(root: &Path, path: &str, _: bool) -> Result<Option<(File, u32)>>
 }
 
 #[cfg(windows)]
-fn working_file(root: &Path, path: &str, executable: bool) -> Result<Option<(File, u32)>> {
+pub(crate) fn working_file(
+    root: &Path,
+    path: &str,
+    executable: bool,
+) -> Result<Option<(File, u32)>> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -343,7 +347,7 @@ fn visit_files<'a>(
 // A credential scanner can itself contain marker fragments, patterns for
 // matching PEM labels and escaped, deliberately invalid examples. Fail
 // closed on binary data, possible base64 bodies, or *any* other opener.
-fn private_key(bytes: &[u8]) -> bool {
+pub(crate) fn private_key(bytes: &[u8]) -> bool {
     use memchr::memmem;
     use regex::bytes::Regex;
     use std::sync::LazyLock;

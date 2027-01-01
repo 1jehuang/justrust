@@ -1649,7 +1649,7 @@ fn push_loop(d: &Daemon, rx: Receiver<PathBuf>) {
 fn client(stream: UnixStream, d: &Arc<Daemon>) -> Result<()> {
     let mut r = BufReader::new(stream.try_clone()?);
     let mut w = BufWriter::new(stream.try_clone()?);
-    while let Some((msg, _)) = read_frame(&mut r)? {
+    while let Some((msg, client_payload)) = read_frame(&mut r)? {
         if !d.scope.accepts(&msg) {
             bail!("scoped hosted daemon only supports foreground runs and status");
         }
@@ -1893,7 +1893,17 @@ fn client(stream: UnixStream, d: &Arc<Daemon>) -> Result<()> {
             } => {
                 d.set_info(|i| i.active += 1);
                 let res = run(
-                    d, &mut r, &mut w, cwd, args, env, roots, start, run_id, pipeline,
+                    d,
+                    &mut r,
+                    &mut w,
+                    cwd,
+                    args,
+                    env,
+                    roots,
+                    start,
+                    run_id,
+                    pipeline,
+                    &client_payload,
                 );
                 if let Err(e) = res {
                     let _ = write_frame(
@@ -2644,7 +2654,7 @@ fn open_link(d: &Daemon, backend: &Backend, install_retry: &mut InstallRetry) ->
         &mut stdin,
         &Msg::Hello {
             version: VERSION,
-            caps: Vec::new(),
+            caps: vec![crate::remote_proto::RELEASE_CAP.into()],
         },
         &[],
     )?;
@@ -4184,6 +4194,28 @@ fn recovery_allowed(d: &Daemon, st: &Sync, link: &Arc<Link>, r: &BufReader<UnixS
 
 type RunOutput = Receiver<(Msg, Vec<u8>)>;
 
+// If the foreground socket disappears, retain the route just long enough to
+// observe the agent's terminal response. A lost link is ambiguous, not a
+// reason to send a deletion to another worker or namespace.
+fn finish_replay_mirror(link: &Link, path: &str, pending: Option<&RunOutput>) {
+    if let Some(rx) = pending {
+        let deadline = Instant::now() + BARRIER_TIMEOUT;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            match rx.recv_timeout(remaining) {
+                Ok((Msg::Exit { .. } | Msg::Error { .. }, _)) => break,
+                Ok(_) => continue,
+                Err(_) => return,
+            }
+        }
+    }
+    if link.alive() {
+        let _ = link.send(&Msg::Delete { path: path.into() }, &[]);
+    }
+}
+
 fn confirmed_displacement(rx: &RunOutput, id: u64) -> bool {
     // The agent emits this terminal immediately after BarrierAck. An Out,
     // an Exit, or the synthetic Error on transport loss is never evidence.
@@ -4247,11 +4279,23 @@ fn run(
     start: bool,
     run_id: String,
     pipeline: bool,
+    replay_scope: &[u8],
 ) -> Result<()> {
     let t = Instant::now();
-    let roots: Vec<PathBuf> = roots.into_iter().map(PathBuf::from).collect();
+    let replay = crate::replay::Transfer::parse(replay_scope)?;
+    // No path supplied by an archive or by a client is ever an authority
+    // for deleting a remote tree. Use our own fresh, single-component name
+    // in the private per-daemon prefix, and only clean up a confirmed exit.
+    let scratch = replay
+        .as_ref()
+        .map(|_| format!("/justrust-replay-{}", remote_checkpoint::new_token()));
+    let local_roots: Vec<PathBuf> = roots.into_iter().map(PathBuf::from).collect();
+    let roots = scratch
+        .as_ref()
+        .map(|s| vec![PathBuf::from(s)])
+        .unwrap_or_else(|| local_roots.clone());
     let mut id = d.id();
-    let (link, rx, files, note, timing) = {
+    let (link, rx, files, note, timing, capture) = {
         let initial_id = id;
         let setup_phase = |w: &mut BufWriter<UnixStream>, phase: &str| -> Result<()> {
             if pipeline {
@@ -4276,6 +4320,7 @@ fn run(
         // The connect lets the lock go while the network is involved.
         let told = setup_phase(w, "connecting");
         let (mut st, link) = ensure_link(d, st, start, Relock::Foreground);
+        let mut unsubmitted = false;
         let res = (|| -> Result<_> {
             told?;
             let link = link?;
@@ -4285,13 +4330,53 @@ fn run(
                 .link_parts
                 .take()
                 .filter(|_| linked - locked >= Duration::from_millis(1));
-            st.recent_roots.retain(|(root, _)| !roots.contains(root));
-            let now = Instant::now();
-            st.recent_roots
-                .extend(roots.iter().map(|root| (root.clone(), now)));
+            if replay.is_none() {
+                st.recent_roots.retain(|(root, _)| !roots.contains(root));
+                let now = Instant::now();
+                st.recent_roots
+                    .extend(roots.iter().map(|root| (root.clone(), now)));
+            }
             setup_phase(w, "syncing")?;
-            let mut files = repair_sources(d, &mut st, &link, &roots)?;
-            for root in &roots {
+            let mut restored = None;
+            let (cwd, mut files) = if let (Some(plan), Some(dest)) = (&replay, &scratch) {
+                anyhow::ensure!(
+                    pipeline
+                        && st.backend == Backend::Hosted
+                        && (crate::support::active() || d.scope.macos().is_some())
+                        && !link.mirror.prefix.is_empty()
+                        && local_roots.len() == 1,
+                    "replay requires a private hosted mirror"
+                );
+                d.scope.verify()?;
+                unsubmitted = true;
+                link.send(&Msg::Mkdir { path: dest.clone() }, &[])?;
+                link.send(&Msg::Synced { path: dest.clone() }, &[])?;
+                restored = plan.send(
+                    &run_id,
+                    &local_roots[0],
+                    &args,
+                    &env,
+                    |name, mode, bytes| {
+                        link.send(
+                            &Msg::Write {
+                                path: format!("{dest}/{name}"),
+                                mode,
+                            },
+                            bytes,
+                        )
+                    },
+                )?;
+                let dir = if plan.cwd == "." {
+                    dest.clone()
+                } else {
+                    format!("{dest}/{}", plan.cwd)
+                };
+                link.send(&Msg::Mkdir { path: dir.clone() }, &[])?;
+                (dir, plan.len())
+            } else {
+                (cwd, repair_sources(d, &mut st, &link, &roots)?)
+            };
+            for root in roots.iter().filter(|_| replay.is_none()) {
                 d.scope.verify()?;
                 let pre = d.pre_synced.lock().unwrap().remove(root);
                 let result = if st.needs_mirror(root) {
@@ -4329,7 +4414,13 @@ fn run(
             let durable = d.scope.macos().is_none()
                 && st.backend == Backend::Hosted
                 && crate::remote_session::enabled();
-            if durable {
+            if durable && replay.is_some() {
+                env.retain(|(key, _)| key != crate::remote_session::SOURCE_ID);
+                env.push((
+                    crate::remote_session::SOURCE_ID.into(),
+                    remote_checkpoint::digest(replay_scope)[..32].to_owned(),
+                ));
+            } else if durable {
                 bind_source(&mut st, &roots, &mut env)?;
             }
             let mut msg = if pipeline {
@@ -4355,12 +4446,48 @@ fn run(
                     run_id,
                 }
             };
-            let rx = loop {
+            let (rx, capture) = loop {
                 d.scope.verify()?;
+                // The client-only payload pins the credential and endpoints.
+                // It is never sent to the worker. Capture before dispatch,
+                // publish only the accepted attempt (including a repair).
+                let capture = if replay.is_some() {
+                    restored.take()
+                } else if st.backend == Backend::Hosted
+                    && !replay_scope.is_empty()
+                    && let Msg::RunSync {
+                        args, env, run_id, ..
+                    } = &msg
+                {
+                    let inputs = roots
+                        .iter()
+                        .map(|path| {
+                            let root = st.roots.get(path)?;
+                            Some(crate::replay::Root {
+                                path,
+                                manifest: &root.manifest,
+                                hashes: &root.mark.hashes,
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    Some(crate::replay::Capture::synced(
+                        replay_scope,
+                        run_id,
+                        Path::new(&cwd),
+                        args,
+                        env,
+                        inputs.as_deref().unwrap_or_default(),
+                        d.scope.macos().is_some(),
+                    ))
+                } else {
+                    None
+                };
+                d.scope.verify()?;
+                unsubmitted = false;
                 let (rx, ack) = submit_run(&link, w, id, &msg)?;
-                let Some(ack) = ack else { break rx };
+                let Some(ack) = ack else { break (rx, capture) };
                 let Err(error) = check_sync_failures(&mut st, &ack, Some(&roots)) else {
-                    break rx;
+                    break (rx, capture);
                 };
                 // A displaced barrier alone is not permission to resubmit.
                 // Keep may_have_started true on any ambiguous terminal.
@@ -4368,6 +4495,13 @@ fn run(
                     bail!("{error}; no matching agent rejection, build may have started");
                 }
                 link.routes.lock().unwrap().runs.remove(&id);
+                if let Some(path) = &scratch {
+                    // A confirmed sync rejection cannot be repaired by
+                    // rediscovering files. Clear only this root's failures.
+                    unsubmitted = true;
+                    let _ = link.send(&Msg::Synced { path: path.clone() }, &[]);
+                    return Err(error);
+                }
                 let repair = (id == initial_id && recovery_allowed(d, &st, &link, r))
                     .then(|| displaced_roots(&st, &ack, &roots))
                     .flatten();
@@ -4442,7 +4576,7 @@ fn run(
                     (t.elapsed() - pushed).as_secs_f64()
                 ));
             }
-            Ok((link, rx, files, note, timing))
+            Ok((link, rx, files, note, timing, capture))
         })();
         match res {
             Ok(v) => v,
@@ -4450,6 +4584,9 @@ fn run(
                 st.receipt = None;
                 // A broken pipe or lost session: start over next time.
                 if let Some(link) = &st.link {
+                    if unsubmitted && let Some(path) = &scratch {
+                        finish_replay_mirror(link, path, None);
+                    }
                     let _ = link.send(&Msg::Cancel { id }, &[]);
                     let mut routes = link.routes.lock().unwrap();
                     routes.runs.remove(&id);
@@ -4469,6 +4606,14 @@ fn run(
             }
         }
     };
+    let mut upload = capture.map(crate::replay::Capture::upload);
+    let cancel = || {
+        let _ = link.send(&Msg::Cancel { id }, &[]);
+        if let Some(path) = &scratch {
+            finish_replay_mirror(&link, path, Some(&rx));
+        }
+        link.routes.lock().unwrap().runs.remove(&id);
+    };
     let machine = d.info.lock().map(|i| i.machine.clone()).unwrap_or_default();
     if let Err(e) = write_frame(
         w,
@@ -4483,8 +4628,7 @@ fn run(
         },
         &[],
     ) {
-        let _ = link.send(&Msg::Cancel { id }, &[]);
-        link.routes.lock().unwrap().runs.remove(&id);
+        cancel();
         return Err(e);
     }
     // A client that sends Cancel or goes away (Ctrl+C, killed agent) cancels
@@ -4493,8 +4637,7 @@ fn run(
     let cr = match r.get_ref().try_clone() {
         Ok(cr) => cr,
         Err(e) => {
-            let _ = link.send(&Msg::Cancel { id }, &[]);
-            link.routes.lock().unwrap().runs.remove(&id);
+            cancel();
             return Err(e.into());
         }
     };
@@ -4510,16 +4653,40 @@ fn run(
         });
     }
     let outage_before = link.outage.restored_ms();
+    let mut release = None;
     while let Ok((msg, payload)) = rx.recv() {
+        if upload.is_some() && matches!(msg, Msg::RunFiles { .. }) {
+            release = crate::replay::observed_release(&payload);
+        }
         let done = matches!(msg, Msg::Exit { .. } | Msg::Error { .. });
         if done {
             finished.store(true, Ordering::SeqCst);
+            if let Some(path) = &scratch {
+                finish_replay_mirror(&link, path, None);
+            }
+            if let Some(upload) = upload.take() {
+                #[derive(serde::Deserialize)]
+                struct Observation {
+                    toolchain: Option<String>,
+                }
+                let observation = serde_json::from_slice::<Observation>(&payload).ok();
+                let receipt = upload.finish(
+                    observation.as_ref().and_then(|v| v.toolchain.as_deref()),
+                    release.as_deref(),
+                );
+                if write_frame(w, &Msg::Out { id, stream: 2 }, receipt.as_bytes()).is_err() {
+                    break;
+                }
+            }
             let ms = link.outage.settled_ms() - outage_before;
             if ms > 0.0 && write_frame(w, &Msg::LinkOutage { id, ms }, &[]).is_err() {
                 break;
             }
         }
         if write_frame(w, &msg, &payload).is_err() || done {
+            if !done && scratch.is_some() {
+                cancel();
+            }
             break;
         }
     }
@@ -5514,6 +5681,7 @@ mod tests {
             false,
             "new-run".into(),
             true,
+            &[],
         )
         .unwrap_err();
         assert!(error.to_string().contains("transport policy changed"));
